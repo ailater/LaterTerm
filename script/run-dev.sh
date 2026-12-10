@@ -14,6 +14,16 @@ cargo build
 BIN="$ROOT/target/debug/laterterm"
 [ -x "$BIN" ] || { echo "构建产物不存在: $BIN" >&2; exit 1; }
 
+# 用固定证书重签 dev 二进制：linker ad-hoc 签名每次重编译都变，TCC 按
+# 签名识别应用——「完全磁盘访问」等勾选在下次重编译后就静默失效（设置
+# 面板探测依旧 EPERM）。固定证书 + 固定 bundle id 让授权一次勾选长期
+# 生效。证书缺失（新机器/CI）则跳过，行为同前；可用环境变量覆盖。
+IDENTITY="${LATERTERM_CODESIGN_IDENTITY:-4677314D3A3B6288D5D039079556CBA5FB22E00A}"
+if [[ "$(uname)" == "Darwin" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -q "$IDENTITY"; then
+  codesign --force --sign "$IDENTITY" "$BIN" >/dev/null 2>&1 \
+    || echo "dev 签名失败，按 ad-hoc 继续（TCC 勾选可能随重编译失效）" >&2
+fi
+
 VERSION=$(python3 -I -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
 
 APP="target/dev-app/LaterTerm.app"

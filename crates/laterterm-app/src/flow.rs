@@ -25,9 +25,6 @@
 //! 字节（trzsz 二进制夹杂等）原样参与匹配。同一 chunk 内锚点先于文本处理
 //! （锚点计数语义）——步骤间通常有秒级间隔，单 chunk 内的严格时序不承诺。
 
-// D1 先落引擎本体，D4 才接线 wrap_session tee / 运行 chip——接线后收回
-#![allow(dead_code)]
-
 use regex::bytes::Regex;
 use std::time::{Duration, Instant};
 
@@ -70,11 +67,13 @@ pub(crate) struct FlowInitError {
     pub source: regex::Error,
 }
 
-/// 步骤推进门控：正则命中 / 提示符锚点 / 纯定时（Wait 步）。
+/// 步骤推进门控：正则命中 / 提示符锚点 / 纯定时（Wait 步）/ Quiet 门
+/// （纯步骤流在焦点窗格运行：有集成等新锚点，无集成等输出静默）。
 enum StepGate {
     Regex(Regex),
     PromptAnchor,
     Timer(Duration),
+    Quiet,
 }
 
 /// 编译后的步骤。
@@ -92,6 +91,8 @@ pub(crate) struct FlowRunner {
     done: bool,
     /// OSC 133 A 锚点跨块尾巴（保留至多锚点长度-1 字节）。
     anchor_carry: Vec<u8>,
+    /// 任意 OSC 133 子码的跨块尾巴（独立于 A 锚点 carry，互不干扰）。
+    osc133_carry: Vec<u8>,
     /// ANSI 剥离状态（跨块安全）。
     strip: StripState,
     /// 可见文本滚动窗口（regex 匹配域；命中/超时/锚点推进时截清）。
@@ -101,6 +102,17 @@ pub(crate) struct FlowRunner {
     step_timeout: Duration,
     /// 当前步 deadline（进入该步时设置；None 仅在 done 后）。
     step_deadline: Option<Instant>,
+    /// Quiet 门专用状态（连接流恒初值，不参与推进）：
+    /// 本步是否要等「上一步发送之后的输出」——首步与 Wait 步之后不需要等，
+    /// 立即可发；其余步等锚点或静默。
+    await_output: bool,
+    /// 最近一次喂入输出的时刻（Quiet 门静默判定的基准；advance 时清空）。
+    last_output_at: Option<Instant>,
+    /// 本步已消费过锚点（feed 内立即发过 Action；tick 的静默判定直接放行）。
+    anchor_latch: bool,
+    /// 会话见过任意 OSC 133 子码（喂入或构造预置）：Quiet 门只等新锚点或超时，
+    /// 不再走静默启发。
+    integration_seen: bool,
 }
 
 /// 文本窗口上限：超过截半保留后半（同 audit 扫描窗口口径，防长会话膨胀；
@@ -113,6 +125,14 @@ const SCAN_OVERLAP: usize = 8 * 1024;
 /// OSC 133 A（提示符开始）锚点：只认前缀，BEL/ST 终止符不作要求。
 const PROMPT_ANCHOR: &[u8] = b"\x1b]133;A";
 
+/// OSC 133 任意子码（A/B/C/D…）：只要出现即认定该会话启用了 shell 集成，
+/// Quiet 门随后只信新锚点，不再走输出静默启发（防静默门误触发）。
+const OSC133_ANY: &[u8] = b"\x1b]133;";
+
+/// Quiet 门输出静默判定：上一次输出距今满此时长才推进下一步
+/// （无 shell 集成时的回退启发；长跑命令会被提前放行，已知取舍）。
+pub(crate) const PANE_FLOW_SETTLE: Duration = Duration::from_millis(800);
+
 impl FlowRunner {
     /// 构造引擎。`now` 由调用方注入（首个步骤的 deadline 基准），测试可合成。
     pub(crate) fn new(
@@ -120,12 +140,86 @@ impl FlowRunner {
         step_timeout: Duration,
         now: Instant,
     ) -> Result<Self, FlowInitError> {
+        let compiled = Self::compile_steps(steps, false)?;
+        let first_deadline = match compiled.first() {
+            Some(CompiledStep {
+                gate: StepGate::Timer(secs),
+                ..
+            }) => now + *secs,
+            _ => now + step_timeout,
+        };
+        Ok(Self {
+            steps: compiled,
+            current: 0,
+            done: false,
+            anchor_carry: Vec::new(),
+            osc133_carry: Vec::new(),
+            strip: StripState::Ground,
+            text_window: Vec::new(),
+            scanned: 0,
+            step_timeout,
+            step_deadline: Some(first_deadline),
+            await_output: false,
+            last_output_at: None,
+            anchor_latch: false,
+            integration_seen: false,
+        })
+    }
+
+    /// 纯步骤流（焦点窗格运行）构造：与 [`Self::new`] 的差别只有两点——
+    /// expect=None 编译为 [`StepGate::Quiet`]（Wait 仍纯定时、expect 有值仍
+    /// 正则），以及 `integration_seen` 预置（启动时窗格已有 OSC 133 标记即
+    /// 视为会话带 shell 集成，Quiet 门只等新锚点，不走静默启发）。
+    pub(crate) fn new_for_pane(
+        steps: Vec<FlowStep>,
+        step_timeout: Duration,
+        now: Instant,
+        integration_seen: bool,
+    ) -> Result<Self, FlowInitError> {
+        let compiled = Self::compile_steps(steps, true)?;
+        let first_deadline = match compiled.first() {
+            Some(CompiledStep {
+                gate: StepGate::Timer(secs),
+                ..
+            }) => now + *secs,
+            _ => now + step_timeout,
+        };
+        Ok(Self {
+            steps: compiled,
+            current: 0,
+            done: false,
+            anchor_carry: Vec::new(),
+            osc133_carry: Vec::new(),
+            strip: StripState::Ground,
+            text_window: Vec::new(),
+            scanned: 0,
+            step_timeout,
+            step_deadline: Some(first_deadline),
+            await_output: false,
+            last_output_at: None,
+            anchor_latch: false,
+            integration_seen,
+        })
+    }
+
+    /// 步骤编译（`new`/`new_for_pane` 共用）：Wait 步纯定时推进（不等锚点/
+    /// 正则）；`quiet_none` 决定 expect=None 编译为 PromptAnchor（连接流）还是
+    /// Quiet（纯步骤流）；其余按 expect 大小写不敏感正则编译。
+    fn compile_steps(
+        steps: Vec<FlowStep>,
+        quiet_none: bool,
+    ) -> Result<Vec<CompiledStep>, FlowInitError> {
         let mut compiled = Vec::with_capacity(steps.len());
         for (index, step) in steps.into_iter().enumerate() {
-            // Wait 步纯定时推进（不等锚点/正则）；其余按 expect 编译
             let gate = match (&step.action, step.expect) {
                 (FlowAction::Wait { secs }, _) => StepGate::Timer(Duration::from_secs(*secs)),
-                (_, None) => StepGate::PromptAnchor,
+                (_, None) => {
+                    if quiet_none {
+                        StepGate::Quiet
+                    } else {
+                        StepGate::PromptAnchor
+                    }
+                }
                 (_, Some(pattern)) => {
                     // 登录提示词大小写不定（Password/PASSWORD/password），统一
                     // 大小写不敏感——expect 工具通行默认；高级用户可在模式内
@@ -143,24 +237,7 @@ impl FlowRunner {
                 action: step.action,
             });
         }
-        let first_deadline = match compiled.first() {
-            Some(CompiledStep {
-                gate: StepGate::Timer(secs),
-                ..
-            }) => now + *secs,
-            _ => now + step_timeout,
-        };
-        Ok(Self {
-            steps: compiled,
-            current: 0,
-            done: false,
-            anchor_carry: Vec::new(),
-            strip: StripState::Ground,
-            text_window: Vec::new(),
-            scanned: 0,
-            step_timeout,
-            step_deadline: Some(first_deadline),
-        })
+        Ok(compiled)
     }
 
     /// 喂入会话输出 chunk，返回本 chunk 产出的有序事件。
@@ -169,8 +246,14 @@ impl FlowRunner {
         if self.done {
             return events;
         }
-        // raw 锚点先于剥 ANSI 识别（OSC 本体会被剥掉）
-        let mut anchors = scan_prompt_anchors(&mut self.anchor_carry, bytes);
+        self.last_output_at = Some(now);
+        // raw 锚点先于剥 ANSI 识别（OSC 本体会被剥掉）。两个 needle 各持独立
+        // carry（同一 chunk 各扫一遍，互不干扰）：A 锚点供 PromptAnchor/Quiet
+        // 门消费；任意子码只用于置 integration_seen。
+        let mut anchors = scan_prompt_anchors(&mut self.anchor_carry, bytes, PROMPT_ANCHOR);
+        if scan_prompt_anchors(&mut self.osc133_carry, bytes, OSC133_ANY) > 0 {
+            self.integration_seen = true;
+        }
         // 剥 ANSI → 可见文本进窗口
         let mut visible = Vec::with_capacity(bytes.len());
         for &byte in bytes {
@@ -193,6 +276,23 @@ impl FlowRunner {
                         action,
                     });
                     // 等 prompt 的步骤把此前的输出全部让位，旧文本不得误触发后续正则
+                    self.text_window.clear();
+                    self.scanned = 0;
+                    self.advance(now, &mut events);
+                }
+                StepGate::Quiet => {
+                    // 与 PromptAnchor 同款：见到新锚点立即推进（锚点是 shell
+                    // 集成给出的「已在提示符」硬信号，优先于静默启发）
+                    if anchors == 0 {
+                        break;
+                    }
+                    anchors -= 1;
+                    self.anchor_latch = true;
+                    let action = self.steps[self.current].action.clone();
+                    events.push(FlowEvent::Action {
+                        step: self.current,
+                        action,
+                    });
                     self.text_window.clear();
                     self.scanned = 0;
                     self.advance(now, &mut events);
@@ -222,10 +322,24 @@ impl FlowRunner {
     }
 
     /// 超时驱动（外层定时器）：普通步过期 → 放弃回人工继续后续步；
-    /// Wait 步到期 → 等待完成，直接推进（非失败，无超时事件）。
+    /// Wait 步到期 → 等待完成，直接推进（非失败，无超时事件）；
+    /// Quiet 步满足静默/锚点条件 → 立即推进（先于 deadline 判断）。
     pub(crate) fn tick(&mut self, now: Instant) -> Vec<FlowEvent> {
         let mut events = Vec::new();
         if self.done {
+            return events;
+        }
+        // Quiet 门：本步条件已满足（无需等输出 / 静默已满）即推进，不等超时。
+        // 推进到 Done 时事件与 feed 同序——Action 先于 Done。
+        if matches!(self.steps[self.current].gate, StepGate::Quiet) && self.quiet_ready(now) {
+            let action = self.steps[self.current].action.clone();
+            events.push(FlowEvent::Action {
+                step: self.current,
+                action,
+            });
+            self.text_window.clear();
+            self.scanned = 0;
+            self.advance(now, &mut events);
             return events;
         }
         if let Some(deadline) = self.step_deadline
@@ -245,30 +359,52 @@ impl FlowRunner {
         events
     }
 
+    /// Quiet 门放行判定（`tick` 时点）：锚点已消费 → 放行；本步无需等输出
+    /// （首步或 Wait 步之后）→ 放行；会话见过 shell 集成 → 只等锚点或超时
+    /// （集成会话的输出静默不可信，防误触发）；否则最近一次输出距今满
+    /// [`PANE_FLOW_SETTLE`] 即放行。
+    fn quiet_ready(&self, now: Instant) -> bool {
+        if self.anchor_latch {
+            return true;
+        }
+        if !self.await_output {
+            return true;
+        }
+        if self.integration_seen {
+            return false;
+        }
+        self.last_output_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= PANE_FLOW_SETTLE)
+    }
+
     /// 中止：后续 feed/tick 不再产出任何事件（会话保持，UI 由外层收 chip）。
     pub(crate) fn abort(&mut self) {
         self.done = true;
     }
 
-    /// 流是否已结束（完成、中止或放弃到头）。
-    pub(crate) fn is_done(&self) -> bool {
-        self.done
-    }
-
-    /// 当前等待的步骤序号；None = 已结束（D4 运行 chip 用）。
+    /// 当前等待的步骤序号；None = 已结束（完成 / 中止 / 放弃到头；运行 chip 用）。
     pub(crate) fn current_step(&self) -> Option<usize> {
         if self.done { None } else { Some(self.current) }
     }
 
-    /// 推进到下一步并重置 deadline（Wait 步按其秒数、其余按单步超时）；
-    /// 走到头发 Done。
+    /// 推进到下一步并重置 deadline（Wait 步按其秒数、其余按单步超时）与
+    /// Quiet 门状态（锚点闩/静默基准清零；下一步是否等输出取决于刚完成的
+    /// 步骤——发送类动作之后要等命令产生的输出，Wait 之后立即就绪）；走到
+    /// 头发 Done。
     fn advance(&mut self, now: Instant, events: &mut Vec<FlowEvent>) {
+        let finished_sends = matches!(
+            self.steps[self.current].action,
+            FlowAction::Text { .. } | FlowAction::Command { .. } | FlowAction::Totp { .. }
+        );
         self.current += 1;
         if self.current >= self.steps.len() {
             self.done = true;
             self.step_deadline = None;
             events.push(FlowEvent::Done);
         } else {
+            self.anchor_latch = false;
+            self.last_output_at = None;
+            self.await_output = finished_sends;
             let deadline = match &self.steps[self.current].gate {
                 StepGate::Timer(secs) => now + *secs,
                 _ => now + self.step_timeout,
@@ -339,21 +475,21 @@ fn strip_ansi_step(state: &mut StripState, byte: u8, out: &mut Vec<u8>) {
     }
 }
 
-/// raw 流上跨块扫描 OSC 133 A 锚点，返回本次 chunk 的锚点个数
-/// （carry 保留至多锚点长-1 字节，任意拆分点可覆盖）。
-fn scan_prompt_anchors(carry: &mut Vec<u8>, bytes: &[u8]) -> usize {
+/// raw 流上跨块扫描给定 needle（OSC 133 A 锚点 / 任意子码），返回本次 chunk
+/// 的命中个数（carry 保留至多 needle 长-1 字节，任意拆分点可覆盖）。
+fn scan_prompt_anchors(carry: &mut Vec<u8>, bytes: &[u8], needle: &[u8]) -> usize {
     let mut buf = std::mem::take(carry);
     buf.extend_from_slice(bytes);
     let mut count = 0usize;
     let mut search = 0usize;
     while let Some(pos) = buf[search..]
-        .windows(PROMPT_ANCHOR.len())
-        .position(|window| window == PROMPT_ANCHOR)
+        .windows(needle.len())
+        .position(|window| window == needle)
     {
         count += 1;
-        search += pos + PROMPT_ANCHOR.len();
+        search += pos + needle.len();
     }
-    let keep = (PROMPT_ANCHOR.len() - 1).min(buf.len());
+    let keep = (needle.len() - 1).min(buf.len());
     *carry = buf[buf.len() - keep..].to_vec();
     count
 }
@@ -394,7 +530,6 @@ mod tests {
                 FlowEvent::Done,
             ]
         );
-        assert!(flow.is_done());
         assert_eq!(flow.current_step(), None);
         // 自回显重放：已推进 + 窗口已截，原 expect 不再触发
         assert!(flow.feed(b"Opt token: ", t0).is_empty());
@@ -637,7 +772,7 @@ mod tests {
     fn abort_stops_engine() {
         let mut flow = runner(vec![text_step("token:")]);
         flow.abort();
-        assert!(flow.is_done());
+        assert_eq!(flow.current_step(), None);
         assert!(flow.feed(b"token: ", Instant::now()).is_empty());
         assert!(flow.tick(Instant::now()).is_empty());
     }
@@ -700,5 +835,282 @@ mod tests {
         .err()
         .expect("应报错");
         assert_eq!(error.step, 1);
+    }
+
+    // ---------- Quiet 门（纯步骤流，焦点窗格运行） ----------
+
+    /// 纯步骤流构造：expect=None 编译为 Quiet 门（首步无需等输出）。
+    /// `now` 与测试用例的时间基准同源（deadline 按 it 合成）。
+    fn pane_runner(steps: Vec<FlowStep>, now: Instant, integration_seen: bool) -> FlowRunner {
+        FlowRunner::new_for_pane(steps, Duration::from_secs(30), now, integration_seen)
+            .expect("构造")
+    }
+
+    fn pane_text_step(text: &str) -> FlowStep {
+        FlowStep {
+            expect: None,
+            action: FlowAction::Text { text: text.into() },
+        }
+    }
+
+    /// 单步 Quiet 流首个 tick 产出 [Action, Done]——这正是事件泵必须在
+    /// pending 里收场 Done 的事件形态（此前泵只认通道 Done，流卡死）。
+    #[test]
+    fn quiet_single_step_first_tick_emits_action_and_done() {
+        let t0 = Instant::now();
+        let mut flow = pane_runner(vec![pane_text_step("true")], t0, false);
+        let events = flow.tick(t0);
+        assert_eq!(
+            events,
+            vec![
+                FlowEvent::Action {
+                    step: 0,
+                    action: FlowAction::Text {
+                        text: "true".into()
+                    }
+                },
+                FlowEvent::Done,
+            ]
+        );
+        assert_eq!(flow.current_step(), None);
+        // 结束后再 tick/feed 均静默
+        assert!(flow.tick(t0).is_empty());
+        assert!(flow.feed(b"\x1b]133;A\x07$ ", t0).is_empty());
+    }
+
+    /// 两步 Quiet 流首个 tick 只发首步 Action；次步等输出，不连发。
+    #[test]
+    fn quiet_two_step_first_tick_emits_only_first_action() {
+        let t0 = Instant::now();
+        let mut flow = pane_runner(
+            vec![pane_text_step("cd /tmp"), pane_text_step("ls")],
+            t0,
+            false,
+        );
+        let events = flow.tick(t0);
+        assert_eq!(
+            events,
+            vec![FlowEvent::Action {
+                step: 0,
+                action: FlowAction::Text {
+                    text: "cd /tmp".into()
+                }
+            }]
+        );
+        assert_eq!(flow.current_step(), Some(1));
+        // 次步此刻未就绪（await_output=true，尚无输出）
+        assert!(flow.tick(t0).is_empty());
+    }
+
+    /// 无集成：次步在输出后 799ms 不发，满 800ms 静默即发并带 Done。
+    #[test]
+    fn quiet_advance_after_output_settle_window() {
+        let settle = Duration::from_millis(799);
+        let t0 = Instant::now();
+        let mut flow = pane_runner(
+            vec![pane_text_step("cd /tmp"), pane_text_step("ls")],
+            t0,
+            false,
+        );
+        assert_eq!(flow.tick(t0).len(), 1, "首步立即发");
+        let output_at = t0 + Duration::from_secs(1);
+        assert!(flow.feed(b"cd /tmp\r\n$ ", output_at).is_empty());
+        // 799ms：静默未满不放行
+        assert!(flow.tick(output_at + settle).is_empty());
+        // 800ms：放行次步并走到头
+        let events = flow.tick(output_at + Duration::from_millis(800));
+        assert_eq!(
+            events,
+            vec![
+                FlowEvent::Action {
+                    step: 1,
+                    action: FlowAction::Text { text: "ls".into() }
+                },
+                FlowEvent::Done,
+            ]
+        );
+    }
+
+    /// 无集成且始终无输出：等待输出的 Quiet 步到 deadline 走单步超时
+    /// [StepTimeout, Done]（不等 forever）。
+    #[test]
+    fn quiet_step_with_no_output_times_out_to_done() {
+        let timeout = Duration::from_secs(30);
+        let t0 = Instant::now();
+        let mut flow = FlowRunner::new_for_pane(
+            vec![pane_text_step("cd /tmp"), pane_text_step("ls")],
+            timeout,
+            t0,
+            false,
+        )
+        .expect("构造");
+        assert_eq!(flow.tick(t0).len(), 1, "首步立即发");
+        // 超时前静默：无输出也不放行
+        assert!(
+            flow.tick(t0 + timeout - Duration::from_millis(1))
+                .is_empty()
+        );
+        let events = flow.tick(t0 + timeout);
+        assert_eq!(
+            events,
+            vec![FlowEvent::StepTimeout { step: 1 }, FlowEvent::Done]
+        );
+        assert_eq!(flow.current_step(), None);
+    }
+
+    /// 喂入 OSC 133;A 锚点立即推进 Quiet 步（不等静默窗）。
+    #[test]
+    fn quiet_step_advances_immediately_on_prompt_anchor() {
+        let t0 = Instant::now();
+        let mut flow = pane_runner(
+            vec![pane_text_step("cd /tmp"), pane_text_step("ls")],
+            t0,
+            false,
+        );
+        assert_eq!(flow.tick(t0).len(), 1);
+        let events = flow.feed(b"\x1b]133;A\x07$ ", t0 + Duration::from_millis(100));
+        assert_eq!(
+            events,
+            vec![
+                FlowEvent::Action {
+                    step: 1,
+                    action: FlowAction::Text { text: "ls".into() }
+                },
+                FlowEvent::Done,
+            ]
+        );
+    }
+
+    /// 已预置集成（或喂入过任意 OSC 133 子码）：要等输出的步静默满 800ms
+    /// 不放行，只等新的 A 锚点或超时——集成会话的静默不可信；首步仍立即发。
+    #[test]
+    fn quiet_with_integration_ignores_settle_and_waits_anchor() {
+        let t0 = Instant::now();
+        // 预置集成：首步无需等输出，仍立即发
+        let mut flow = pane_runner(
+            vec![pane_text_step("cd /tmp"), pane_text_step("ls")],
+            t0,
+            true,
+        );
+        assert_eq!(flow.tick(t0).len(), 1, "首步立即发");
+        assert!(
+            flow.feed(b"cd /tmp\r\n$ ", t0 + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            flow.tick(t0 + Duration::from_secs(1) + Duration::from_millis(800))
+                .is_empty(),
+            "静默满也不放行"
+        );
+        assert!(
+            flow.tick(t0 + Duration::from_secs(10)).is_empty(),
+            "deadline 前只等锚点"
+        );
+        let events = flow.feed(b"\x1b]133;A\x07$ ", t0 + Duration::from_secs(11));
+        assert!(matches!(events[0], FlowEvent::Action { step: 1, .. }));
+        assert!(matches!(events[events.len() - 1], FlowEvent::Done));
+        // 喂入过任意子码（ESC]133;C）同样置位集成：后续步不再走静默门
+        let mut flow = pane_runner(
+            vec![pane_text_step("cd /tmp"), pane_text_step("ls")],
+            t0,
+            false,
+        );
+        assert_eq!(flow.tick(t0).len(), 1);
+        assert!(
+            flow.feed(b"\x1b]133;C\x07cd /tmp\r\n", t0).is_empty(),
+            "子码本身不是锚点，不放行"
+        );
+        assert!(
+            flow.tick(t0 + Duration::from_millis(900)).is_empty(),
+            "集成置位后静默门失效"
+        );
+    }
+
+    /// Wait 步之后的 Quiet 步无需等输出，Wait 完成后立即放行。
+    #[test]
+    fn quiet_step_after_wait_fires_without_output() {
+        let t0 = Instant::now();
+        let mut flow = pane_runner(
+            vec![
+                FlowStep {
+                    expect: None,
+                    action: FlowAction::Wait { secs: 2 },
+                },
+                pane_text_step("ls"),
+            ],
+            t0,
+            false,
+        );
+        // Wait 未到期：输出喂入也不推进
+        assert!(flow.feed(b"out", t0 + Duration::from_secs(1)).is_empty());
+        assert!(flow.tick(t0 + Duration::from_secs(1)).is_empty());
+        // Wait 到期：推进到 Quiet 步（无 Action）
+        assert!(flow.tick(t0 + Duration::from_secs(2)).is_empty());
+        // Quiet 步无需等输出：下一次 tick 立即发并走到头
+        let events = flow.tick(t0 + Duration::from_secs(2) + Duration::from_millis(1));
+        assert_eq!(
+            events,
+            vec![
+                FlowEvent::Action {
+                    step: 1,
+                    action: FlowAction::Text { text: "ls".into() }
+                },
+                FlowEvent::Done,
+            ]
+        );
+    }
+
+    /// 连接流回归：`new()` 构造的引擎在相同输入下事件序列不变——
+    /// expect=None 仍是 PromptAnchor 门（静默/无输出不触发、只等锚点），
+    /// 正则门与超时转人工行为保持。
+    #[test]
+    fn legacy_new_runner_behavior_unchanged() {
+        let timeout = Duration::from_secs(30);
+        let t0 = Instant::now();
+        // expect=None：等锚点；输出与静默都不触发
+        let mut flow = FlowRunner::new(
+            vec![FlowStep {
+                expect: None,
+                action: FlowAction::Text { text: "x".into() },
+            }],
+            timeout,
+            t0,
+        )
+        .expect("构造");
+        assert!(flow.feed(b"plain output\r\n$ ", t0).is_empty());
+        assert!(flow.tick(t0 + Duration::from_millis(800)).is_empty());
+        assert!(flow.tick(t0 + Duration::from_secs(10)).is_empty());
+        let events = flow.feed(b"\x1b]133;A\x07$ ", t0 + Duration::from_secs(11));
+        assert_eq!(
+            events,
+            vec![
+                FlowEvent::Action {
+                    step: 0,
+                    action: FlowAction::Text { text: "x".into() }
+                },
+                FlowEvent::Done,
+            ]
+        );
+        // 超时转人工：StepTimeout 后流继续（与改动前一致）
+        let mut flow = FlowRunner::new(
+            vec![FlowStep {
+                expect: None,
+                action: FlowAction::Text { text: "x".into() },
+            }],
+            timeout,
+            t0,
+        )
+        .expect("构造");
+        let events = flow.tick(t0 + timeout);
+        assert_eq!(
+            events,
+            vec![FlowEvent::StepTimeout { step: 0 }, FlowEvent::Done],
+            "单步流超时后走到头（Done 随 advance 推进）"
+        );
+        assert_eq!(flow.current_step(), None);
+        // expect 正则门：命中即推进（回归）
+        let mut flow = runner(vec![text_step("token:")]);
+        let events = flow.feed(b"token: ", t0);
+        assert!(matches!(events[0], FlowEvent::Action { step: 0, .. }));
     }
 }

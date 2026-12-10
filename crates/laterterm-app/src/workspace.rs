@@ -16,17 +16,17 @@ use crate::update_check::{self, UpdateCheck};
 use crate::webdav_sync::{SyncOutcome, WebDavTaskKind, WebDavTaskState};
 use gpui::{
     AnimationExt as _, App, AppContext, AsyncApp, Bounds, Context, CursorStyle, DispatchPhase, Div,
-    Edges, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, WeakEntity, Window,
-    anchored, canvas, deferred, div, prelude::FluentBuilder, px, relative, rgb, svg,
+    Edges, Entity, ExternalPaths, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
+    Pixels, Point, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, anchored, canvas, deferred, div, prelude::FluentBuilder, px, relative, rgb, svg,
 };
 use laterterm_config::{
-    Appearance, CommandTemplate, ServerAuthKind, ServerEntry, ServersFile, Settings, Theme,
-    ThemeRegistry, TotpAlgorithm, TotpConfig, TotpEntry, TriggerAction, TriggerRule, WorkflowEntry,
-    WorkflowStep, app_config_dir, deepin_commands_default_path, deepin_default_path, generate_code,
-    load_deepin_commands, load_deepin_servers, load_xshell_sessions, normalize_shortcut,
-    parse_secret_input,
+    Appearance, CommandTemplate, HistoryLog, HistorySource, ServerAuthKind, ServerEntry,
+    ServersFile, Settings, Theme, ThemeRegistry, TotpAlgorithm, TotpConfig, TotpEntry,
+    TriggerAction, TriggerRule, WorkflowEntry, WorkflowStep, app_config_dir,
+    deepin_commands_default_path, deepin_default_path, generate_code, load_deepin_commands,
+    load_deepin_servers, load_xshell_sessions, normalize_shortcut, parse_secret_input,
 };
 use laterterm_core::{
     BackendKind, ProcessSnapshot, RunningProcess, SessionStreams, TerminalSession,
@@ -46,7 +46,7 @@ use laterterm_ui::{
 };
 use notify::Watcher;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +55,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // 设置面板 UI 子模块：迁移函数需访问 WorkspaceView 私有字段/方法，按 Rust
 // 可见性规则挂为 workspace 子模块（平级顶层模块不可见，见 settings_ui.rs 头注）。
+mod history_ui;
 mod settings_ui;
 pub(crate) use self::settings_ui::{
     SCROLL_SPY_EPSILON_PX, SCROLL_SPY_LEAD_PX, SettingsSection, setting_button,
@@ -69,6 +70,9 @@ pub(crate) use self::settings_ui::{PalettePreview, palette_preview};
 
 const TITLEBAR_HEIGHT: f32 = 34.0;
 const PANEL_WIDTH: f32 = 240.0;
+/// 纯步骤流 ticker 周期：窗格流存在期间每此间隔驱动一次事件泵（超时精度
+/// 与静默门响应都按它量化；250ms 与 totp ticker 同量级）。
+const PANE_FLOW_TICK: Duration = Duration::from_millis(250);
 /// 分屏分隔线粗细（px）。render_layout 画线与新建窗格的落位估算
 /// （split_second_size）共用——各写一份的话估算会悄悄偏离实际布局。
 const SPLIT_DIVIDER_SIZE: f32 = 3.0;
@@ -526,7 +530,7 @@ impl WorkflowDraftKind {
             Self::Connect => ("服务器", "服务器面板条目名"),
             Self::Wait => ("等待秒数", "如 5"),
             Self::Totp => ("动态码账户", "动态码面板条目名"),
-            Self::Text => ("文本", "菜单序号等非敏感文本"),
+            Self::Text => ("文本", "要发送的命令或文本"),
             Self::Command => ("命令名", "命令面板条目名"),
         }
     }
@@ -549,6 +553,9 @@ struct WorkflowDraft {
     expect: Entity<CommandTextField>,
     /// Wait 步的秒数输入框（其余 kind 恒 None；引用下拉不适用数字输入）。
     wait_secs: Option<Entity<CommandTextField>>,
+    /// Text 步的自由文本输入框（其余 kind 恒 None）：字面文本不走引用下拉
+    /// ——历史命令保存为工作流后，用户要能在弹窗里直接看到并修改文本。
+    text: Option<Entity<CommandTextField>>,
     selected: String,
 }
 
@@ -558,7 +565,7 @@ enum WorkflowDialog {
     Edit { original: Option<String> },
 }
 
-/// 右面板分区。三个区各成一页，避免面板无限拉长。
+/// 右面板分区。多个区各成一页，避免面板无限拉长。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RightPanelTab {
     #[default]
@@ -566,6 +573,7 @@ enum RightPanelTab {
     Totp,
     Servers,
     Workflows,
+    History,
 }
 
 impl RightPanelTab {
@@ -575,10 +583,17 @@ impl RightPanelTab {
             Self::Totp => "动态码",
             Self::Servers => "服务器",
             Self::Workflows => "工作流",
+            Self::History => "历史",
         }
     }
 
-    const ALL: [Self; 4] = [Self::Commands, Self::Totp, Self::Servers, Self::Workflows];
+    const ALL: [Self; 5] = [
+        Self::Commands,
+        Self::Totp,
+        Self::Servers,
+        Self::Workflows,
+        Self::History,
+    ];
 }
 
 /// 服务器侧面板对话框。Connect 用于缺凭据时补输（可选择记住入密钥环）；
@@ -651,6 +666,30 @@ type PendingSftpResult = (u64, ServerEntry, anyhow::Result<SftpOutcome>);
 struct SftpPromptDialog {
     side: PaneSide,
     kind: SftpPromptKind,
+}
+
+/// 右键「上传/下载」的暂存任务：复用 SFTP 面板的传输队列与执行体
+/// （spawn_transfer_worker 一条传输一条专属连接，断点续传/取消语义同源）。
+/// 目标面板未就绪（未连接/初始目录未解析）时暂存在 workspace，同一服务器
+/// 的面板首个远端列表事件到达后消费。
+pub(crate) enum SftpDirectDrop {
+    /// 上传：本机待传文件列表（远端目标目录在入队时取面板当前远端目录）。
+    Upload { server: String, files: Vec<PathBuf> },
+    /// 下载：远端路径 + 本机落盘路径 + 文件名。
+    Download {
+        server: String,
+        remote_path: String,
+        local_path: PathBuf,
+        file_name: String,
+    },
+}
+
+impl SftpDirectDrop {
+    pub(crate) fn server(&self) -> &str {
+        match self {
+            Self::Upload { server, .. } | Self::Download { server, .. } => server,
+        }
+    }
 }
 
 /// 内置快捷键（不可改，但参与全局冲突检测）。
@@ -978,6 +1017,11 @@ pub(crate) fn merge_entries_into(
     (added, skipped_dup, skipped_bad, cleared_jumps)
 }
 
+/// 命令历史采集事件：终端视图的采集回调交回的 (来源窗格, 用户回车提交的命令行)。
+/// 采集回调在 TerminalView lease 内执行，只能把它发进通道，由
+/// [`WorkspaceView::start_history_pump`] 在按键事件之外的 effect 轮次消费。
+type HistoryCapture = (PaneId, laterterm_termview::CapturedCommand);
+
 struct Pane {
     id: PaneId,
     title: String,
@@ -1005,7 +1049,8 @@ struct Pane {
     /// process_transfer_events 泵消费。Receiver 随窗格回收丢弃，迟到 send
     /// 静默失败（flume 语义）。
     transfer_rx: flume::Receiver<laterterm_transfer::TransferEvent>,
-    /// 登录流运行态（SSH 会话装配时 entry.flow 存在则 Some；Done/中止清
+    /// 工作流运行态（连接流在 SSH 会话装配时 entry.flow 存在则 Some、纯步骤流
+    /// 在 start_pane_flow 启动时 Some；Done/中止清
     /// None）：render 期 process_flow_events 泵消费事件 + 超时驱动，chip
     /// 显示进度、× 中止。
     flow: Option<PaneFlowState>,
@@ -1016,15 +1061,52 @@ struct Pane {
     status: TabStatus,
 }
 
-/// 窗格登录流运行态：runner 由读线程（feed）与主线程（tick/abort）共享
-/// （Mutex 串行化，两侧都是低频短临界区）；`current`/`total` 供 chip 显示，
-/// 由事件泵推进。
+/// 窗格工作流运行态：runner 由读线程/输出回调（feed）与主线程（tick/abort）
+/// 共享（Mutex 串行化，两侧都是低频短临界区）；`current`/`total` 供 chip 显示，
+/// 由事件泵推进。连接流（SSH 会话装饰器）与纯步骤流（焦点窗格）共用本结构。
 struct PaneFlowState {
+    /// 工作流名（toast / chip 用）。
     server: String,
     runner: Arc<Mutex<crate::flow::FlowRunner>>,
+    /// 动作事件回主线程的通道：连接流由 FlowReader（读线程 tee）发送，
+    /// 纯步骤流由输出回调 tap 发送——两条装配路径共用一个消费泵。
+    events_tx: flume::Sender<crate::flow::FlowEvent>,
     rx: flume::Receiver<crate::flow::FlowEvent>,
     current: usize,
     total: usize,
+    /// 纯步骤流的输出 tap 守卫（tap.is_some() 即「焦点窗格流」——泵的
+    /// 单步超时按此区分「中止」与「转人工继续」）；连接流恒 None。
+    tap: Option<FlowTapGuard>,
+}
+
+/// 纯步骤流的输出 tap 注册表：PaneId → (runner, 事件通道)。
+/// create_terminal_view 的输出回调查到本窗格句柄才把输出喂给 runner——
+/// 与 FlowReader（连接流读线程 tee）同一模式：feed 在会话输出路径上，
+/// 事件经通道回主线程泵。每工作区一份，随 WorkspaceView 创建。
+#[derive(Clone, Default)]
+struct FlowTapRegistry(Arc<Mutex<BTreeMap<PaneId, FlowTapHandle>>>);
+
+/// 注册表条目：句柄可克隆进输出回调（回调先取句柄再 feed，注册表锁不跨
+/// feed 持有）。
+#[derive(Clone)]
+struct FlowTapHandle {
+    runner: Arc<Mutex<crate::flow::FlowRunner>>,
+    events_tx: flume::Sender<crate::flow::FlowEvent>,
+}
+
+/// 注册表守卫：随 PaneFlowState 存活，Drop（流结束/中止/窗格回收）时摘除
+/// 本窗格句柄——输出回调查不到句柄即停止喂入。
+struct FlowTapGuard {
+    registry: FlowTapRegistry,
+    pane_id: PaneId,
+}
+
+impl Drop for FlowTapGuard {
+    fn drop(&mut self) {
+        if let Ok(mut taps) = self.registry.0.lock() {
+            taps.remove(&self.pane_id);
+        }
+    }
 }
 
 /// 窗格内进行中的终端内传输（进度浮条 overlay 的数据源）。
@@ -1296,6 +1378,68 @@ pub struct WorkspaceView {
     onboarding_rx: flume::Receiver<ProbeResults>,
     broadcast_tx: flume::Sender<(PaneId, Vec<u8>)>,
     broadcast_rx: flume::Receiver<(PaneId, Vec<u8>)>,
+    /// 命令历史采集通道（独立于广播通道：broadcast_rx 被广播泵独占消费）。
+    /// create_terminal_view 把 history_tx 挂进每个终端视图的采集回调。
+    history_tx: flume::Sender<HistoryCapture>,
+    history_rx: flume::Receiver<HistoryCapture>,
+    /// 纯步骤流输出 tap 注册表：create_terminal_view 把句柄查找挂进每个终端
+    /// 视图的输出回调；start_pane_flow 运行期为对应窗格注册/摘除句柄。
+    flow_tap: FlowTapRegistry,
+    /// 命令历史内存表（最新在前）。启动加载见 ensure_history_loaded，落盘见
+    /// flush_history；不进 settings.toml，也不随 WebDAV 同步。
+    history: HistoryLog,
+    /// 历史文件路径（None = 用户默认路径；测试注入临时路径。cfg(test) 下未注入即
+    /// 不读不写，口径同 settings_save_path）。
+    history_path: Option<PathBuf>,
+    /// 历史文件是否已加载过（首帧 render 或首次记录时执行一次）。
+    history_loaded: bool,
+    /// 历史文件读取失败：本次运行内存照常记录，但不写盘——绝不用只含新命令的
+    /// 内存表覆盖读不出来的文件。
+    history_load_failed: bool,
+    /// 内存表有未落盘的变更。
+    history_dirty: bool,
+    /// 防抖落盘任务（变更后 2s）；每次变更整体替换，被换掉的 Task 随 drop 取消。
+    history_flush: Option<gpui::Task<()>>,
+    /// 上次落盘后文件的 (长度, mtime)。落盘前与现值不一致即认定别的进程写过，
+    /// 先重读磁盘取并集再写——应用无单实例保护，两个进程不得互相吞条目。
+    history_disk_stamp: Option<(u64, Option<SystemTime>)>,
+    /// 本进程删除过的条目键（墓碑）：合并磁盘时跳过，防别的进程把删掉的条目写回。
+    history_deleted_keys: HashSet<(HistorySource, String)>,
+    /// 「清空历史」的两段确认标志（设置卡与历史面板共用）：第一次点击置位，
+    /// 第二次才真清。
+    history_clear_confirm: bool,
+    /// 历史搜索词（小写保存；空 = 不过滤）。匹配 = 命令原文小写含子串，或
+    /// 来源标签含子串（输入服务器名即只留该服务器的命令）。
+    history_query: String,
+    /// 历史多选（运行期 id，点击顺序即「存为工作流」的步骤顺序）。渲染走
+    /// [`Self::history_selection_snapshot`] 快照，帧间只克隆 Arc。
+    history_selection: Vec<u64>,
+    /// 选择集快照：history_row 变更时刷新，uniform_list 闭包只捕获 Arc。
+    history_selection_snapshot: Arc<Vec<u64>>,
+    /// 行数据缓存（按条目 id）：text/masked 逐行只算一次；重建视图时增量刷新。
+    history_rows: HashMap<u64, Arc<history_ui::HistoryRowData>>,
+    /// 过滤后的视图快照（最新在前，经 matches_query 过滤）。
+    history_view: Arc<Vec<Arc<history_ui::HistoryRowData>>>,
+    /// 内存表或搜索词有变 → 视图待重建。惰性：只有历史页签可见时才在
+    /// render 期重建（1 万条连续回车、页签关着时零重算）。
+    history_view_dirty: bool,
+    /// 历史搜索框（历史页签首帧懒建）；订阅存 [`Self::history_search_subscription`]。
+    history_search: Option<Entity<CommandTextField>>,
+    /// 搜索框的 CommandTextChanged 订阅：Subscription 析构即退订，必须活到
+    /// 字段销毁（与 tab_rename_submit 同款纪律）。
+    #[allow(dead_code)]
+    history_search_subscription: Option<gpui::Subscription>,
+    /// 「显示原文」会话级开关（不持久化）：默认面板显示打码文本。
+    history_reveal: bool,
+    /// 历史面板「删除」的两段确认标志：第一次点击置位，第二次才真删。
+    history_delete_confirm: bool,
+    /// 应用退出观察者：macOS dock「退出」（NSApplication terminate:）不经
+    /// windowShouldClose，工作区 shutdown 不执行；gpui App::shutdown 会跑
+    /// on_app_quit 观察者，这里把防抖窗口内的命令历史落盘。窗口关闭路径已
+    /// flush 过的话本次是空操作（flush_history_now 幂等）。Subscription 析构
+    /// 即退订，必须活到实体销毁。
+    #[allow(dead_code)]
+    _app_quit_subscription: Option<gpui::Subscription>,
     /// 当前高亮的设置分区（scroll-spy 写、导航点击写、绘制消费）。
     settings_section: SettingsSection,
     /// 待执行的导航跳转（Some = 本帧 prepaint 消费 scroll_to_top_of_item，
@@ -1443,6 +1587,13 @@ pub struct WorkspaceView {
     sftp_prompt: Option<SftpPromptDialog>,
     sftp_prompt_fields: Vec<(String, Entity<CommandTextField>)>,
     sftp_prompt_subscriptions: Vec<gpui::Subscription>,
+    /// 右键直达传输的暂存任务（目标面板未就绪时暂存；同一服务器的面板
+    /// 远端目录解析完成后消费——见 sftp_direct_enqueue / flush_sftp_direct_drop）。
+    sftp_direct_drop: Option<SftpDirectDrop>,
+    /// 右键「下载文件…」远端路径输入弹窗（立即弹，不依赖面板已连接）。
+    sftp_download_field: Option<Entity<CommandTextField>>,
+    sftp_download_sub: Option<gpui::Subscription>,
+    sftp_download_server: Option<String>,
     /// 多行粘贴确认弹窗（None = 关闭）。text 为弹窗打开时的剪贴板快照。
     paste_confirm: Option<PasteConfirmState>,
     /// 关闭运行中终端的二次确认弹窗（None = 关闭）。
@@ -1501,6 +1652,8 @@ impl WorkspaceView {
         let themes = ThemeRegistry::load();
         let (shortcut_tx, shortcut_rx) = flume::unbounded();
         let (broadcast_tx, broadcast_rx) = flume::unbounded();
+        let (history_tx, history_rx) = flume::unbounded();
+        let flow_tap = FlowTapRegistry::default();
         let (sftp_events_tx, sftp_events_rx) = flume::unbounded();
         // 审计枢纽：先于首窗格建好（tap 克隆同源），初始规则集就位
         let (audit_hub, trigger_rx) = crate::audit::AuditHub::new();
@@ -1527,6 +1680,8 @@ impl WorkspaceView {
             &theme,
             shortcut_tx.clone(),
             broadcast_tx.clone(),
+            history_tx.clone(),
+            flow_tap.clone(),
             &audit_hub,
             initial_cols,
             initial_rows,
@@ -1623,6 +1778,10 @@ impl WorkspaceView {
             sftp_prompt: None,
             sftp_prompt_fields: Vec::new(),
             sftp_prompt_subscriptions: Vec::new(),
+            sftp_direct_drop: None,
+            sftp_download_field: None,
+            sftp_download_sub: None,
+            sftp_download_server: None,
             paste_confirm: None,
             close_confirm: None,
             notice_toast: None,
@@ -1695,6 +1854,29 @@ impl WorkspaceView {
             onboarding_rx,
             broadcast_tx,
             broadcast_rx,
+            history_tx,
+            history_rx,
+            flow_tap,
+            history: HistoryLog::default(),
+            history_path: None,
+            history_loaded: false,
+            history_load_failed: false,
+            history_dirty: false,
+            history_flush: None,
+            history_disk_stamp: None,
+            history_deleted_keys: HashSet::new(),
+            history_clear_confirm: false,
+            history_query: String::new(),
+            history_selection: Vec::new(),
+            history_selection_snapshot: Arc::new(Vec::new()),
+            history_rows: HashMap::new(),
+            history_view: Arc::new(Vec::new()),
+            history_view_dirty: true,
+            history_search: None,
+            history_search_subscription: None,
+            history_reveal: false,
+            history_delete_confirm: false,
+            _app_quit_subscription: None,
         };
         // 仅启动路径监听真实配置目录：测试直连构造若也挂 watcher，CI 上首个
         // 测试 ensure_settings_file 落盘 settings.toml 的 create 事件会广播给
@@ -1705,6 +1887,16 @@ impl WorkspaceView {
         }
         view.start_shortcut_pump(cx);
         view.start_broadcast_pump(cx);
+        view.start_history_pump(cx);
+        // 应用级退出兜底：macOS dock「退出」（NSApplication terminate:）不经
+        // windowShouldClose，request_window_close 里的 shutdown 不会执行；gpui
+        // App::shutdown 会跑 on_app_quit 观察者（回调体同步执行后才进入 100ms
+        // 等待窗口），这里补上防抖窗口内的命令历史落盘。窗口关闭路径已 flush
+        // 过的话本次无未落盘变更，是零 IO 的空操作。
+        view._app_quit_subscription = Some(cx.on_app_quit(|workspace, _cx| {
+            workspace.flush_history_now();
+            async {}
+        }));
         view.start_totp_ticker(cx);
         view.start_sftp_pump(cx);
         view.start_quake_pump(cx);
@@ -2054,6 +2246,236 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    // ------------------------------------------------------------------
+    // 命令历史：采集 → 门控 → 内存表 → 防抖落盘
+    // ------------------------------------------------------------------
+
+    /// 命令历史采集泵：终端视图的采集回调只把 (窗格, 命令行) 发进通道（回调在
+    /// TerminalView lease 内，同步 update 工作区会 double lease），这里在按键事件
+    /// 之外的 effect 轮次消费。与广播泵同构，但通道独立、不受广播开关影响。
+    fn start_history_pump(&self, cx: &mut Context<Self>) {
+        let rx = self.history_rx.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok((pane_id, captured)) = rx.recv_async().await {
+                if this
+                    .update(cx, |workspace, cx| {
+                        workspace.record_history(pane_id, captured, cx)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 历史文件路径。测试构建只认注入的 `history_path`，未注入 = 不读不写：
+    /// XDG_STATE_HOME 在 gate 与 CI 都没有被隔离，默认路径在测试里就是不设防的
+    /// （口径同 [`Self::persist_settings`]）。生产路径：注入值优先，否则状态目录下
+    /// 的 history.jsonl。
+    fn history_file(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            self.history_path.clone()
+        }
+        #[cfg(not(test))]
+        {
+            self.history_path
+                .clone()
+                .or_else(laterterm_config::history_path)
+        }
+    }
+
+    /// 启动加载（幂等）。首帧 render 与 [`Self::record_history`] 开头都会调用，且
+    /// 不受记录开关影响——设置卡的「清空历史（N 条）」读条数时数据必须已加载。
+    ///
+    /// 文件不存在 = 空表；其它读错误置 `history_load_failed`：本次运行不写盘，
+    /// 绝不用只含新命令的内存表覆盖读不出来的文件（eprintln 只此一次）。文件里的
+    /// 坏行由 HistoryLog 丢弃，丢过行就置脏，下次落盘顺带把它们清出文件。
+    fn ensure_history_loaded(&mut self) {
+        if self.history_loaded {
+            return;
+        }
+        self.history_loaded = true;
+        let Some(path) = self.history_file() else {
+            return;
+        };
+        let (log, skipped) = match HistoryLog::load_from(&path) {
+            Ok(loaded) => loaded,
+            // load_from 目前把「文件不存在」归为空表；这里仍按 NotFound 兜一层，
+            // 契约落在本边界上，不随 load_from 的实现漂移。
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                (HistoryLog::default(), 0)
+            }
+            Err(error) => {
+                self.history_load_failed = true;
+                eprintln!("读取命令历史文件失败，本次运行不会写入: {error:#}");
+                return;
+            }
+        };
+        self.history = log;
+        self.history_dirty = skipped > 0;
+        // 坏行被丢弃 → 面板视图与内存表可能不一致，置脏等页签可见时重建。
+        self.history_view_dirty = skipped > 0;
+    }
+
+    /// 采集回调交回一条命令行：先过记录开关与提示符门控，再按来源窗格归入内存表。
+    /// 来源 = SSH 窗格的服务器条目名，否则本地（窗格已回收也记本地）。
+    fn record_history(
+        &mut self,
+        pane_id: PaneId,
+        captured: laterterm_termview::CapturedCommand,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_history_loaded();
+        if !self.settings.appearance.record_command_history {
+            return;
+        }
+        // 门控是启发式的：打码回显、程序提示符、续行提示符、stdin 正文、敏感问答
+        // 一律不入史（规则全文见 crate::history）。
+        if crate::history::is_mask_echo(&captured.text)
+            || !crate::history::prompt_is_capturable(&captured.prompt, captured.alt_screen)
+        {
+            return;
+        }
+        let source = self
+            .pane(pane_id)
+            .and_then(|pane| pane.ssh_link.as_ref())
+            .map(|link| HistorySource::ssh(link.entry.name.clone()))
+            .unwrap_or_else(HistorySource::local);
+        if self.history.push(&captured.text, source, unix_time_secs()) {
+            self.history_changed(cx);
+        }
+    }
+
+    /// 历史内存表有变更：置脏（内存表与面板视图）、通知重绘，并把落盘推迟
+    /// 2s（连续输入合并成一次写）。槽内旧任务随替换被 drop，即取消（gpui
+    /// Task 语义）。面板视图的重建是惰性的：只有历史页签可见时才在 render
+    /// 期按脏标记重算。
+    fn history_changed(&mut self, cx: &mut Context<Self>) {
+        self.history_dirty = true;
+        self.history_view_dirty = true;
+        cx.notify();
+        self.history_flush = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |workspace, cx| workspace.flush_history(cx));
+        }));
+    }
+
+    /// 防抖到点的落盘：只写有未落盘变更且文件读得出来的内存表；并入别的进程写的
+    /// 条目时通知重绘。写失败只 eprintln 并保持脏，退出时再试一次。
+    fn flush_history(&mut self, cx: &mut Context<Self>) {
+        self.history_flush = None;
+        if !self.history_dirty || self.history_load_failed {
+            return;
+        }
+        let Some(path) = self.history_file() else {
+            return;
+        };
+        self.history_dirty = false;
+        match self.write_history_to_disk(&path) {
+            // 并入了别的进程写的条目：面板视图置脏，等页签可见时重建。
+            Ok(merged) if merged > 0 => {
+                self.history_view_dirty = true;
+                cx.notify();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.history_dirty = true;
+                eprintln!("保存命令历史失败: {error:#}");
+            }
+        }
+    }
+
+    /// 退出前的同步落盘（无 cx：shutdown 拿不到 Context）。只在有未落盘变更时写：
+    /// 干净退出零 IO，也不会用启动时读到的旧表覆盖别的进程后来写入的条目。
+    fn flush_history_now(&mut self) {
+        self.history_flush = None;
+        if !self.history_dirty || self.history_load_failed {
+            return;
+        }
+        let Some(path) = self.history_file() else {
+            return;
+        };
+        self.history_dirty = false;
+        if let Err(error) = self.write_history_to_disk(&path) {
+            eprintln!("退出前保存命令历史失败: {error:#}");
+        }
+    }
+
+    /// 落盘核心（防抖到点、退出、清空共用）：比对文件戳 → 别的进程写过就重读磁盘
+    /// 取并集 → 整文件原子重写 → 记下新戳。返回并入条数，>0 时调用方负责重绘。
+    ///
+    /// 剔除都在 [`HistoryLog::merge`] 里完成：水位线取两边最大、`ts` 不大于水位线的
+    /// 条目不并入；`skip` 谓词返回 true 即跳过，这里传「命中墓碑」（本进程删过的
+    /// 条目）。单进程常态下只多一次 metadata 调用。
+    fn write_history_to_disk(&mut self, path: &Path) -> anyhow::Result<usize> {
+        let mut merged = 0;
+        if history_file_stamp(path) != self.history_disk_stamp {
+            let (disk, _skipped) = HistoryLog::load_from(path)?;
+            let tombstones = &self.history_deleted_keys;
+            merged = self.history.merge(&disk, |entry| {
+                tombstones.contains(&(entry.source.clone(), entry.text.clone()))
+            });
+        }
+        self.history.save_to(path)?;
+        self.history_disk_stamp = history_file_stamp(path);
+        Ok(merged)
+    }
+
+    /// 「清空历史」按钮：两段确认——第一次只置确认标志（按钮转为确认态），第二次
+    /// 才真清。设置卡与历史面板共用同一标志。
+    fn request_clear_history(&mut self, cx: &mut Context<Self>) {
+        if !self.history_clear_confirm {
+            self.history_clear_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.history_clear_confirm = false;
+        self.clear_history(cx);
+    }
+
+    /// 清空命令历史：表清空、墓碑清空、水位线抬到当前时刻，并立即同步落盘——
+    /// 文件只剩水位线行，别的进程下次合并时读到它，把自己内存里的旧条目也丢掉。
+    /// 历史文件读不出来 / 写不进去时只清内存：磁盘上的旧记录原样保留，如实提示
+    /// （文件里是命令原文，失败仍弹「已清空」会把含口令的旧记录伪装成已清除）。
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        self.history.clear(unix_time_secs());
+        self.history_deleted_keys.clear();
+        self.history_dirty = true;
+        // 历史面板视图同步失效（设置卡清空后页签再开也必须看到空表）。
+        self.history_view_dirty = true;
+        if self.history_load_failed {
+            self.show_server_error_toast(
+                "已清空本次运行的命令历史；历史文件读取失败，磁盘上的旧记录未清除",
+                cx,
+            );
+            return;
+        }
+        let mut disk_clear_failed = false;
+        if let Some(path) = self.history_file() {
+            self.history_dirty = false;
+            if let Err(error) = self.write_history_to_disk(&path) {
+                self.history_dirty = true;
+                disk_clear_failed = true;
+                eprintln!("清空命令历史后落盘失败: {error:#}");
+            }
+        }
+        if disk_clear_failed {
+            self.show_server_error_toast(
+                "已清空本次运行的命令历史；磁盘写入失败，磁盘上的旧记录未清除",
+                cx,
+            );
+        } else {
+            self.show_server_notice_toast("已清空命令历史", cx);
+        }
+    }
+
     fn handle_shortcut(
         &mut self,
         shortcut: WorkspaceShortcut,
@@ -2336,6 +2758,20 @@ impl WorkspaceView {
             .unwrap_or_else(|| self.panes[0].terminal.clone())
     }
 
+    /// 当前标签的焦点窗格（条目 + id，find 写法）。不能走 focused_pane_id()：
+    /// 补位路径（最后窗格退出 → tabs 清空后 spawn_tab）会带着空 tabs 进来，
+    /// active_tab() 的直接索引会越界（同 focused_pane_cwd 口径）。空态/焦点
+    /// 窗格已回收 → None。
+    fn focused_pane_entry(&self) -> Option<(PaneId, &Pane)> {
+        let focused = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == self.active_tab)
+            .map(|tab| tab.focused_pane)?;
+        let pane = self.pane(focused)?;
+        Some((pane.id, pane))
+    }
+
     fn focus_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab_index) = self.tabs.iter().position(|tab| tab.layout.contains(id)) {
             if self.active_tab != self.tabs[tab_index].id {
@@ -2533,6 +2969,8 @@ impl WorkspaceView {
             cx.weak_entity(),
             self.shortcut_tx.clone(),
             self.broadcast_tx.clone(),
+            self.history_tx.clone(),
+            self.flow_tap.clone(),
             self.ui_colors(),
             cx,
         );
@@ -3460,6 +3898,7 @@ impl WorkspaceView {
             || self.server_dialog.is_some()
             || self.server_import_dialog.is_some()
             || self.sftp_prompt.is_some()
+            || self.sftp_download_field.is_some()
             || self.tab_rename_field.is_some()
             || self.panel_shortcut_dialog.is_some()
             || self.server_save.is_some()
@@ -3535,11 +3974,13 @@ impl WorkspaceView {
     }
 
     /// 把文本原样写进目标窗格 PTY（bracketed paste 仓库无实现，维持直写口径）；
-    /// 窗格已回收则静默丢弃。
+    /// 窗格已回收则静默丢弃。走 paste_input 而非 write_input：粘贴是「不带换行写入
+    /// 用户输入行」，采集引擎据此在空行上标起点，随后追加键入再回车能采到完整命令
+    /// （write_input 不通知引擎，回车只会记下追加部分）。
     fn paste_to_pane(&self, pane: PaneId, text: &str, cx: &mut Context<Self>) {
         if let Some(pane) = self.pane(pane) {
             let terminal = pane.terminal.clone();
-            terminal.update(cx, |view, _| view.write_input(text.as_bytes()));
+            terminal.update(cx, |view, _| view.paste_input(text.as_bytes()));
         }
     }
 
@@ -3690,6 +4131,26 @@ impl WorkspaceView {
                 }
             }),
         ));
+        // SSH 窗格才有的传输入口（与标签栏徽章同口径：ssh_link 判别）：
+        // 上传多选本机文件 → 面板当前远端目录；下载填远端路径 → 设置的
+        // 下载目录。面板未连接时自动走连接流，连上后自动入队。
+        if pane.is_some_and(|pane| pane.ssh_link.is_some()) {
+            items.push(item(
+                &ui,
+                cx,
+                "上传文件…",
+                true,
+                Box::new(move |this, _, cx| this.begin_menu_upload(menu_pane, cx)),
+            ));
+            items.push(item(
+                &ui,
+                cx,
+                "下载文件…",
+                true,
+                Box::new(move |this, window, cx| this.begin_menu_download(menu_pane, window, cx)),
+            ));
+            items.push(separator());
+        }
         items.push(separator());
         items.push(item(
             &ui,
@@ -4609,7 +5070,13 @@ impl WorkspaceView {
         let Ok(mut watcher) =
             notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
                 match event {
-                    Ok(event) if config_event_requires_reload(&event.kind) => {
+                    // 纯历史文件事件忽略：macOS 默认状态目录与配置目录相同，历史
+                    // 每次落盘都会触发一次主线程重读设置与全部主题（is_history_file_event
+                    // 的「全部命中」口径保证混进别的路径时照旧重载）。
+                    Ok(event)
+                        if config_event_requires_reload(&event.kind)
+                            && !crate::history::is_history_file_event(&event.paths) =>
+                    {
                         let _ = event_tx.send(());
                     }
                     Err(error) => eprintln!("配置监听失败: {error}"),
@@ -4842,7 +5309,7 @@ impl WorkspaceView {
         self.focus_pane(pane_id, window, cx);
     }
 
-    // ---------- 工作流（右面板第 4 页签：CRUD + 运行） ----------
+    // ---------- 工作流（右面板页签：CRUD + 运行） ----------
 
     fn workflow_draft_of(
         step: &laterterm_config::WorkflowStep,
@@ -4870,7 +5337,7 @@ impl WorkspaceView {
             expect: cx.new(|cx| {
                 CommandTextField::new(
                     step.expect().unwrap_or_default().to_owned(),
-                    "expect 正则（留空等提示符）",
+                    "留空 = 上一步结束后发送：有 Shell 集成时等提示符标记，无集成时等输出静默约 0.8 秒",
                     cx,
                 )
             }),
@@ -4880,6 +5347,9 @@ impl WorkspaceView {
                     _ => String::new(),
                 };
                 cx.new(|cx| CommandTextField::new(secs, "如 5", cx))
+            }),
+            text: (kind == WorkflowDraftKind::Text).then(|| {
+                cx.new(|cx| CommandTextField::new(content_value.clone(), "要发送的命令或文本", cx))
             }),
             selected: content_value,
         }
@@ -4894,9 +5364,12 @@ impl WorkspaceView {
         WorkflowDraft {
             kind,
             expect: cx
-                .new(|cx| CommandTextField::new(String::new(), "expect 正则（留空等提示符）", cx)),
+                .new(|cx| CommandTextField::new(String::new(), "留空 = 上一步结束后发送：有 Shell 集成时等提示符标记，无集成时等输出静默约 0.8 秒", cx)),
             wait_secs: (kind == WorkflowDraftKind::Wait)
                 .then(|| cx.new(|cx| CommandTextField::new(String::new(), "如 5", cx))),
+            text: (kind == WorkflowDraftKind::Text).then(|| {
+                cx.new(|cx| CommandTextField::new(String::new(), "要发送的命令或文本", cx))
+            }),
             selected: self
                 .workflow_candidates(kind)
                 .first()
@@ -4937,16 +5410,30 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let original = entry.map(|item| item.name.clone());
+        self.load_workflow_draft(entry.cloned().unwrap_or_default(), original, window, cx);
+    }
+
+    /// 编辑弹窗的字段装配（`edit_workflow` 与历史「存为工作流」共用）：
+    /// original = Some(原名) 即编辑态（保存时按原名做改名查重），None = 新建
+    /// 态。entry.steps 为空时补 连接+命令 两步占位（「新建工作流」的起步
+    /// 口径不变；历史入口的预填步骤非空，不会走到这里）。
+    fn load_workflow_draft(
+        &mut self,
+        entry: laterterm_config::WorkflowEntry,
+        original: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.workflow_fields.clear();
-        let draft = entry.cloned().unwrap_or_default();
         for (label, value, placeholder) in [
-            ("名称", draft.name.clone(), "如 跳板全流程"),
-            ("备注", draft.note.clone(), "备注（可选）"),
+            ("名称", entry.name.clone(), "如 跳板全流程"),
+            ("备注", entry.note.clone(), "备注（可选）"),
         ] {
             let field = cx.new(|cx| CommandTextField::new(value, placeholder, cx));
             self.workflow_fields.push((label.into(), field));
         }
-        self.workflow_step_drafts = draft
+        self.workflow_step_drafts = entry
             .steps
             .iter()
             .map(|step| Self::workflow_draft_of(step, cx))
@@ -4959,13 +5446,71 @@ impl WorkspaceView {
                 .push(self.empty_workflow_draft(WorkflowDraftKind::Command, cx));
         }
         self.workflow_timeout =
-            Some(cx.new(|cx| CommandTextField::new(draft.step_timeout_secs.to_string(), "秒", cx)));
-        self.workflow_dialog = Some(WorkflowDialog::Edit {
-            original: entry.map(|item| item.name.clone()),
-        });
+            Some(cx.new(|cx| CommandTextField::new(entry.step_timeout_secs.to_string(), "秒", cx)));
+        self.workflow_dialog = Some(WorkflowDialog::Edit { original });
         self.workflow_error = None;
         focus_first_field(&self.workflow_fields, window, cx);
         cx.notify();
+    }
+
+    /// 历史命令 → 新工作流（历史面板「存为工作流」）：每条命令一步
+    /// WorkflowStep::Text（expect 留空），顺序 = 用户点击选择的顺序。文本
+    /// 内联进 settings.toml——工作流随 WebDAV 同步而历史不同步，按 id 引用
+    /// 会换机悬空。名称「历史 N 步」撞名时追加「 (2)」「 (3)」递增。所选
+    /// 含疑似敏感内容时在弹窗红字提示（先例 workflow_error 就地显示）。
+    fn new_workflow_from_history(
+        &mut self,
+        commands: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base_name = format!("历史 {} 步", commands.len());
+        let mut name = base_name.clone();
+        let mut serial = 2;
+        while self.settings.workflows.iter().any(|item| item.name == name) {
+            name = format!("{base_name} ({serial})");
+            serial += 1;
+        }
+        let entry = laterterm_config::WorkflowEntry {
+            name,
+            note: String::new(),
+            shortcut: None,
+            step_timeout_secs: laterterm_config::workflows::DEFAULT_STEP_TIMEOUT_SECS,
+            steps: commands
+                .iter()
+                .map(|text| laterterm_config::WorkflowStep::Text {
+                    expect: None,
+                    text: text.clone(),
+                })
+                .collect(),
+        };
+        // 预填后的前置提示（弹窗顶部红字，保存时 validate 是最终防线）：历史
+        // 侧上限 8192 字、工作流单步上限 4096 字，超长条目能进面板但直接保存
+        // 必被拒绝——提前说明，避免用户到保存时才撞错；敏感内容提示照旧。
+        let mut warnings: Vec<String> = Vec::new();
+        if commands
+            .iter()
+            .any(|text| history_ui::mask_sensitive(text).is_some())
+        {
+            warnings.push(
+                "含疑似敏感内容的命令已原样填入：工作流会随 settings.toml 同步，请确认无误".into(),
+            );
+        }
+        let oversized = commands
+            .iter()
+            .filter(|text| text.chars().count() > laterterm_config::workflows::MAX_TEXT_LEN)
+            .count();
+        if oversized > 0 {
+            warnings.push(format!(
+                "有 {oversized} 条命令超过单步文本上限（{} 字），已原样填入：请先在步骤里缩短，否则保存会被拒绝",
+                laterterm_config::workflows::MAX_TEXT_LEN
+            ));
+        }
+        self.load_workflow_draft(entry, None, window, cx);
+        if !warnings.is_empty() {
+            self.workflow_error = Some(warnings.join("；"));
+            cx.notify();
+        }
     }
 
     /// 保存工作流：读回草稿 → upsert（validate 报错留弹窗）→ 落盘。
@@ -4983,10 +5528,13 @@ impl WorkspaceView {
             .workflow_step_drafts
             .iter()
             .map(|draft| {
-                // Wait 步读秒数输入框；其余读下拉选中值
-                let content = match &draft.wait_secs {
-                    Some(field) => field.read(cx).value().to_owned(),
-                    None => draft.selected.clone(),
+                // Wait 步读秒数输入框；Text 步读自由文本框；其余读下拉选中值
+                let content = if let Some(field) = &draft.wait_secs {
+                    field.read(cx).value().to_owned()
+                } else if let Some(field) = &draft.text {
+                    field.read(cx).value().to_owned()
+                } else {
+                    draft.selected.clone()
                 };
                 workflow_step_from_values(draft.kind, draft.expect.read(cx).value(), &content)
             })
@@ -5156,6 +5704,11 @@ impl WorkspaceView {
             draft.kind = kind;
             // 跨面板名字无意义：切 kind 后重置为新面板候选第一项
             draft.selected = fallback.unwrap_or_default();
+            // Text 步的自由文本输入随 kind 惰性建/销（切走 = 丢弃未保存的
+            // 文本草稿，与 wait_secs 的随 kind 生灭一致）。
+            draft.text = (kind == WorkflowDraftKind::Text).then(|| {
+                cx.new(|cx| CommandTextField::new(String::new(), "要发送的命令或文本", cx))
+            });
             cx.notify();
         }
     }
@@ -5174,8 +5727,9 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// 运行工作流：connect 步决定目标服务器，走既有连接流程（认证层应答
-    /// 与会话层引擎随请求带走，见 begin_workflow_connect / finish_ssh_connect）。
+    /// 运行工作流：首步 connect 决定目标服务器，走既有连接流程（认证层应答
+    /// 与会话层引擎随请求带走，见 begin_workflow_connect / finish_ssh_connect）；
+    /// 无 connect 的纯步骤流在当前焦点窗格上顺序执行（start_pane_workflow）。
     fn run_workflow(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(workflow) = self
             .settings
@@ -5186,12 +5740,14 @@ impl WorkspaceView {
         else {
             return;
         };
-        let server = workflow
-            .connect_server()
-            .map(str::to_owned)
-            .unwrap_or_default();
-        if server.is_empty() {
-            self.show_server_error_toast(format!("工作流「{name}」没有连接步骤，无法运行"), cx);
+        let Some(server) = workflow.connect_server().map(str::to_owned) else {
+            // 纯步骤流：没有连接步骤，在焦点窗格上运行
+            self.start_pane_workflow(&workflow, cx);
+            return;
+        };
+        // 防御：未经 validate 的数据（手改 settings.toml）可能带空服务器名
+        if server.trim().is_empty() {
+            self.show_server_error_toast(format!("工作流「{name}」的连接步骤没有指定服务器"), cx);
             return;
         }
         // 服务器存在性运行期校验（跨面板引用，编辑期不查存在性）
@@ -5203,6 +5759,131 @@ impl WorkspaceView {
             return;
         }
         self.begin_workflow_connect(&server, ConnectDest::Shell, Some(workflow), cx);
+    }
+
+    /// 纯步骤流（无 connect 的工作流）入口：目标 = 当前焦点窗格。集成判定
+    /// 交给 [`Self::start_pane_flow`] 现场读 prompt_marks()（启动瞬间的快照）。
+    fn start_pane_workflow(&mut self, workflow: &WorkflowEntry, cx: &mut Context<Self>) {
+        let Some((pane_id, _pane)) = self.focused_pane_entry() else {
+            self.show_server_error_toast("请在要运行工作流的窗格上操作", cx);
+            return;
+        };
+        self.start_pane_flow(workflow, pane_id, None, cx);
+    }
+
+    /// 在指定窗格上启动纯步骤流：expect=None 编译为 Quiet 门（有 shell 集成
+    /// 等新提示符锚点；无集成等输出静默 0.8 秒，见 [`crate::flow::PANE_FLOW_SETTLE`]）。
+    /// 输出经 create_terminal_view 挂的 tap 回调喂给 runner；单步超时 = 中止
+    /// 后续步骤（无人接管的场景，与连接流「转人工」不同）。
+    ///
+    /// `integration_seen`：Some 直接采用（测试注入，可在带集成的 shell 上
+    /// 强制走静默门）；None = 按窗格 prompt_marks() 推断——启动时已有 OSC 133
+    /// 标记即视为会话带 shell 集成。
+    fn start_pane_flow(
+        &mut self,
+        workflow: &WorkflowEntry,
+        pane_id: PaneId,
+        integration_seen: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.pane(pane_id) else {
+            self.show_server_error_toast("请在要运行工作流的窗格上操作", cx);
+            return;
+        };
+        if !matches!(pane.status, TabStatus::Running) {
+            self.show_server_error_toast("请在要运行工作流的窗格上操作", cx);
+            return;
+        }
+        if pane.flow.is_some() {
+            self.show_server_error_toast("该窗格已有工作流在运行", cx);
+            return;
+        }
+        let integration_seen =
+            integration_seen.unwrap_or_else(|| !pane.terminal.read(cx).prompt_marks().is_empty());
+        let steps = flow_steps_of(workflow);
+        let total = steps.len();
+        if steps.is_empty() {
+            self.show_server_error_toast(
+                format!("工作流「{}」没有可执行的步骤", workflow.name),
+                cx,
+            );
+            return;
+        }
+        let runner = match crate::flow::FlowRunner::new_for_pane(
+            steps,
+            std::time::Duration::from_secs(workflow.step_timeout_secs),
+            std::time::Instant::now(),
+            integration_seen,
+        ) {
+            Ok(runner) => Arc::new(Mutex::new(runner)),
+            Err(error) => {
+                self.show_server_error_toast(
+                    format!(
+                        "工作流「{}」未启动：第 {} 步 expect 正则不合法（{}）",
+                        workflow.name,
+                        error.step + 1,
+                        error.source
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        // 先注册 tap 再挂 pane.flow：输出回调靠注册表句柄找 runner，事件与
+        // FlowReader 共用同一个 rx 消费泵（句柄的通道克隆自流状态同一条通道）
+        let (events_tx, rx) = flume::unbounded();
+        let flow_state = PaneFlowState {
+            server: workflow.name.clone(),
+            runner,
+            events_tx,
+            rx,
+            current: 0,
+            total,
+            tap: Some(FlowTapGuard {
+                registry: self.flow_tap.clone(),
+                pane_id,
+            }),
+        };
+        if let Ok(mut taps) = self.flow_tap.0.lock() {
+            taps.insert(
+                pane_id,
+                FlowTapHandle {
+                    runner: Arc::clone(&flow_state.runner),
+                    events_tx: flow_state.events_tx.clone(),
+                },
+            );
+        }
+        if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == pane_id) {
+            pane.flow = Some(flow_state);
+        }
+        // 首步立即执行（Quiet 门 await_output=false，首个 tick 即放行），
+        // 不等下一次 render
+        self.pump_flow_events(cx);
+        self.start_pane_flow_ticker(pane_id, cx);
+        cx.notify();
+    }
+
+    /// 纯步骤流的 250ms ticker：窗格流存在期间持续驱动事件泵。render 头部的
+    /// 泵只在窗口重绘时执行——光标闪烁关闭 + 静默会话时，Wait 步到期/单步
+    /// 超时/静默门都靠它推进；Done 被泵正确收场（pane.flow 清 None）后本
+    /// 任务自然退出。
+    fn start_pane_flow_ticker(&self, pane_id: PaneId, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PANE_FLOW_TICK).await;
+                let alive = this.update(cx, |workspace, cx| {
+                    workspace.pump_flow_events(cx);
+                    workspace
+                        .panes
+                        .iter()
+                        .any(|pane| pane.id == pane_id && pane.flow.is_some())
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn edit_command(
@@ -7488,7 +8169,13 @@ impl WorkspaceView {
                     self.show_server_notice_toast(warning, cx);
                 }
                 let local_dir = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                // 换服务器替换面板前收掉旧面板（cancel_all + browse.close：
+                // 只换指针会让浏览通道连接泄漏）；在途传输靠取消标志终结。
+                if self.sftp_panel.is_some() {
+                    self.teardown_sftp_panel();
+                }
                 let mut panel = SftpPanelState::new(
+                    entry.name.clone(),
                     sftp_panel::panel_title(&endpoint, &hops),
                     browse,
                     endpoint,
@@ -7505,6 +8192,14 @@ impl WorkspaceView {
             }
             Err(error) => {
                 self.show_server_error_toast(format!("打开 SFTP 面板失败: {error:#}"), cx);
+                // 直达传输的暂存随连接失败作废（不留跨连接的迟到入队）
+                if self
+                    .sftp_direct_drop
+                    .as_ref()
+                    .is_some_and(|drop| drop.server() == entry.name)
+                {
+                    self.sftp_direct_drop = None;
+                }
                 if matches!(self.server_dialog, Some(ServerDialog::Connecting { .. })) {
                     self.cancel_ssh_request();
                     self.server_dialog = None;
@@ -7648,26 +8343,34 @@ impl WorkspaceView {
         }
     }
 
-    /// 登录流事件泵（render 头部，process_transfer_events 同款位置）：先做
-    /// 超时驱动（读线程只在有输出时 feed，静默超时靠主线程 tick），再逐窗格
-    /// drain 事件。Action 的发送一律不抢焦点（自动化的发送不该打断用户正在
-    /// 打字的窗格，与手动发送快捷命令的 focus_pane 语义有意不同）。
+    /// 工作流事件泵（render 头部，process_transfer_events 同款位置）。
+    /// render 入口保持原签名（_window 本就未使用）；实现抽成
+    /// [`Self::pump_flow_events`] 供 render 与 250ms ticker（窗格流存在期间）
+    /// 两个 effect 轮次共用——静默会话 + 光标闪烁关闭时没有其它重绘源，
+    /// ticker 是 Wait 步/单步超时/静默门唯一的推进驱动。
     fn process_flow_events(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.pump_flow_events(cx);
+    }
+
+    /// 泵本体。固定顺序（时序语义，勿打乱）：
+    /// 1. 通道 drain——feed 在本次泵之前产出的事件，时序在前；Done 在此收场；
+    /// 2. tick——超时/静默/Wait 到期在本次泵内推进，事件时序在后；
+    /// 3. 按序执行 pending——Action 在 Done 之前（feed 与 tick 都把 Action
+    ///    压在 Done 之前，同一队列顺序保证）；Done 同样收场 pane.flow。
+    ///    此前 pending 里的 Done 是空臂，「最后一步在 tick 内推进」的流
+    ///    （无集成的纯步骤流、最后一步为 Wait 或超时的连接流）永远不清
+    ///    pane.flow——chip 常驻、ticker 永真、运行门常拦、无完成 toast。
+    /// 4. 刷新 chip 步号（advance 已发生于 runner，读回当前步号）；
+    /// 5. finished 弹完成 toast（pending 全部执行之后）。
+    ///
+    /// Action 的发送一律不抢焦点（自动化的发送不该打断用户正在打字的窗格，
+    /// 与手动发送快捷命令的 focus_pane 语义有意不同）。
+    fn pump_flow_events(&mut self, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
-        // 第一遍：超时驱动（tick 事件直接并入 drain 队列，不经通道）
-        let mut pending: Vec<(PaneId, crate::flow::FlowEvent)> = Vec::new();
-        for pane in &mut self.panes {
-            if let Some(flow) = &pane.flow
-                && let Ok(mut runner) = flow.runner.lock()
-            {
-                for event in runner.tick(now) {
-                    pending.push((pane.id, event));
-                }
-            }
-        }
-        // 第二遍：drain（pane 借用先结束，Action 执行要用 &mut self 的发送
-        // 与 toast 通道）
+        let mut pending: std::collections::VecDeque<(PaneId, crate::flow::FlowEvent)> =
+            std::collections::VecDeque::new();
         let mut finished: Vec<(PaneId, String)> = Vec::new();
+        // 第一遍：通道 drain（pane 借用先结束，后续执行要用 &mut self）
         for pane in &mut self.panes {
             loop {
                 // 事件取走在 match 前放行借用（Done 分支要可变 take）
@@ -7680,10 +8383,11 @@ impl WorkspaceView {
                 };
                 match event {
                     crate::flow::FlowEvent::Action { step, action } => {
-                        pending.push((pane.id, crate::flow::FlowEvent::Action { step, action }));
+                        pending
+                            .push_back((pane.id, crate::flow::FlowEvent::Action { step, action }));
                     }
                     crate::flow::FlowEvent::StepTimeout { step } => {
-                        pending.push((pane.id, crate::flow::FlowEvent::StepTimeout { step }));
+                        pending.push_back((pane.id, crate::flow::FlowEvent::StepTimeout { step }));
                         if let Some(flow) = &mut pane.flow {
                             flow.current = (step + 1).min(flow.total);
                         }
@@ -7695,7 +8399,63 @@ impl WorkspaceView {
                     }
                 }
             }
-            // 步进刷新 chip（advance 已发生于 runner，读回当前步号）
+        }
+        // 第二遍：超时驱动（tick 事件直接进 pending，不经通道）
+        for pane in &mut self.panes {
+            if let Some(flow) = &pane.flow
+                && let Ok(mut runner) = flow.runner.lock()
+            {
+                for event in runner.tick(now) {
+                    pending.push_back((pane.id, event));
+                }
+            }
+        }
+        // 第三遍：按序执行（VecDeque 弹出以便中止时剔除同窗格后续事件）
+        while let Some((pane_id, event)) = pending.pop_front() {
+            match event {
+                crate::flow::FlowEvent::Action { step, action } => {
+                    self.execute_flow_action(pane_id, step, action, cx);
+                }
+                crate::flow::FlowEvent::StepTimeout { step } => {
+                    let entry = self
+                        .panes
+                        .iter()
+                        .find(|pane| pane.id == pane_id)
+                        .and_then(|pane| pane.flow.as_ref());
+                    let server = entry.map(|flow| flow.server.clone()).unwrap_or_default();
+                    if entry.is_some_and(|flow| flow.tap.is_some()) {
+                        // 纯步骤流（焦点窗格）：无人接管的场景，超时 = 中止
+                        self.show_server_notice_toast(
+                            format!(
+                                "工作流「{server}」第 {} 步等待超时，已中止后续步骤",
+                                step + 1
+                            ),
+                            cx,
+                        );
+                        self.abort_server_flow(pane_id, cx);
+                        pending.retain(|(pid, _)| *pid != pane_id);
+                    } else {
+                        // 连接流：超时转人工，后续步骤继续（既有语义不变）
+                        self.show_server_notice_toast(
+                            format!(
+                                "工作流第 {} 步超时（{server}），已转人工，后续步骤继续",
+                                step + 1
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                crate::flow::FlowEvent::Done => {
+                    if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == pane_id)
+                        && let Some(flow) = pane.flow.take()
+                    {
+                        finished.push((pane_id, flow.server));
+                    }
+                }
+            }
+        }
+        // 第四遍：步进刷新 chip
+        for pane in &mut self.panes {
             if let Some(flow) = &mut pane.flow
                 && let Ok(runner) = flow.runner.lock()
                 && let Some(current) = runner.current_step()
@@ -7703,40 +8463,16 @@ impl WorkspaceView {
                 flow.current = current;
             }
         }
-        for (pane_id, event) in pending {
-            match event {
-                crate::flow::FlowEvent::Action { step, action } => {
-                    self.execute_flow_action(pane_id, step, action, cx);
-                }
-                crate::flow::FlowEvent::StepTimeout { step } => {
-                    let server = self
-                        .panes
-                        .iter()
-                        .find(|pane| pane.id == pane_id)
-                        .and_then(|pane| pane.flow.as_ref())
-                        .map(|flow| flow.server.clone())
-                        .unwrap_or_default();
-                    self.show_server_notice_toast(
-                        format!(
-                            "登录流第 {} 步超时（{server}），已转人工，后续步骤继续",
-                            step + 1
-                        ),
-                        cx,
-                    );
-                }
-                crate::flow::FlowEvent::Done => {}
-            }
-        }
         for (pane_id, server) in finished {
             // 终止残留 chip 状态（Done 时 flow 已 take；此处兜底清旧 current）
             if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == pane_id) {
                 pane.flow = None;
             }
-            self.show_server_notice_toast(format!("登录流执行完成（{server}）"), cx);
+            self.show_server_notice_toast(format!("工作流执行完成（{server}）"), cx);
         }
     }
 
-    /// 执行登录流动作（主线程）：Text/Command 同步发送；Totp 走后台线程
+    /// 执行工作流动作（主线程）：Text/Command 同步发送；Totp 走后台线程
     /// 密钥环算码（设计纪律），完成经 cx.spawn 回主线程发送。发送失败
     /// （命令缺参数/账户无密钥）一律 toast 指明步号，不断流。
     fn execute_flow_action(
@@ -7764,14 +8500,14 @@ impl WorkspaceView {
                         Ok(expanded) => self.flow_send_text(pane_id, &expanded, cx),
                         Err(error) => self.show_server_notice_toast(
                             format!(
-                                "登录流第 {} 步：命令「{name}」展开失败（{error:#}），已跳过发送",
+                                "工作流第 {} 步：命令「{name}」展开失败（{error:#}），已跳过发送",
                                 step + 1
                             ),
                             cx,
                         ),
                     },
                     None => self.show_server_notice_toast(
-                        format!("登录流第 {} 步：找不到命令「{name}」，已跳过发送", step + 1),
+                        format!("工作流第 {} 步：找不到命令「{name}」，已跳过发送", step + 1),
                         cx,
                     ),
                 }
@@ -7800,7 +8536,7 @@ impl WorkspaceView {
                     let _ = this.update(cx, |workspace, cx| match result {
                         Ok(code) => workspace.flow_send_text(pane_id, &code, cx),
                         Err(error) => workspace.show_server_notice_toast(
-                            format!("登录流第 {step} 步：动态码生成失败（{error:#}），已跳过发送"),
+                            format!("工作流第 {step} 步：动态码生成失败（{error:#}），已跳过发送"),
                             cx,
                         ),
                     });
@@ -7810,7 +8546,7 @@ impl WorkspaceView {
         }
     }
 
-    /// 登录流发送（不抢焦点）：文本自动补换行执行；窗格退出/已回收静默。
+    /// 工作流发送（不抢焦点）：文本自动补换行执行；窗格退出/已回收静默。
     fn flow_send_text(&mut self, pane_id: PaneId, text: &str, cx: &mut Context<Self>) {
         if let Some(pane) = self.pane(pane_id)
             && matches!(pane.status, TabStatus::Running)
@@ -7820,7 +8556,7 @@ impl WorkspaceView {
         }
     }
 
-    /// 中止登录流（chip ×）：runner.abort 后引擎静默，会话保持不断线。
+    /// 中止工作流（chip ×）：runner.abort 后引擎静默，会话保持不断线。
     fn abort_server_flow(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
         if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == pane_id)
             && let Some(flow) = pane.flow.take()
@@ -7850,7 +8586,9 @@ impl WorkspaceView {
     }
 
     /// 面板事件落地：状态应用 + 队列推进（半成品清理在传输工作线程内完成）。
+    /// 右键直达传输在面板远端目录解析完成（首个列表事件）后消费暂存任务。
     fn handle_sftp_event(&mut self, event: SftpEvent, cx: &mut Context<Self>) {
+        let remote_listed = matches!(event, SftpEvent::RemoteListed { .. });
         let transfer_finished = self
             .sftp_panel
             .as_mut()
@@ -7858,6 +8596,9 @@ impl WorkspaceView {
             .unwrap_or(false);
         if transfer_finished && let Some(panel) = &mut self.sftp_panel {
             panel.promote_next(&self.sftp_events_tx);
+        }
+        if remote_listed && self.sftp_direct_drop.is_some() {
+            self.flush_sftp_direct_drop(cx);
         }
         cx.notify();
     }
@@ -8085,6 +8826,254 @@ impl WorkspaceView {
             return;
         };
         panel.cancel_transfer(id);
+        cx.notify();
+    }
+
+    // ---------- 右键直达传输（上传/下载，见 terminal_context_menu） ----------
+
+    /// 菜单来源窗格的 SSH 服务器名（非 SSH 窗格 None）。
+    fn pane_ssh_server(&self, pane_id: PaneId) -> Option<String> {
+        self.pane(pane_id)
+            .and_then(|pane| pane.ssh_link.as_ref())
+            .map(|link| link.entry.name.clone())
+    }
+
+    /// 窗格拖入外来文件：SSH 窗格 → 上传到该服务器（复用直达入队，面板
+    /// 未连接时自动连接后入队）；本地窗格 → 按终端惯例把引号包裹的路径
+    /// 粘贴进该窗格 shell（走 paste_input：括号粘贴包裹 + 入史标记同粘贴）。
+    fn handle_pane_file_drop(
+        &mut self,
+        pane_id: PaneId,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let ssh_server = self.pane_ssh_server(pane_id);
+        let Some(terminal) = self.pane(pane_id).map(|pane| pane.terminal.clone()) else {
+            return;
+        };
+        let Some(server) = ssh_server else {
+            // 本地窗格：路径作为键入文本交给 shell（多文件空格分隔）
+            let text = paths
+                .iter()
+                .map(|path| shell_quote_single(&path.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            terminal.update(cx, |view, _| view.paste_input(text.as_bytes()));
+            return;
+        };
+        // 只收常规文件：目录 v1 不支持（与面板选中入队同口径）。metadata
+        // 是本地一次性系统调用，不值得为此搬后台线程。
+        let mut files = Vec::new();
+        let mut skipped = 0usize;
+        for path in paths {
+            if std::fs::metadata(path)
+                .map(|meta| meta.is_file())
+                .unwrap_or(false)
+            {
+                files.push(path.clone());
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            self.show_server_notice_toast(
+                format!("{skipped} 个目录/不可读项已跳过（v1 仅支持文件）"),
+                cx,
+            );
+        }
+        if files.is_empty() {
+            return;
+        }
+        self.sftp_direct_enqueue(SftpDirectDrop::Upload { server, files }, cx);
+    }
+
+    /// 右键「上传文件…」：多选本机文件（macOS NSOpenPanel），选中后交给
+    /// 直达入队；取消选择静默收场。
+    fn begin_menu_upload(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let Some(server) = self.pane_ssh_server(pane_id) else {
+            return;
+        };
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要上传的文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("对话框已关闭")));
+            let Ok(Some(files)) = picked else {
+                return;
+            };
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.sftp_direct_enqueue(SftpDirectDrop::Upload { server, files }, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 右键「下载文件…」：远端路径输入弹窗立即弹出（不依赖面板连接）；
+    /// 提交时未连接则自动连面板并暂存，连上后自动入队。
+    fn begin_menu_download(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.pane_ssh_server(pane_id) else {
+            return;
+        };
+        // 单字段弹窗，sftp_open_prompt 同款装配（FieldSubmit 回车提交）
+        let field = cx.new(|cx| CommandTextField::new(String::new(), "远端路径", cx));
+        let sub = cx.subscribe(&field, |workspace, _, _: &FieldSubmit, cx| {
+            workspace.submit_sftp_download(cx);
+        });
+        field.read(cx).focus_handle().focus(window);
+        self.sftp_download_sub = Some(sub);
+        self.sftp_download_field = Some(field);
+        self.sftp_download_server = Some(server);
+        cx.notify();
+    }
+
+    fn dismiss_sftp_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sftp_download_field = None;
+        self.sftp_download_sub = None;
+        self.sftp_download_server = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// 提交下载：路径归一化（剥 ~/ 前缀、提取文件名）→ 关弹窗 → 直达入队。
+    /// 归一化失败弹窗保持打开，错误走 toast（模态期间 toast 仍可见）。
+    fn submit_sftp_download(&mut self, cx: &mut Context<Self>) {
+        let Some(server) = self.sftp_download_server.clone() else {
+            return;
+        };
+        let Some(field) = self.sftp_download_field.clone() else {
+            return;
+        };
+        let raw = field.read(cx).value().trim().to_string();
+        let (remote_path, file_name) = match normalize_download_target(&raw) {
+            Ok(target) => target,
+            Err(message) => {
+                self.show_server_error_toast(message, cx);
+                return;
+            }
+        };
+        self.sftp_download_field = None;
+        self.sftp_download_sub = None;
+        self.sftp_download_server = None;
+        let local_path = resolved_downloads_dir(&self.settings.appearance).join(&file_name);
+        self.sftp_direct_enqueue(
+            SftpDirectDrop::Download {
+                server,
+                remote_path,
+                local_path,
+                file_name,
+            },
+            cx,
+        );
+    }
+
+    /// 直达入队：面板开着且是同一服务器且远端目录已解析 → 立即消费；
+    /// 否则暂存并走面板连接流（补输/跳板/Connecting 弹窗全复用），连接
+    /// 成功后面板 initial_load 的首个远端列表事件触发 flush。面板开着但
+    /// 是别的服务器：先收掉旧面板（只换指针会让浏览通道连接泄漏）。
+    fn sftp_direct_enqueue(&mut self, drop: SftpDirectDrop, cx: &mut Context<Self>) {
+        let ready = self.sftp_panel.as_ref().is_some_and(|panel| {
+            panel.server_name == drop.server() && !panel.remote.dir.is_empty()
+        });
+        if ready {
+            self.sftp_direct_drop = Some(drop);
+            self.flush_sftp_direct_drop(cx);
+            return;
+        }
+        if self.sftp_panel.is_some() {
+            self.teardown_sftp_panel();
+        }
+        if self.ssh_request.is_some() {
+            self.show_server_error_toast("已有连接进行中，请稍后再试", cx);
+            return;
+        }
+        let server = drop.server().to_string();
+        self.sftp_direct_drop = Some(drop);
+        self.begin_ssh_connect(&server, ConnectDest::SftpPanel, cx);
+        cx.notify();
+    }
+
+    /// 消费暂存任务（面板远端目录已解析为绝对路径后调用）：按面板当前
+    /// 远端目录解析上传目标并入队；服务器不匹配/未就绪则保留暂存（只对
+    /// 同一服务器的列表事件生效，导航刷新不会误消费）。
+    fn flush_sftp_direct_drop(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.sftp_direct_drop.take() else {
+            return;
+        };
+        let server = task.server().to_string();
+        let remote_dir = match &self.sftp_panel {
+            Some(panel) if panel.server_name == server && !panel.remote.dir.is_empty() => {
+                panel.remote.dir.clone()
+            }
+            // 不匹配/未就绪：放回暂存，等下一次远端列表事件
+            _ => {
+                self.sftp_direct_drop = Some(task);
+                return;
+            }
+        };
+        let (kind, items) = direct_drop_items(task, &remote_dir);
+        if items.is_empty() {
+            if let Some(panel) = &mut self.sftp_panel {
+                panel.notice = Some("没有可传输的文件".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        self.sftp_enqueue_direct(kind, items, cx);
+    }
+
+    /// 直达入队的提交路径（面板已就绪）：同名活动传输去重 → 追加队列 →
+    /// 推进。与面板选中入队（sftp_enqueue）同一套队列与执行体。
+    fn sftp_enqueue_direct(
+        &mut self,
+        kind: TransferKind,
+        items: Vec<(String, PathBuf, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = &mut self.sftp_panel else {
+            return;
+        };
+        panel.error = None;
+        panel.notice = None;
+        let mut queued = 0usize;
+        for (file_name, local_path, remote_path) in items {
+            if panel.transfers.iter().any(|transfer| {
+                transfer.is_active() && transfer.kind == kind && transfer.file_name == file_name
+            }) {
+                continue;
+            }
+            let id = self.next_sftp_transfer_id;
+            self.next_sftp_transfer_id += 1;
+            Arc::make_mut(&mut panel.transfers).push(SftpTransfer {
+                id,
+                kind,
+                file_name,
+                local_path,
+                remote_path,
+                total: 0,
+                transferred: 0,
+                status: sftp_panel::TransferStatus::Queued,
+                error: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            queued += 1;
+        }
+        if queued > 0 {
+            panel.notice = Some(format!("已入队 {queued} 个传输任务"));
+        }
+        panel.promote_next(&self.sftp_events_tx);
         cx.notify();
     }
 
@@ -8369,6 +9358,8 @@ impl WorkspaceView {
             let _running = panel.cancel_all();
             panel.browse.close();
         }
+        // 面板没了，暂存任务失去消费目标，一并作废（不留跨连接迟到入队）
+        self.sftp_direct_drop = None;
         self.sftp_prompt = None;
         self.sftp_prompt_fields.clear();
         self.sftp_prompt_subscriptions.clear();
@@ -8403,6 +9394,8 @@ impl WorkspaceView {
         for pane in &self.panes {
             pane.session.close();
         }
+        // 防抖窗口内的命令历史在退出前落盘（只写有未落盘变更的表）。
+        self.flush_history_now();
     }
 
     pub fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8832,6 +9825,28 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        // 右键「下载文件…」远端路径输入（工作区级模态，不依赖面板已连接）：
+        // Esc 取消（输入框右键菜单优先消费）；其余按键交输入框（焦点已在字段）。
+        if self.sftp_download_field.is_some() {
+            if plain_escape {
+                let field_with_menu = self
+                    .sftp_download_field
+                    .as_ref()
+                    .filter(|field| field.read(cx).has_context_menu())
+                    .cloned();
+                if let Some(field) = field_with_menu {
+                    field.update(cx, |field, cx| field.close_context_menu(cx));
+                } else {
+                    self.dismiss_sftp_download(window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if pane_direction_for_keystroke(&event.keystroke).is_some() {
+                cx.stop_propagation();
+            }
+            return;
+        }
         // SFTP 双栏面板：Esc 关闭（输入弹窗打开时先关弹窗）；面板打开期间
         // 拦截 pane 方向导航与全局快捷键（终端被覆盖，键盘穿过去只会打进
         // 看不见的 shell——口径对齐模态弹窗分支）。必须位于下方 pane 方向
@@ -8881,6 +9896,18 @@ impl WorkspaceView {
         {
             self.focus_pane_direction(direction, window, cx);
             cx.stop_propagation();
+            return;
+        }
+        // 历史搜索框持焦：工作区快捷键（Ctrl+J/K/W/T、面板键、已绑定的命令键）
+        // 不得在输入框里生效——本处理器在 capture 阶段先于字段收到按键，必须
+        // 在这里早退让按键继续沿派发路径走输入框自身的处理。Esc 先把焦点还给
+        // 窗格再放行；不 stop_propagation（终端未持焦，透传无副作用）。
+        if let Some(field) = &self.history_search
+            && field.read(cx).focus_handle().is_focused(window)
+        {
+            if plain_escape {
+                self.history_blur_search(window, cx);
+            }
             return;
         }
         if self.settings_open {
@@ -9357,6 +10384,8 @@ impl WorkspaceView {
             cx.weak_entity(),
             self.shortcut_tx.clone(),
             self.broadcast_tx.clone(),
+            self.history_tx.clone(),
+            self.flow_tap.clone(),
             self.ui_colors(),
             cx,
         );
@@ -9501,6 +10530,11 @@ impl Render for WorkspaceView {
             self.session_restored = true;
             self.restore_session(window, cx);
         }
+        // 命令历史启动加载：同样放在首帧而不是构造函数——gpui 测试要在构造之后、
+        // 首帧之前注入 history_path；放在事件泵之前，设置卡读条数时数据已加载。
+        if !self.history_loaded {
+            self.ensure_history_loaded();
+        }
         self.process_shortcuts(window, cx);
         self.process_ssh_results(window, cx);
         self.process_sftp_results(window, cx);
@@ -9508,6 +10542,15 @@ impl Render for WorkspaceView {
         self.process_transfer_events(window, cx);
         self.process_flow_events(window, cx);
         self.process_reconnect_results(window, cx);
+        // 历史搜索框焦点兜底：页签不可见（切页签、标题栏按钮收面板、自动隐藏、
+        // SSH 失败跳服务器页等）时把焦点还给窗格——一处覆盖所有让页签消失的
+        // 路径（render 里 focus 有先例：pending_focus 消费）。
+        if let Some(field) = &self.history_search
+            && !(self.right_panel && self.right_panel_tab == RightPanelTab::History)
+            && field.read(cx).focus_handle().is_focused(window)
+        {
+            self.focus_active(window, cx);
+        }
         if let Some(handle) = self.pending_focus.take() {
             handle.focus(window);
         }
@@ -10617,6 +11660,13 @@ fn render_layout(
                     }),
                 )
                 .capture_key_down(cx.listener(WorkspaceView::on_key_down))
+                // 外来文件拖入（Finder 拖拽；GPUI 按类型分发，不影响普通点击）：
+                // SSH 窗格上传、本地窗格粘贴路径，见 handle_pane_file_drop。
+                .on_drop(
+                    cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
+                        this.handle_pane_file_drop(close_id, paths.paths(), cx);
+                    }),
+                )
                 .child(pane.terminal.clone())
                 .child({
                     let pane_rects = pane_rects.clone();
@@ -10700,7 +11750,7 @@ fn render_layout(
             if let Some(active) = &pane.transfer {
                 pane_div = pane_div.child(transfer_progress_overlay(active, close_id, ui, cx));
             }
-            // 登录流运行 chip（右下角，与传输浮条错开）：当前步/总步 + 中止；
+            // 工作流运行 chip（右下角，与传输浮条错开）：当前步/总步 + 中止；
             // Done/中止随 pane.flow 清 None 自然消失。
             if let Some(flow) = &pane.flow {
                 let progress = if flow.total > 0 {
@@ -10727,7 +11777,7 @@ fn render_layout(
                             div()
                                 .text_size(px(TEXT_BODY_SM))
                                 .text_color(ui.text)
-                                .child(format!("登录流 {progress}")),
+                                .child(format!("工作流 {progress}")),
                         )
                         .child(ui_button(
                             format!("flow-abort-{}", flow_pane.0),
@@ -11164,12 +12214,17 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
         RightPanelTab::Totp => workspace.settings.totp.len(),
         RightPanelTab::Servers => workspace.settings.servers.len(),
         RightPanelTab::Workflows => workspace.settings.workflows.len(),
+        // 历史条数读内存表：启动加载在首帧 render 头部已执行，页签打开时
+        // 数据必已就绪（口径同设置卡的「清空历史（N 条）」）。
+        RightPanelTab::History => workspace.history.len(),
     };
     let scroll_id = match active_tab {
         RightPanelTab::Commands => "sidebar-commands",
         RightPanelTab::Totp => "sidebar-totp",
         RightPanelTab::Servers => "sidebar-servers",
         RightPanelTab::Workflows => "sidebar-workflows",
+        // 历史页签不走公共滚动容器（见函数尾部条件分支），此 id 仅兜底命名。
+        RightPanelTab::History => "sidebar-history",
     };
 
     let panel = div().w_full().text_color(ui.text);
@@ -11339,6 +12394,9 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
         RightPanelTab::Totp => render_totp_section(workspace, panel, &ui, cx),
         RightPanelTab::Servers => render_server_section(workspace, panel, &ui, cx),
         RightPanelTab::Workflows => render_workflow_section(workspace, panel, &ui, cx),
+        // 历史页签整页由 history_section 自绘（含搜索框/动作行/虚拟化列表），
+        // 公共 panel 容器原样通过、不挂内容。
+        RightPanelTab::History => panel,
     };
 
     div()
@@ -11375,13 +12433,22 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                             this.command_delete_confirm = None;
                             this.totp_delete_confirm = None;
                             this.server_delete_confirm = None;
+                            // 历史页的两段确认随切页签复位（清空标志与设置卡
+                            // 共用，跨页残留确认态会误触发真删/真清）。
+                            this.history_delete_confirm = false;
+                            this.history_clear_confirm = false;
                             cx.notify();
                         }),
                         &ui,
                     )
                 })),
         )
-        .child(
+        // 历史页签绕开公共滚动容器：uniform_list 需要确定高度才能虚拟化，
+        // 外层 overflow_y_scroll 会给它无界高度、退化成全量渲染——列表自身
+        // 就是滚动容器（flex_1 + min_h(0)），其余页签保持原容器。
+        .child(if active_tab == RightPanelTab::History {
+            history_ui::history_section(workspace, &ui, cx).into_any_element()
+        } else {
             div()
                 .id(scroll_id)
                 .flex_1()
@@ -11389,8 +12456,9 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                 .overflow_y_scroll()
                 .px_2()
                 .pb_3()
-                .child(panel),
-        )
+                .child(panel)
+                .into_any_element()
+        })
 }
 
 /// 未固定态悬浮面板：absolute 覆盖终端右侧，不参与 flex 布局（终端不重排，
@@ -11539,6 +12607,43 @@ fn render_active_dialog(
             format!("SFTP · {}", prompt.kind.title()),
             body,
             dismiss_listener(cx, WorkspaceView::dismiss_sftp_prompt),
+        ));
+    }
+    // 右键「下载文件…」远端路径输入（工作区级模态；提交后未连接则自动
+    // 连面板入队，见 submit_sftp_download）
+    if let Some(field) = workspace.sftp_download_field.clone() {
+        let server = workspace.sftp_download_server.clone().unwrap_or_default();
+        let body = div()
+            .flex()
+            .flex_col()
+            .p_4()
+            .child(dialog_field_row(ui, "远端路径", field))
+            .child(
+                div()
+                    .mt_1()
+                    .text_size(px(11.0))
+                    .text_color(ui.text_muted)
+                    .child("绝对路径（/var/log/syslog）或相对主目录（app.log、logs/a.log）"),
+            )
+            .child(dialog_footer(vec![
+                setting_button(
+                    ui,
+                    "下载",
+                    true,
+                    cx.listener(|this, _event, _window, cx| this.submit_sftp_download(cx)),
+                ),
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(|this, _event, window, cx| this.dismiss_sftp_download(window, cx)),
+                ),
+            ]));
+        return Some(modal_dialog(
+            ui,
+            format!("下载文件 · {server}"),
+            body,
+            dismiss_listener(cx, WorkspaceView::dismiss_sftp_download),
         ));
     }
     if let Some(owner) = &workspace.panel_shortcut_dialog {
@@ -13198,7 +14303,7 @@ fn workflow_steps_editor(
             div()
                 .text_size(px(11.0))
                 .text_color(ui.text_secondary)
-                .child("expect 命中（对屏幕可见文本匹配，忽略大小写与颜色码）后发送动作；留空 = 等下一个提示符。单步超时后该步转人工，其余继续。"),
+                .child("expect 命中（对屏幕可见文本匹配，忽略大小写与颜色码）后发送动作；留空 = 上一步结束后发送：有 Shell 集成时等提示符标记，无集成时等输出静默约 0.8 秒。单步超时：带连接步骤的工作流转人工、其余步骤继续，纯步骤流中止后续步骤。"),
         )
         .children(
             drafts
@@ -13245,8 +14350,21 @@ fn workflow_draft_row(
             ui.text_secondary,
         )
     };
-    // Wait 步引用区 = 秒数输入框；其余 = 下拉选择器
+    // Wait 步引用区 = 秒数输入框；Text 步 = 自由文本框（同款边框容器）；
+    // 其余 = 下拉选择器
     let reference_control: gpui::AnyElement = if let Some(field) = draft.wait_secs.clone() {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(ui.border_strong)
+            .bg(ui.card_bg)
+            .child(field)
+            .into_any_element()
+    } else if let Some(field) = draft.text.clone() {
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -14153,16 +15271,7 @@ fn wrap_transfer(
     Arc<dyn TerminalSession>,
     flume::Receiver<laterterm_transfer::TransferEvent>,
 ) {
-    let download_dir = if settings.downloads_dir.is_empty() {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("Downloads")
-    } else {
-        // 展开 `~`/`~/` 前缀：UI 提示写 ~/Downloads，原样 PathBuf 会落成
-        // 字面名为「~」的目录（展开平台差异：Unix $HOME / Windows USERPROFILE）
-        expand_home(&settings.downloads_dir)
-    };
+    let download_dir = resolved_downloads_dir(settings);
     let (events, events_rx) = flume::unbounded();
     (
         Arc::new(TransferWrappedSession {
@@ -14172,6 +15281,82 @@ fn wrap_transfer(
         }),
         events_rx,
     )
+}
+
+/// 生效的下载目录：设置值（展开 `~`/`~/` 前缀——UI 提示写 ~/Downloads，
+/// 原样 PathBuf 会落成字面名为「~」的目录），空值默认 `~/Downloads`。
+/// ZMODEM/trzsz 落盘与 SFTP 右键下载同口径。
+fn resolved_downloads_dir(appearance: &Appearance) -> PathBuf {
+    if appearance.downloads_dir.is_empty() {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("Downloads")
+    } else {
+        expand_home(&appearance.downloads_dir)
+    }
+}
+
+/// 右键下载的远端路径归一化：剥 `~/` 前缀（新 SFTP 连接起始目录即主目录，
+/// 相对路径天然主目录相对，`~` 展开是 sftp 客户端而非服务端语义），提取
+/// 末段文件名。绝对路径原样保留；`~` 裸前缀/空名/`.`/`..` 视为非法。
+/// POSIX 单引号包裹路径：内容里的 `'` 写成 `'\''`（收引号 + 转义引号 +
+/// 重开引号），供本地窗格拖入文件时按终端惯例粘贴安全字面量。
+pub(crate) fn shell_quote_single(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+pub(crate) fn normalize_download_target(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".into());
+    }
+    let path = match trimmed.strip_prefix("~/") {
+        Some("") => return Err("请填到具体文件（~ 后应有路径）".into()),
+        Some(rest) => rest,
+        None if trimmed == "~" => return Err("请填到具体文件（~ 后应有路径）".into()),
+        None => trimmed,
+    };
+    let name = path.rsplit('/').next().unwrap_or("");
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("非法目标路径：{trimmed}"));
+    }
+    Ok((path.to_string(), name.to_string()))
+}
+
+/// 暂存任务 → 可入队条目（纯函数，flush 与单测共用）。上传目标目录 =
+/// 面板当前远端目录；取不出文件名的路径跳过；远端名非法的跳过（与
+/// 面板选中入队的 remote_join 校验同口径）。
+pub(crate) fn direct_drop_items(
+    drop: SftpDirectDrop,
+    remote_dir: &str,
+) -> (TransferKind, Vec<(String, PathBuf, String)>) {
+    match drop {
+        SftpDirectDrop::Upload { files, .. } => {
+            let mut items = Vec::new();
+            for path in files {
+                let Some(name) = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                if let Ok(remote_path) = sftp_panel::remote_join(remote_dir, &name) {
+                    items.push((name, path, remote_path));
+                }
+            }
+            (TransferKind::Upload, items)
+        }
+        SftpDirectDrop::Download {
+            remote_path,
+            local_path,
+            file_name,
+            ..
+        } => (
+            TransferKind::Download,
+            vec![(file_name, local_path, remote_path)],
+        ),
+    }
 }
 
 /// 展开 `~`/`~/` 前缀为主目录；无前缀原样返回，取不到主目录按字面处理。
@@ -14221,22 +15406,17 @@ fn wrap_session(
     (session, tap, events_rx)
 }
 
-/// SSH 会话装配登录流（登录流 D4b 会话层）：`entry.flow` 存在时包
-/// [`FlowSession`] 装饰器，返回窗格运行态。坏正则 = 该流不启动（eprintln
-/// 指明步号，连接照常——与载入期「宁弃流不丢条目」口径一致）。
-fn wrap_flow_session(
-    session: Arc<dyn TerminalSession>,
-    workflow: &WorkflowEntry,
-) -> (Arc<dyn TerminalSession>, Option<PaneFlowState>) {
-    // connect 步骤不进引擎（连接已由请求管道完成）；纯步骤流（无 connect）
-    // 不经此函数——走焦点窗格 tap 注入
-    let steps: Vec<crate::flow::FlowStep> = workflow
+/// 工作流步骤 → 引擎步骤。Connect 一律剔除（连接已由请求管道或焦点窗格
+/// 当前会话完成）：save 期 validate 已拦下中途 Connect，但手改 settings.toml
+/// 等未经 validate 的数据仍可能夹带——按剔除处理而不是 panic（此处原本是
+/// unreachable!）。连接流与纯步骤流共用本映射。
+fn flow_steps_of(workflow: &WorkflowEntry) -> Vec<crate::flow::FlowStep> {
+    workflow
         .steps
         .iter()
-        .skip_while(|step| matches!(step, WorkflowStep::Connect { .. }))
-        .map(|step| crate::flow::FlowStep {
-            expect: step.expect().map(str::to_owned),
-            action: match step {
+        .filter_map(|step| {
+            let action = match step {
+                WorkflowStep::Connect { .. } => return None,
                 WorkflowStep::Wait { secs } => crate::flow::FlowAction::Wait { secs: *secs },
                 WorkflowStep::Totp { account, .. } => crate::flow::FlowAction::Totp {
                     account: account.clone(),
@@ -14247,10 +15427,25 @@ fn wrap_flow_session(
                 WorkflowStep::Command { name, .. } => {
                     crate::flow::FlowAction::Command { name: name.clone() }
                 }
-                WorkflowStep::Connect { .. } => unreachable!("skip_while 已跳过首步 connect"),
-            },
+            };
+            Some(crate::flow::FlowStep {
+                expect: step.expect().map(str::to_owned),
+                action,
+            })
         })
-        .collect();
+        .collect()
+}
+
+/// SSH 会话装配工作流（D4b 会话层）：`entry.flow` 存在时包
+/// [`FlowSession`] 装饰器，返回窗格运行态。坏正则 = 该流不启动（eprintln
+/// 指明步号，连接照常——与载入期「宁弃流不丢条目」口径一致）。
+fn wrap_flow_session(
+    session: Arc<dyn TerminalSession>,
+    workflow: &WorkflowEntry,
+) -> (Arc<dyn TerminalSession>, Option<PaneFlowState>) {
+    // connect 步骤不进引擎（连接已由请求管道完成）；纯步骤流（无 connect）
+    // 不经此函数——走焦点窗格 tap 注入（start_pane_flow）
+    let steps = flow_steps_of(workflow);
     let total = steps.len();
     if steps.is_empty() {
         return (session, None);
@@ -14275,21 +15470,23 @@ fn wrap_flow_session(
     let wrapped = Arc::new(FlowSession {
         inner: session,
         runner: Arc::clone(&runner),
-        events_tx,
+        events_tx: events_tx.clone(),
     });
     (
         wrapped,
         Some(PaneFlowState {
             server: workflow.name.clone(),
             runner,
+            events_tx,
             rx,
             current: 0,
             total,
+            tap: None,
         }),
     )
 }
 
-/// 登录流装饰器：读端 tee 给 FlowRunner（**有序**状态机，与审计的无序通知
+/// 工作流装饰器：读端 tee 给 FlowRunner（**有序**状态机，与审计的无序通知
 /// 不同）。转发纪律同 AuditSession——`TerminalSession` 新增方法必须显式
 /// 转发（probe_running/exit_unexpected 为先例）。
 struct FlowSession {
@@ -14428,6 +15625,8 @@ fn create_local_terminal(
     theme: &Theme,
     shortcut_tx: flume::Sender<(PaneId, WorkspaceShortcut)>,
     broadcast_tx: flume::Sender<(PaneId, Vec<u8>)>,
+    history_tx: flume::Sender<HistoryCapture>,
+    flow_tap: FlowTapRegistry,
     audit_hub: &crate::audit::AuditHub,
     cols: usize,
     rows: usize,
@@ -14470,6 +15669,8 @@ fn create_local_terminal(
         workspace,
         shortcut_tx,
         broadcast_tx,
+        history_tx,
+        flow_tap,
         UiPalette::from_theme(&theme.colors),
         cx,
     );
@@ -14618,6 +15819,8 @@ fn create_terminal_view(
     workspace: gpui::WeakEntity<WorkspaceView>,
     shortcut_tx: flume::Sender<(PaneId, WorkspaceShortcut)>,
     broadcast_tx: flume::Sender<(PaneId, Vec<u8>)>,
+    history_tx: flume::Sender<HistoryCapture>,
+    flow_tap: FlowTapRegistry,
     initial_palette: UiPalette,
     cx: &mut Context<WorkspaceView>,
 ) -> Entity<TerminalView> {
@@ -14650,6 +15853,36 @@ fn create_terminal_view(
             })
             .with_input_callback(move |bytes| {
                 let _ = broadcast_tx.send((id, bytes.to_vec()));
+            })
+            // 命令历史采集：独立回调槽（input_callback 是单槽，已被广播占用；未挂
+            // 本回调时采集引擎不运行）。回调同样在 TerminalView lease 内执行——
+            // 只允许向通道发送，由 start_history_pump 在按键事件之外的 effect 轮次
+            // 消费；在此 read / update 任何实体会 double lease。
+            .with_command_callback(move |captured| {
+                let _ = history_tx.send((id, captured));
+            })
+            // 纯步骤流输出观察（with_command_callback 同一约束：回调在实体
+            // lease 内、term 锁外执行，只允许发通道 / 写 Send+Sync 状态）：
+            // 本窗格注册了 tap 句柄才把输出喂给 runner，事件经通道回主线程
+            // 泵（pump_flow_events）。先克隆句柄再 feed——注册表锁不跨 feed
+            // 持有，feed 内不再碰注册表。
+            .with_output_callback({
+                let flow_tap = flow_tap.clone();
+                move |bytes| {
+                    let handle = flow_tap
+                        .0
+                        .lock()
+                        .ok()
+                        .and_then(|taps| taps.get(&id).cloned());
+                    let Some(handle) = handle else {
+                        return;
+                    };
+                    if let Ok(mut runner) = handle.runner.lock() {
+                        for event in runner.feed(bytes, std::time::Instant::now()) {
+                            let _ = handle.events_tx.send(event);
+                        }
+                    }
+                }
             })
             .with_title_callback({
                 let workspace = workspace.clone();
@@ -14765,6 +15998,21 @@ fn subscribe_terminal_menu(
             cx.notify();
         },
     )
+}
+
+/// 当前 Unix 秒（时钟早于纪元按 0 计）：命令历史的提交时刻与清空水位线共用。
+fn unix_time_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// 历史文件戳 (长度, mtime)：mtime 取不到记 None。文件不存在 = None。多实例靠
+/// 戳的变化判断「别的进程写过」——长度兜住粗粒度 mtime，mtime 兜住等长改写。
+fn history_file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()))
 }
 
 fn pane_direction_for_keystroke(key: &gpui::Keystroke) -> Option<PaneDirection> {
@@ -19676,5 +20924,934 @@ mod reconnect_tests {
             );
         });
         close_sessions(&workspace, cx);
+    }
+}
+
+/// 命令历史接线测试：采集通道泵 → 提示符门控 → 内存表 → 防抖落盘；首帧加载、
+/// 读盘失败不写盘、多实例合并、墓碑、设置卡的开关与清空。
+///
+/// 历史文件只落在各自的临时目录（cfg(test) 下未注入 history_path 即不读不写），
+/// 绝不触碰用户真实状态目录。首帧渲染发生在 `add_window_view` 内部，所以「启动
+/// 加载」类用例统一经 [`open_workspace`] 在构造之后、首帧之前注入路径。
+#[cfg(test)]
+mod history_tests {
+    use super::{
+        PaneId, ServerEntry, SettingsSection, SshLink, ToastKind, WorkspaceView, unix_time_secs,
+    };
+    use gpui::{Entity, Modifiers, MouseDownEvent, TestAppContext, VisualTestContext, px};
+    use laterterm_config::history::HISTORY_FILE_NAME;
+    use laterterm_config::{HistoryLog, HistorySource};
+    use laterterm_termview::CapturedCommand;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    /// 构造前注入默认 StartupSettings（口径同其它测试模块：避免回退读取真实配置目录）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(crate::Settings::default()));
+    }
+
+    /// 临时目录：带进程 id 与自增序号，Drop 时删除（panic 也不残留）。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "laterterm-history-test-{}-{}-{tag}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn history_path(&self) -> PathBuf {
+            self.0.join(HISTORY_FILE_NAME)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 构造视图，并在首帧渲染之前把历史文件路径指到临时目录。
+    fn open_workspace<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &Path,
+    ) -> (Entity<WorkspaceView>, &'a mut VisualTestContext) {
+        inject_default_startup_settings(cx);
+        let history_path = dir.join(HISTORY_FILE_NAME);
+        cx.add_window_view(|window, cx| {
+            let mut view = WorkspaceView::new(window, cx);
+            view.history_path = Some(history_path);
+            view
+        })
+    }
+
+    fn captured(text: &str, prompt: &str) -> CapturedCommand {
+        captured_in(text, prompt, false)
+    }
+
+    fn captured_in(text: &str, prompt: &str, alt_screen: bool) -> CapturedCommand {
+        CapturedCommand {
+            text: text.into(),
+            prompt: prompt.into(),
+            alt_screen,
+        }
+    }
+
+    fn texts(log: &HistoryLog) -> Vec<&str> {
+        log.entries()
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect()
+    }
+
+    /// 本地来源的一条历史行（文件内格式）。
+    fn entry_line(text: &str, ts: u64) -> String {
+        format!(r#"{{"text":"{text}","source":{{"kind":"local","name":""}},"ts":{ts}}}"#)
+    }
+
+    fn close_sessions(view: &WorkspaceView) {
+        for pane in &view.panes {
+            pane.session.close();
+        }
+    }
+
+    /// 模拟另一个进程写过文件：把 mtime 拨到未来（长度变化已足以让文件戳失配，
+    /// mtime 兜住等长改写）。
+    fn touch_as_other_process(path: &Path) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    /// 打开设置面板并跳到「终端」节，窗口拉高到整节可见（点击要走真实命中测试）。
+    fn open_terminal_settings(workspace: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+        workspace.update_in(cx, |view, window, cx| {
+            view.welcome_visible = false;
+            view.toggle_settings(Some(window), cx);
+            view.select_settings_section(
+                SettingsSection::Terminal,
+                &MouseDownEvent::default(),
+                window,
+                cx,
+            );
+        });
+        cx.simulate_resize(gpui::size(px(1400.0), px(1600.0)));
+        cx.run_until_parked();
+    }
+
+    /// (1) 采集事件经通道泵入史：文本与来源「本地」正确；未注入路径时零文件 IO。
+    #[gpui::test]
+    fn history_pump_records_captured_command_with_local_source(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _| {
+            let _ = view.history_tx.send((PaneId(1), captured("ls -la", "$ ")));
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.history_loaded, "首帧 render 已执行启动加载");
+            assert!(!view.history_load_failed);
+            assert!(view.history_dirty);
+            assert_eq!(texts(&view.history), ["ls -la"]);
+            assert_eq!(view.history.entries()[0].source, HistorySource::local());
+            assert_eq!(view.history.entries()[0].source.label(), "本地");
+            assert!(
+                view.history_file().is_none(),
+                "未注入路径：history_file() 为 None，不读不写"
+            );
+            close_sessions(view);
+        });
+    }
+
+    /// (2) 同来源同文本去重：重复执行只留一条。
+    #[gpui::test]
+    fn history_repeated_command_is_deduped(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _| {
+            let tx = view.history_tx.clone();
+            let _ = tx.send((PaneId(1), captured("ls -la", "$ ")));
+            let _ = tx.send((PaneId(1), captured("pwd", "$ ")));
+            let _ = tx.send((PaneId(1), captured("ls -la", "$ ")));
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            let mut got = texts(&view.history);
+            got.sort_unstable();
+            assert_eq!(got, ["ls -la", "pwd"], "重复的 ls -la 只留一条");
+            close_sessions(view);
+        });
+    }
+
+    /// (3) 记录开关关闭：新命令不入史，但已加载条数照常可读，文件不被改写。
+    #[gpui::test]
+    fn history_switch_off_stops_recording_but_keeps_loaded_entries(cx: &mut TestAppContext) {
+        let dir = TempDir::new("switch-off");
+        let original = format!(
+            "{}\n{}\n",
+            entry_line("old-a", 100),
+            entry_line("old-b", 200)
+        );
+        std::fs::write(dir.history_path(), &original).unwrap();
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        workspace.update(cx, |view, _| {
+            assert_eq!(texts(&view.history), ["old-b", "old-a"], "首帧已加载");
+            view.settings.appearance.record_command_history = false;
+            let _ = view.history_tx.send((PaneId(1), captured("new-cmd", "$ ")));
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(
+                texts(&view.history),
+                ["old-b", "old-a"],
+                "开关关闭：新命令不入史"
+            );
+            assert!(!view.history_dirty, "没入史就不该触发落盘");
+            close_sessions(view);
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.history_path()).unwrap(),
+            original,
+            "文件未被改写"
+        );
+    }
+
+    /// (4) 提示符门控在接线层生效：续行 / 空提示符 / 程序提示符 / 冒号结尾 / 备用屏
+    /// 无终止符 / 打码回显都不入史；合法提示符（含备用屏内带终止符的）照常入史。
+    #[gpui::test]
+    fn history_prompt_gate_rejects_non_shell_prompts(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _| {
+            let tx = view.history_tx.clone();
+            for (text, prompt, alt_screen) in [
+                ("make", "> ", false),
+                ("cat body", "", false),
+                ("SELECT 1;", "mysql> ", false),
+                ("alice", "Name:", false),
+                ("top", "请输入：", false),
+                ("CONFIG SET requirepass x", "127.0.0.1:6379> ", false),
+                ("typed in vim", "-- INSERT --", true),
+                ("****", "$ ", false),
+            ] {
+                let _ = tx.send((PaneId(1), captured_in(text, prompt, alt_screen)));
+            }
+            let _ = tx.send((PaneId(1), captured("ls", "$ ")));
+            let _ = tx.send((PaneId(1), captured_in("tmux-ls", "user@host:~$ ", true)));
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            let mut got = texts(&view.history);
+            got.sort_unstable();
+            assert_eq!(got, ["ls", "tmux-ls"], "只有 shell 提示符上的命令入史");
+            close_sessions(view);
+        });
+    }
+
+    /// (5) 注入路径后直接落盘：文件恰好一行、能被 HistoryLog::load_from 读回、无
+    /// tmp 残留。
+    #[gpui::test]
+    fn history_flush_writes_single_line_file_readable_by_load_from(cx: &mut TestAppContext) {
+        let dir = TempDir::new("flush");
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        let path = dir.history_path();
+        workspace.update_in(cx, |view, _, cx| {
+            assert!(view.history_loaded);
+            assert!(!path.exists(), "加载本身不产生文件");
+            view.record_history(PaneId(1), captured("ls -la", "$ "), cx);
+            assert!(view.history_dirty);
+            assert!(view.history_flush.is_some(), "记录后挂起防抖任务");
+            view.flush_history(cx);
+            assert!(!view.history_dirty);
+            assert!(view.history_flush.is_none(), "落盘后不再挂任务");
+        });
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().count(), 1, "恰好一行: {body}");
+        assert!(body.ends_with('\n'));
+        let (log, skipped) = HistoryLog::load_from(&path).unwrap();
+        assert_eq!(
+            (texts(&log).as_slice(), skipped),
+            (["ls -la"].as_slice(), 0)
+        );
+        assert_eq!(log.entries()[0].source, HistorySource::local());
+        assert!(
+            !dir.path().join("history.jsonl.tmp").exists(),
+            "落盘后不残留 tmp"
+        );
+        workspace.read_with(cx, |view, _| close_sessions(view));
+    }
+
+    /// (6) 首帧加载丢弃坏行：内存只剩好行并置脏；加载本身不改写文件，下次落盘才把
+    /// 坏行清出文件。
+    #[gpui::test]
+    fn history_first_frame_load_drops_bad_lines(cx: &mut TestAppContext) {
+        let dir = TempDir::new("bad-lines");
+        let original = format!(
+            "{}\nnot json\n{}\n{{}}\n{}\n{{\"text\":\"truncated\",\n",
+            entry_line("good-1", 100),
+            entry_line("good-2", 200),
+            entry_line("good-3", 300),
+        );
+        std::fs::write(dir.history_path(), &original).unwrap();
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        workspace.read_with(cx, |view, _| {
+            assert!(view.history_loaded);
+            assert!(!view.history_load_failed, "坏行不是读盘失败");
+            assert_eq!(texts(&view.history), ["good-3", "good-2", "good-1"]);
+            assert!(view.history_dirty, "丢弃过坏行即置脏，等下次落盘清出文件");
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.history_path()).unwrap(),
+            original,
+            "加载本身不改写文件"
+        );
+        workspace.update(cx, |view, cx| view.flush_history(cx));
+        let (log, skipped) = HistoryLog::load_from(&dir.history_path()).unwrap();
+        assert_eq!(
+            (texts(&log).as_slice(), skipped),
+            (["good-3", "good-2", "good-1"].as_slice(), 0),
+            "落盘后文件只剩好行"
+        );
+        workspace.read_with(cx, |view, _| close_sessions(view));
+    }
+
+    /// (7) 读盘失败（chmod 000；仅 Unix，特权进程下跳过）：置 load_failed，之后防抖
+    /// 落盘与退出落盘都不改写该文件，内存照常记录。
+    #[cfg(unix)]
+    #[gpui::test]
+    fn history_load_failure_blocks_writes(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("load-failed");
+        let path = dir.history_path();
+        let original = format!("{}\n", entry_line("kept", 100));
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // 特权进程（root）下 000 拦不住读：恢复权限后跳过，不制造假红
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            eprintln!("history_load_failure_blocks_writes: 以特权身份运行，跳过");
+            return;
+        }
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        workspace.update_in(cx, |view, _, cx| {
+            assert!(view.history_loaded);
+            assert!(view.history_load_failed, "读不出来必须记为失败");
+            assert!(view.history.is_empty());
+            view.record_history(PaneId(1), captured("new-cmd", "$ "), cx);
+            assert_eq!(
+                texts(&view.history),
+                ["new-cmd"],
+                "读盘失败期间内存照常记录"
+            );
+            view.flush_history(cx);
+            view.flush_history_now();
+            assert!(view.history_load_failed, "失败标志不会自己恢复");
+        });
+        workspace.read_with(cx, |view, _| close_sessions(view));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o000, "load_failed 期间文件不得被 rename 替换");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "文件内容原样"
+        );
+        assert!(!dir.path().join("history.jsonl.tmp").exists());
+    }
+
+    /// (8) 多实例：别的进程往文件追加条目后，本进程落盘取并集，两侧条目都在。
+    #[gpui::test]
+    fn history_flush_merges_entries_written_by_another_process(cx: &mut TestAppContext) {
+        let dir = TempDir::new("merge");
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        let path = dir.history_path();
+        workspace.update(cx, |view, cx| {
+            view.record_history(PaneId(1), captured("mine-a", "$ "), cx);
+            view.flush_history(cx);
+        });
+        // 另一「进程」：直接往文件追加一行（ts 更大）
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str(&entry_line("theirs-b", unix_time_secs() + 3600));
+        body.push('\n');
+        std::fs::write(&path, &body).unwrap();
+        touch_as_other_process(&path);
+        workspace.update(cx, |view, cx| {
+            view.record_history(PaneId(1), captured("mine-c", "$ "), cx);
+            view.flush_history(cx);
+            assert_eq!(view.history.len(), 3, "内存表并入另一进程的条目");
+        });
+        let (log, skipped) = HistoryLog::load_from(&path).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            texts(&log),
+            ["theirs-b", "mine-c", "mine-a"],
+            "文件同时含两侧条目"
+        );
+        workspace.read_with(cx, |view, _| close_sessions(view));
+    }
+
+    /// (9) 删除一条（墓碑）后，别的进程把该条写回文件也不会在本进程复活。
+    #[gpui::test]
+    fn history_deleted_entry_does_not_resurrect_on_merge(cx: &mut TestAppContext) {
+        let dir = TempDir::new("tombstone");
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        let path = dir.history_path();
+        let older = unix_time_secs().saturating_sub(3600);
+        workspace.update(cx, |view, cx| {
+            view.record_history(PaneId(1), captured("secret-a", "$ "), cx);
+            view.record_history(PaneId(1), captured("keep-b", "$ "), cx);
+            view.flush_history(cx);
+            // 删除单条的入口在阶段 4（历史面板）：此处直接走 HistoryLog::remove + 墓碑
+            let id = view
+                .history
+                .entries()
+                .iter()
+                .find(|entry| entry.text == "secret-a")
+                .unwrap()
+                .id;
+            let removed = view.history.remove(&[id]);
+            view.history_deleted_keys.extend(removed);
+            view.history_changed(cx);
+            view.flush_history(cx);
+            assert_eq!(texts(&view.history), ["keep-b"]);
+        });
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("secret-a"));
+        // 另一进程的内存里还留着它：把这一行写回文件
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str(&entry_line("secret-a", older));
+        body.push('\n');
+        std::fs::write(&path, &body).unwrap();
+        touch_as_other_process(&path);
+        workspace.update(cx, |view, cx| {
+            view.record_history(PaneId(1), captured("new-c", "$ "), cx);
+            view.flush_history(cx);
+        });
+        workspace.read_with(cx, |view, _| {
+            let mut got = texts(&view.history);
+            got.sort_unstable();
+            assert_eq!(got, ["keep-b", "new-c"], "墓碑条目不复活");
+            close_sessions(view);
+        });
+        let (log, skipped) = HistoryLog::load_from(&path).unwrap();
+        let mut got = texts(&log);
+        got.sort_unstable();
+        assert_eq!(
+            (got.as_slice(), skipped),
+            (["keep-b", "new-c"].as_slice(), 0)
+        );
+    }
+
+    /// (10) 设置卡「命令历史」开关：真实点击翻为关，并落到注入的 settings.toml。
+    #[gpui::test]
+    fn history_record_toggle_persists_to_settings_file(cx: &mut TestAppContext) {
+        let dir = TempDir::new("toggle");
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        workspace.update_in(cx, |view, _, _cx| {
+            // 落盘路径指向 tempdir，绝不写真实配置（口径同导入命令测试）
+            view.settings_save_path = Some(dir.path().join("settings.toml"));
+            assert!(view.settings.appearance.record_command_history, "默认开");
+        });
+        open_terminal_settings(&workspace, cx);
+        let switch = cx
+            .debug_bounds("history-record-switch")
+            .expect("「命令历史」卡的记录开关必须渲染");
+        let content = cx
+            .debug_bounds("settings-content")
+            .expect("设置内容容器必须存在");
+        assert!(
+            switch.top() >= content.top() && switch.bottom() <= content.bottom(),
+            "开关须落在可视区内: {switch:?} vs {content:?}"
+        );
+        cx.simulate_click(switch.center(), Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                !view.settings.appearance.record_command_history,
+                "点击翻为关"
+            );
+            close_sessions(view);
+        });
+        let saved = std::fs::read_to_string(dir.path().join("settings.toml")).unwrap();
+        assert!(
+            saved.contains("record_command_history = false"),
+            "开关应写入注入路径: {saved}"
+        );
+    }
+
+    /// (11) 来源解析：窗格带 SSH 链路快照时来源 = 服务器条目名，否则本地。
+    #[gpui::test]
+    fn history_source_follows_pane_ssh_link(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _| {
+            view.panes[0].ssh_link = Some(SshLink {
+                entry: ServerEntry {
+                    name: "生产入口".into(),
+                    ..ServerEntry::default()
+                },
+                jump: Vec::new(),
+                workflow: None,
+            });
+            let _ = view
+                .history_tx
+                .send((PaneId(1), captured("uptime", "user@host:~$ ")));
+            let _ = view.history_tx.send((PaneId(77), captured("pwd", "$ ")));
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |view, _| {
+            let entries = view.history.entries();
+            assert_eq!(entries.len(), 2);
+            let ssh = entries.iter().find(|entry| entry.text == "uptime").unwrap();
+            assert_eq!(ssh.source, HistorySource::ssh("生产入口"));
+            assert_eq!(ssh.source.label(), "生产入口");
+            let orphan = entries.iter().find(|entry| entry.text == "pwd").unwrap();
+            assert_eq!(
+                orphan.source,
+                HistorySource::local(),
+                "窗格已回收：来源回落本地"
+            );
+            // 清掉链路快照再关会话：带着快照退出会触发真实重连流程
+            view.panes[0].ssh_link = None;
+            close_sessions(view);
+        });
+    }
+
+    /// (12) 防抖路径（生产真实路径）：记录后 2s 内不落盘，时钟拨过防抖窗口后由定时
+    /// 任务自行落盘并出槽——任务运行中把自己从槽里摘掉不得出问题。
+    #[gpui::test]
+    fn history_debounce_timer_flushes_after_the_delay(cx: &mut TestAppContext) {
+        let dir = TempDir::new("debounce");
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        let path = dir.history_path();
+        workspace.update(cx, |view, cx| {
+            view.record_history(PaneId(1), captured("first", "$ "), cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.history_dirty);
+            assert!(view.history_flush.is_some(), "防抖任务挂起");
+        });
+        assert!(!path.exists(), "防抖窗口内不落盘");
+        // 连续输入：防抖任务被替换，窗口重新计时
+        workspace.update(cx, |view, cx| {
+            view.record_history(PaneId(1), captured("second", "$ "), cx);
+        });
+        cx.run_until_parked();
+        assert!(!path.exists(), "窗口重新计时，仍未落盘");
+        // gpui 测试调度器的 run_until_parked 不推进时钟：显式拨过防抖窗口
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(!view.history_dirty, "到点落盘");
+            assert!(view.history_flush.is_none(), "落盘后任务自行出槽");
+            close_sessions(view);
+        });
+        let (log, skipped) = HistoryLog::load_from(&path).unwrap();
+        assert_eq!((log.len(), skipped), (2, 0), "两条命令合并成一次写入");
+    }
+
+    /// (13) 退出路径：shutdown 补落盘未保存的变更；没有未落盘变更时不写盘，不覆盖
+    /// 别的进程后来写入的条目。
+    #[gpui::test]
+    fn history_shutdown_flushes_pending_changes_and_skips_clean_exit(cx: &mut TestAppContext) {
+        let dir = TempDir::new("shutdown");
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        let path = dir.history_path();
+        workspace.update(cx, |view, cx| {
+            view.record_history(PaneId(1), captured("pending", "$ "), cx);
+            assert!(view.history_flush.is_some(), "防抖任务挂起");
+            view.shutdown();
+            assert!(!view.history_dirty, "shutdown 已补落盘");
+            assert!(view.history_flush.is_none(), "挂起的防抖任务已取消");
+        });
+        let (log, skipped) = HistoryLog::load_from(&path).unwrap();
+        assert_eq!(
+            (texts(&log).as_slice(), skipped),
+            (["pending"].as_slice(), 0)
+        );
+        // 干净退出：内存表没有未落盘变更，别的进程写了新内容后 shutdown 不得覆盖
+        let foreign = format!("{}\n", entry_line("other", unix_time_secs() + 60));
+        std::fs::write(&path, &foreign).unwrap();
+        touch_as_other_process(&path);
+        workspace.update(cx, |view, _| view.shutdown());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            foreign,
+            "干净退出零写入"
+        );
+    }
+
+    /// (14) 设置卡「清空历史」两段确认：第一次只进入确认态、不动数据；第二次清空
+    /// 内存并立即落盘（文件只剩水位线行），toast 如实提示。
+    #[gpui::test]
+    fn history_clear_button_requires_confirmation_and_writes_waterline(cx: &mut TestAppContext) {
+        let dir = TempDir::new("clear");
+        let original = format!(
+            "{}\n{}\n",
+            entry_line("old-a", 100),
+            entry_line("old-b", 200)
+        );
+        std::fs::write(dir.history_path(), &original).unwrap();
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        open_terminal_settings(&workspace, cx);
+        let visible = |cx: &mut VisualTestContext, selector: &'static str| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} 必须渲染"));
+            let content = cx.debug_bounds("settings-content").unwrap();
+            assert!(
+                bounds.top() >= content.top() && bounds.bottom() <= content.bottom(),
+                "{selector} 须落在可视区内: {bounds:?} vs {content:?}"
+            );
+            bounds
+        };
+        let first_click = visible(cx, "history-clear-button").center();
+        cx.simulate_click(first_click, Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.history_clear_confirm, "第一次点击只进入确认态");
+            assert_eq!(view.history.len(), 2, "确认前数据不动");
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.history_path()).unwrap(),
+            original,
+            "确认前文件不动"
+        );
+        let second_click = visible(cx, "history-clear-button").center();
+        cx.simulate_click(second_click, Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(!view.history_clear_confirm, "清空后退出确认态");
+            assert!(view.history.is_empty());
+            assert!(!view.history_dirty, "清空后立即落盘");
+            assert_eq!(
+                view.notice_toast.as_ref().map(|toast| toast.text.as_str()),
+                Some("已清空命令历史")
+            );
+            close_sessions(view);
+        });
+        let body = std::fs::read_to_string(dir.history_path()).unwrap();
+        assert_eq!(body.lines().count(), 1, "文件只剩水位线行: {body}");
+        assert!(body.starts_with("{\"cleared_before\":"));
+        let (log, skipped) = HistoryLog::load_from(&dir.history_path()).unwrap();
+        assert!(log.is_empty());
+        assert!(log.cleared_before > 0);
+        assert_eq!(skipped, 0);
+    }
+
+    /// (15) 设置卡「清空历史」写盘失败：内存已清，但 toast 必须如实告知磁盘旧
+    /// 记录未清除（告警语气），文件原样保留——失败仍弹「已清空」的成功语义，
+    /// 会把含口令的旧记录伪装成已清除。tmp 落点被目录占住 = save_to 必失败
+    /// （与存储层 save_to 失败测试同一手法）。
+    #[gpui::test]
+    fn history_clear_reports_error_toast_when_disk_write_fails(cx: &mut TestAppContext) {
+        let dir = TempDir::new("clear-fail");
+        let original = format!(
+            "{}\n{}\n",
+            entry_line("old-a", 100),
+            entry_line("old-b", 200)
+        );
+        std::fs::write(dir.history_path(), &original).unwrap();
+        std::fs::create_dir(dir.path().join(format!("{HISTORY_FILE_NAME}.tmp"))).unwrap();
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        open_terminal_settings(&workspace, cx);
+        let visible = |cx: &mut VisualTestContext, selector: &'static str| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} 必须渲染"));
+            let content = cx.debug_bounds("settings-content").unwrap();
+            assert!(
+                bounds.top() >= content.top() && bounds.bottom() <= content.bottom(),
+                "{selector} 须落在可视区内: {bounds:?} vs {content:?}"
+            );
+            bounds
+        };
+        let first_click = visible(cx, "history-clear-button").center();
+        cx.simulate_click(first_click, Modifiers::none());
+        cx.run_until_parked();
+        let second_click = visible(cx, "history-clear-button").center();
+        cx.simulate_click(second_click, Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(!view.history_clear_confirm, "清空后退出确认态");
+            assert!(view.history.is_empty(), "内存表已清");
+            assert!(view.history_dirty, "写盘失败保持脏，后续落盘路径重试");
+            let toast = view.notice_toast.as_ref().expect("失败必须有 toast");
+            assert_eq!(toast.kind, ToastKind::Danger, "失败必须走告警语气");
+            assert_eq!(
+                toast.text,
+                "已清空本次运行的命令历史；磁盘写入失败，磁盘上的旧记录未清除"
+            );
+            close_sessions(view);
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.history_path()).unwrap(),
+            original,
+            "写盘失败时磁盘旧记录原样保留"
+        );
+    }
+}
+
+/// 工作流编辑弹窗的起步口径回归（阶段 4 把字段装配抽成 load_workflow_draft）：
+/// 「新建工作流」仍预置 连接+命令 两步占位，保存空占位走 validate 报错留弹窗。
+#[cfg(test)]
+mod workflow_editor_tests {
+    use super::{WorkflowDialog, WorkflowDraftKind, WorkspaceView};
+    use gpui::TestAppContext;
+
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(crate::Settings::default()));
+    }
+
+    #[gpui::test]
+    fn new_workflow_dialog_still_presets_connect_and_command_steps(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            let mut view = WorkspaceView::new(window, cx);
+            view.welcome_visible = false;
+            view
+        });
+        workspace.update_in(cx, |view, window, cx| {
+            view.edit_workflow(None, window, cx);
+            assert!(matches!(
+                view.workflow_dialog,
+                Some(WorkflowDialog::Edit { original: None })
+            ));
+            assert_eq!(view.workflow_step_drafts.len(), 2, "新建预置两步占位");
+            assert_eq!(
+                view.workflow_step_drafts[0].kind,
+                WorkflowDraftKind::Connect
+            );
+            assert_eq!(
+                view.workflow_step_drafts[1].kind,
+                WorkflowDraftKind::Command
+            );
+            // Text 步的文本框只随 Text kind 存在
+            assert!(view.workflow_step_drafts[0].text.is_none());
+            // 保存行为不变：占位内容为空 → validate 按步号报错、弹窗不关
+            view.save_edit_workflow(cx);
+            assert!(view.workflow_dialog.is_some(), "校验失败弹窗留在原地");
+            assert!(view.workflow_error.is_some());
+            view.close_workflow_dialog(cx);
+        });
+        workspace.read_with(cx, |view, _| {
+            for pane in &view.panes {
+                pane.session.close();
+            }
+        });
+    }
+}
+
+/// 纯步骤流（焦点窗格运行）接线测试：事件泵对 tick 内产出的 Done 的收场
+/// （修订前 pending 里的 Done 是空臂，流永不结束）、tap 注册表生命周期、
+/// 中止语义与步骤映射（方案 B.10）。
+#[cfg(test)]
+mod pane_flow_tests {
+    use super::{PaneId, TabStatus, WorkspaceView, flow_steps_of};
+    use gpui::TestAppContext;
+    use laterterm_config::{WorkflowEntry, WorkflowStep};
+    use std::time::Duration;
+
+    /// 构造前注入默认 StartupSettings（口径同其它测试模块）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(crate::Settings::default()));
+    }
+
+    /// n 条 expect=None 的 Text 步（历史「存为工作流」产出的纯步骤流形态）。
+    fn text_workflow(name: &str, texts: &[&str]) -> WorkflowEntry {
+        WorkflowEntry {
+            name: name.into(),
+            note: String::new(),
+            shortcut: None,
+            step_timeout_secs: laterterm_config::workflows::DEFAULT_STEP_TIMEOUT_SECS,
+            steps: texts
+                .iter()
+                .map(|text| WorkflowStep::Text {
+                    expect: None,
+                    text: (*text).into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn tap_count(view: &WorkspaceView) -> usize {
+        view.flow_tap
+            .0
+            .lock()
+            .map(|taps| taps.len())
+            .unwrap_or_default()
+    }
+
+    fn toast_text(view: &WorkspaceView) -> String {
+        view.notice_toast
+            .as_ref()
+            .map(|toast| toast.text.clone())
+            .unwrap_or_default()
+    }
+
+    fn close_sessions(view: &WorkspaceView) {
+        for pane in &view.panes {
+            pane.session.close();
+        }
+    }
+
+    /// (1) 单步纯步骤流自然完成：start 返回（内部同步跑了一次泵）后
+    /// pane.flow 已清、tap 注册表已空、出现含「执行完成」的 toast——单步流
+    /// 的 [Action, Done] 全在首个 tick 内产出，泵必须在 pending 里收场 Done
+    /// （修订前 pending 的 Done 是空臂，本用例必然失败：flow 卡在 Some）。
+    /// 连续两次运行同一工作流（第二次走 run_workflow 的纯步骤分支）：不得
+    /// 撞「已有工作流在运行」，完成后 toast 同样是完成文案。
+    #[gpui::test]
+    fn pane_flow_single_step_completes_and_can_rerun(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let workflow = text_workflow("单步", &["true"]);
+        workspace.update(cx, |view, cx| {
+            view.start_pane_flow(&workflow, PaneId(1), Some(false), cx);
+            assert!(
+                view.pane(PaneId(1)).is_some_and(|pane| pane.flow.is_none()),
+                "单步流的 Done 在首个 tick 内产出，泵必须同步收场"
+            );
+            assert_eq!(tap_count(view), 0, "流结束 tap 守卫随 flow 清空释放");
+            let toast = toast_text(view);
+            assert!(toast.contains("执行完成"), "完成 toast 实际为：{toast}");
+            assert!(!toast.contains("已有工作流在运行"));
+        });
+        // 第二次：run_workflow 的纯步骤分支（无 connect → 焦点窗格），同样自然完成
+        workspace.update(cx, |view, cx| {
+            view.settings.workflows.push(workflow.clone());
+            view.run_workflow("单步", cx);
+            assert!(
+                view.pane(PaneId(1)).is_some_and(|pane| pane.flow.is_none()),
+                "第二次运行同样自然完成"
+            );
+            assert_eq!(tap_count(view), 0);
+            let toast = toast_text(view);
+            assert!(
+                toast.contains("执行完成") && !toast.contains("已有工作流在运行"),
+                "第二次运行的 toast 实际为：{toast}"
+            );
+        });
+        // ticker 到点唤醒：窗格已无流 → 任务即退（推进到此不 panic 即收场链健康）
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(toast_text(view).contains("执行完成"));
+            close_sessions(view);
+        });
+    }
+
+    /// (2) 两步流启动后：首步已发（泵首个 tick 放行 Quiet 首步）、次步等待
+    /// 输出（current==1）、tap 已注册；abort_server_flow 后 flow 清 None 且
+    /// 注册表摘除。
+    #[gpui::test]
+    fn pane_flow_two_steps_start_then_abort(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let workflow = text_workflow("两步", &["cd /tmp", "ls"]);
+        workspace.update(cx, |view, cx| {
+            view.start_pane_flow(&workflow, PaneId(1), Some(false), cx);
+            assert_eq!(tap_count(view), 1, "运行中 tap 已注册");
+            let pane = view.pane(PaneId(1)).expect("窗格存在");
+            let flow = pane.flow.as_ref().expect("两步流不会在启动泵内走到头");
+            assert_eq!(flow.current, 1, "首步已发、次步在等输出");
+            assert_eq!(flow.total, 2);
+            assert!(flow.tap.is_some(), "纯步骤流带 tap 守卫");
+            view.abort_server_flow(PaneId(1), cx);
+            assert!(view.pane(PaneId(1)).is_some_and(|pane| pane.flow.is_none()));
+            assert_eq!(tap_count(view), 0, "中止即摘 tap");
+        });
+        workspace.read_with(cx, |view, _| close_sessions(view));
+    }
+
+    /// (3) 关闭窗格后注册表条目被摘除：窗格回收连带 flow 字段 drop，
+    /// FlowTapGuard::drop 从注册表摘本窗格句柄（Exited 状态走 close_pane 的
+    /// 同步回收路径，不依赖真实 PTY EOF 的异步时序）。
+    #[gpui::test]
+    fn pane_flow_tap_removed_when_pane_closed(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let workflow = text_workflow("两步", &["cd /tmp", "ls"]);
+        workspace.update(cx, |view, cx| {
+            view.start_pane_flow(&workflow, PaneId(1), Some(false), cx);
+            assert_eq!(tap_count(view), 1);
+        });
+        workspace.update_in(cx, |view, window, cx| {
+            view.panes[0].status = TabStatus::Exited;
+            view.close_pane(PaneId(1), window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.pane(PaneId(1)).is_none(), "窗格已被回收");
+            assert_eq!(tap_count(view), 0, "窗格回收 → tap 守卫 drop 摘除句柄");
+            close_sessions(view);
+        });
+    }
+
+    /// (4) 步骤映射：Connect 一律剔除且不 panic（[Text, Connect, Text] 形态
+    /// 原是 wrap_flow_session 的 unreachable! 路径），expect/动作原样映射；
+    /// 全 connect 的流映射为空（不启动）。
+    #[test]
+    fn flow_steps_of_drops_connect_and_maps_steps() {
+        let workflow = WorkflowEntry {
+            name: "混合".into(),
+            note: String::new(),
+            shortcut: None,
+            step_timeout_secs: 30,
+            steps: vec![
+                WorkflowStep::Text {
+                    expect: None,
+                    text: "echo a".into(),
+                },
+                WorkflowStep::Connect {
+                    server: "srv".into(),
+                },
+                WorkflowStep::Wait { secs: 2 },
+                WorkflowStep::Text {
+                    expect: Some("token:".into()),
+                    text: "secret".into(),
+                },
+            ],
+        };
+        let steps = flow_steps_of(&workflow);
+        assert_eq!(steps.len(), 3, "中途 Connect 被剔除");
+        assert_eq!(
+            steps[0].action,
+            crate::flow::FlowAction::Text {
+                text: "echo a".into()
+            }
+        );
+        assert_eq!(steps[0].expect, None);
+        assert_eq!(steps[1].action, crate::flow::FlowAction::Wait { secs: 2 });
+        assert_eq!(
+            steps[2].action,
+            crate::flow::FlowAction::Text {
+                text: "secret".into()
+            }
+        );
+        assert_eq!(steps[2].expect.as_deref(), Some("token:"));
+        // 全 connect 的流映射为空
+        let only_connect = WorkflowEntry {
+            name: "空".into(),
+            steps: vec![WorkflowStep::Connect {
+                server: "srv".into(),
+            }],
+            ..WorkflowEntry::default()
+        };
+        assert!(flow_steps_of(&only_connect).is_empty());
     }
 }

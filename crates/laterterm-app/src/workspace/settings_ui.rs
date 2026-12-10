@@ -1058,7 +1058,8 @@ fn theme_preview_card(preview: &PalettePreview, ui: &UiPalette) -> Div {
 }
 
 /// 「终端」节：只读信息卡（语义不变，随单页平移）+ 会话日志卡
-/// （全局默认开关 + 打开日志目录按钮）+ 触发器卡（CRUD）。
+/// （全局默认开关 + 打开日志目录按钮）+ 命令历史卡（记录开关 + 清空）+ 触发器卡
+/// （CRUD）。
 fn settings_terminal_body(
     workspace: &WorkspaceView,
     appearance: &Appearance,
@@ -1170,8 +1171,98 @@ fn settings_terminal_body(
                         |_, _, _| crate::audit::open_logs_dir(),
                     )),
             ),
+        history_card(workspace, ui, cx),
         trigger_card(workspace, ui, cx),
     ]
+}
+
+/// 命令历史卡的说明文案。必须如实：无回显的输入由采集引擎结构性排除；明文口令
+/// 与回显式的敏感输入仍可能入史——不写「密码不入史」这类绝对承诺。高延迟链路
+/// 的漏记口径同样如实：回显在途时放弃该条（宁漏勿错），更早窗口仍可能记错。
+/// 取文到回显末尾（与实际执行一致），右侧提示符（RPROMPT）会一并混入，同属
+/// 声明过的边界。
+const COMMAND_HISTORY_NOTICE: &str = "记录你键入并回车提交的命令行。无回显的密码输入不会入史；明文写在命令里的口令、以及前台程序里回显的输入行（已按提示符尽量排除）可能被记录，面板对疑似敏感内容默认打码。高延迟链路（如 SSH）上快速键入后立即回车，该条可能因回显尚未上屏而漏记。右侧提示符（如 zsh 的 RPROMPT）可能一并混入记录。仅保存在本机，不随 WebDAV 同步。";
+
+/// 命令历史卡：记录开关（appearance.record_command_history，经 change_setting 落盘）+
+/// 如实说明文案 + 历史文件路径 + 两段确认的「清空历史」。
+///
+/// 条数读内存表 `workspace.history`：启动加载（ensure_history_loaded）在首帧 render
+/// 头部执行且不受记录开关影响——记录关着时「清空历史（N 条）」的 N 仍是真实已加载
+/// 条数。文件读取失败时不显示路径，改为如实提示本次运行不会写入。
+fn history_card(workspace: &WorkspaceView, ui: &UiPalette, cx: &mut Context<WorkspaceView>) -> Div {
+    let count = workspace.history.len();
+    let file_text = if workspace.history_load_failed {
+        "历史文件读取失败，本次运行不会写入".to_string()
+    } else {
+        match workspace.history_file() {
+            Some(path) => path.display().to_string(),
+            None => "（无法定位状态目录）".to_string(),
+        }
+    };
+    let confirming = workspace.history_clear_confirm;
+    setting_card(ui)
+        .child(setting_row(
+            ui,
+            "命令历史",
+            value_chip(ui, "仅存本机"),
+            toggle_controls(
+                ui,
+                cx,
+                "记录命令历史",
+                ("开", true),
+                ("关", false),
+                workspace.settings.appearance.record_command_history,
+                |s: &mut Appearance, value| s.record_command_history = value,
+            )
+            .debug_selector(|| "history-record-switch".into()),
+        ))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(ui.text_muted)
+                .child(COMMAND_HISTORY_NOTICE),
+        )
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .py_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ui.text_secondary)
+                                .child("历史文件"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ui.text_muted)
+                                .child(file_text),
+                        ),
+                )
+                // 两段确认：第一次点击按钮转为确认态（主色实心），第二次才真清。
+                .child(
+                    setting_button(
+                        ui,
+                        if confirming {
+                            "再次点击确认清空".into()
+                        } else {
+                            format!("清空历史（{count} 条）")
+                        },
+                        confirming,
+                        cx.listener(|this, _event, _window, cx| this.request_clear_history(cx)),
+                    )
+                    .debug_selector(|| "history-clear-button".into()),
+                ),
+        )
 }
 
 /// 触发器卡：规则行（名称/模式/动作/启用开关/删除，点名称进编辑）+
@@ -1530,7 +1621,7 @@ fn settings_permissions_body(
             .child(perm_row(
                 ui,
                 "完全磁盘访问",
-                "访问 /Volumes 等受保护目录（跨卷文件操作、SFTP 本地面板）",
+                "访问 /Volumes 等受保护目录（跨卷文件操作、SFTP 本地面板）；勾选后重启应用才生效",
                 Some(!workspace.volume_access_denied),
                 perms::ALL_FILES_PANE,
             ))

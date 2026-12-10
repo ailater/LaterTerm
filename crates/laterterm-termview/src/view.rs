@@ -45,6 +45,7 @@
 //! terminal.read(cx).focus_handle().focus(window);
 //! ```
 
+use crate::cmdline::{CapturedCommand, CmdlineRow, CmdlineTracker, GridProbe};
 use crate::colors::ColorPalette;
 use crate::event::{GpuiEventProxy, TerminalEvent};
 use crate::input::keystroke_to_bytes;
@@ -55,6 +56,8 @@ use alacritty_terminal::index::{Column, Line, Point as AlacPoint, Side};
 use alacritty_terminal::selection::{
     Selection as AlacSelection, SelectionType as AlacSelectionType,
 };
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{ClearMode, Handler as AnsiHandler};
 use gpui::{
     Edges, ElementInputHandler, EntityInputHandler, UTF16Selection, prelude::FluentBuilder, *,
@@ -346,6 +349,12 @@ pub type KeyHandler = Box<dyn Fn(&KeyDownEvent) -> bool + Send + Sync>;
 /// 实际用户输入写入成功后的观察口（控制键与文本/IME 提交共用，预编辑不触发）。
 pub type InputCallback = Box<dyn Fn(&[u8]) + Send + Sync>;
 
+/// 用户回车提交的命令行观察口（历史面板数据源，见 [`crate::cmdline`]）。
+pub type CommandCallback = Box<dyn Fn(CapturedCommand) + Send + Sync>;
+
+/// 会话输出观察口：读线程合批后的原始字节（UTF-8，SSH 已在会话层转码）。
+pub type OutputCallback = Box<dyn Fn(&[u8]) + Send + Sync>;
+
 /// Callback for terminal bell events.
 ///
 /// This callback is invoked when the terminal bell is triggered (BEL character,
@@ -601,6 +610,19 @@ pub struct TerminalView {
 
     /// 用户输入提交观察口；广播目标 write_input 不触发，避免递归广播。
     input_callback: Option<InputCallback>,
+
+    /// 命令行采集状态机（历史面板数据源）；未设置 command_callback 时不运行。
+    cmdline: CmdlineTracker,
+    /// 命令行采集回调：独立于 input_callback 的单槽，广播与采集互不顶替。
+    command_callback: Option<CommandCallback>,
+    /// 会话输出观察回调（宿主在运行中的窗格上取字节流，如工作流门控）。
+    output_callback: Option<OutputCallback>,
+    /// 用户键入引发的回显在途块数：读线程每 send 一块 +1，消费端把一批
+    /// （drain 合并的若干块）摄取上屏后按块数 −1。>0 = 已有键入的回显到了
+    /// 读线程、还没落网格。回车时非零即放弃采集（宁漏勿错，见
+    /// commit_input_bytes）；程序下发（write_input / send_text）不走用户键入
+    /// 路径，不计数。
+    pending_echo_batches: Arc<std::sync::atomic::AtomicUsize>,
 
     /// Callback for terminal bell events
     bell_callback: Option<BellCallback>,
@@ -995,10 +1017,15 @@ impl TerminalView {
         // and properly wakes GPUI's async executor when data arrives
         let (bytes_tx, bytes_rx) = flume::unbounded::<Vec<u8>>();
 
+        // 用户键入回显的在途计数（见字段注释）：读线程与消费端各自增减，
+        // AtomicUsize 只是跨线程桥梁（send 与消费块数守恒，Relaxed 序足够）。
+        let pending_echo_batches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pending_for_reader = Arc::clone(&pending_echo_batches);
+
         // Spawn background thread to read from stdout
         // This thread sends bytes through the async channel
         thread::spawn(move || {
-            Self::read_stdout_blocking(stdout_reader, bytes_tx);
+            Self::read_stdout_blocking(stdout_reader, bytes_tx, pending_for_reader);
         });
 
         // Spawn async task that awaits on the channel and notifies the view
@@ -1012,6 +1039,7 @@ impl TerminalView {
         // 「每 4KB 一次」降为「每批一次」，输出洪峰下约一个数量级。flume
         // 单消费者顺序 drain 保证字节序；无界 channel 保留（drain 即时
         // 消费，队列不积压）。
+        let pending_for_task = Arc::clone(&pending_echo_batches);
         let reader_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 // 等待字节；用 GPUI 定时器与 flume 唤醒竞争——GPUI Linux 后台任务的
@@ -1027,10 +1055,16 @@ impl TerminalView {
                         Ok(first_block) => {
                             // 消费端 drain：继续 try_recv 至 channel 排干或达单批上限。
                             // Disconnected 只在缓冲排干后才出现，EOF 尾批不会被丢。
+                            // 顺手数出本批覆盖的块数：摄取成功后按它递减在途计数，
+                            // 与读线程的逐块 +1 守恒。
                             let mut batch = first_block;
+                            let mut blocks = 1usize;
                             while batch.len() < PTY_BATCH_LIMIT {
                                 match bytes_rx.try_recv() {
-                                    Ok(more) => batch.extend_from_slice(&more),
+                                    Ok(more) => {
+                                        batch.extend_from_slice(&more);
+                                        blocks += 1;
+                                    }
                                     Err(_) => break,
                                 }
                             }
@@ -1045,7 +1079,7 @@ impl TerminalView {
                             let result = match window_handle {
                                 Some(handle) => cx.update_window(handle, |_root, window, app| {
                                     this.update(app, |view, cx| {
-                                        view.state.process_bytes(&batch);
+                                        view.ingest_output(&batch);
                                         cx.notify();
                                         window.refresh();
                                     })
@@ -1053,7 +1087,7 @@ impl TerminalView {
                                 None => Ok(this.update(
                                     cx,
                                     |view: &mut Self, cx: &mut Context<Self>| {
-                                        view.state.process_bytes(&batch);
+                                        view.ingest_output(&batch);
                                         cx.notify();
                                     },
                                 )),
@@ -1062,6 +1096,10 @@ impl TerminalView {
                                 // View was dropped, exit
                                 break;
                             }
+                            // 本批已上屏：在途块数按实际取走的块数递减。放在成功
+                            // 判定之后（视图已亡时不再减，计数随任务一同消亡）。
+                            pending_for_task
+                                .fetch_sub(blocks, std::sync::atomic::Ordering::Relaxed);
                         }
                         Err(_) => {
                             // Channel closed - PTY has finished, send Exit event
@@ -1179,6 +1217,10 @@ impl TerminalView {
             session_size: Arc::new(parking_lot::Mutex::new(None)),
             key_handler: None,
             input_callback: None,
+            cmdline: CmdlineTracker::default(),
+            command_callback: None,
+            output_callback: None,
+            pending_echo_batches,
             bell_callback: None,
             last_content_origin: None,
             url_hover: None,
@@ -1254,6 +1296,38 @@ impl TerminalView {
     /// 回调在释放写端锁后执行；预编辑、搜索及 write_input 广播目标不触发。
     pub fn with_input_callback(mut self, callback: impl Fn(&[u8]) + Send + Sync + 'static) -> Self {
         self.input_callback = Some(Box::new(callback));
+        self
+    }
+
+    /// 观察用户回车提交的命令行（历史面板数据源，见 [`crate::cmdline`]）。
+    ///
+    /// 命令文本取自回车那一刻屏幕上「提示符末列起、到光标列与光标行回显末尾
+    /// 较大者」之间的回显（光标中位回车与 zsh-autosuggestions 的建议尾巴都已
+    /// 回显且实际会执行；代价是右侧提示符会一并计入）：控制键、
+    /// 普通文本与输入法提交只要写入成功都参与采集；[`Self::write_input`] 与
+    /// 不带换行的 [`Self::send_text`] 属程序下发，不采集。未设置本回调时采集
+    /// 引擎不运行，广播等既有行为逐字节不变。
+    ///
+    /// 回调在 TerminalView 实体 lease 内执行：调用方只能向通道发送或写
+    /// Send + Sync 状态，不得 read / update 任何实体（同步重入本实体会
+    /// double lease panic）。
+    pub fn with_command_callback(
+        mut self,
+        callback: impl Fn(CapturedCommand) + Send + Sync + 'static,
+    ) -> Self {
+        self.command_callback = Some(Box::new(callback));
+        self
+    }
+
+    /// 观察会话输出：读线程合批后的每一批原始字节在喂入网格之后同步下发。
+    ///
+    /// 与 [`Self::with_command_callback`] 同一约束：回调在实体 lease 内执行，
+    /// 只能向通道发送或写 Send + Sync 状态，不得 read / update 任何实体。
+    pub fn with_output_callback(
+        mut self,
+        callback: impl Fn(&[u8]) + Send + Sync + 'static,
+    ) -> Self {
+        self.output_callback = Some(Box::new(callback));
         self
     }
 
@@ -1402,6 +1476,7 @@ impl TerminalView {
     fn read_stdout_blocking<R: Read + Send + 'static>(
         mut stdout_reader: R,
         bytes_tx: flume::Sender<Vec<u8>>,
+        pending_echo_batches: Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let mut buffer = [0u8; 4096];
 
@@ -1417,6 +1492,9 @@ impl TerminalView {
                     if bytes_tx.send(bytes).is_err() {
                         break; // Channel closed
                     }
+                    // 已 send 未消费的回显块 +1；消费端摄取一批后按该批覆盖的
+                    // 块数递减（见 reader_task 的 drain），send 与消费块数守恒。
+                    pending_echo_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(_) => {
                     // Read error
@@ -1603,15 +1681,42 @@ impl TerminalView {
     }
 
     /// 选区清理后的实际提交路径；测试取消序列等内部路径可直连。
-    fn commit_input_bytes(&self, bytes: &[u8]) {
+    ///
+    /// 也是命令行采集的唯一挂点：用户真实输入的控制键与文本/IME 提交都收口
+    /// 于此，程序下发（write_input / send_text）不经过。采集严格早于 shell 对
+    /// 回车的响应——回显要经读线程回到主线程才改网格，此刻的网格就是「按键
+    /// 那一帧的屏幕」，无数据竞争。但「已按键入、回显仍在途」时读到的是旧
+    /// 网格：回车时若在途计数非零（见 pending_echo_batches），本条的尾部可能
+    /// 还没上屏，采集会截断——宁漏勿错，放弃本条（起点清掉，下一行重新标），
+    /// 回车字节照常写入与广播。本地链路计数几乎恒为零，不受影响；SSH 高延迟
+    /// 下窗口仍不能全堵（回显还没到读线程时计数为零），残余边界记录在
+    /// roadmap 命令历史口径。未设置采集回调时跳过引擎，广播逐字节不变。
+    fn commit_input_bytes(&mut self, bytes: &[u8]) {
         if bytes == b"\x1b" && self.transfer_gate.lock().is_some() {
             self.cancel_transfer();
             return;
         }
-        if self.pty_write(bytes)
-            && let Some(callback) = &self.input_callback
-        {
-            callback(bytes);
+        let echo_in_flight = self.command_callback.is_some()
+            && (bytes == b"\r" || bytes == b"\n")
+            && self
+                .pending_echo_batches
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0;
+        if echo_in_flight {
+            self.cmdline.note_external_submit();
+        }
+        if self.pty_write(bytes) {
+            if self.command_callback.is_some() && !echo_in_flight {
+                let captured = self.cmdline.note_input(bytes, &TermProbe(&self.state));
+                if let Some(captured) = captured
+                    && let Some(callback) = &self.command_callback
+                {
+                    callback(captured);
+                }
+            }
+            if let Some(callback) = &self.input_callback {
+                callback(bytes);
+            }
         }
     }
 
@@ -1668,6 +1773,46 @@ impl TerminalView {
     /// 传输期被 gate 吞（返回且不写），语义收敛见 [`Self::pty_write`]。
     pub fn write_input(&self, bytes: &[u8]) {
         self.pty_write(bytes);
+    }
+
+    /// 「不带换行写入用户输入行」的统一入口（粘贴、历史「填入」、OSC 52 剪贴板
+    /// 读回写共用）。
+    ///
+    /// 与 [`Self::write_input`] 的区别：write_input 是广播目标与协议应答的
+    /// 入口，不代表用户在本窗格键入，不通知采集引擎；本入口把这次写入当作
+    /// 「用户按了一个键」通知引擎——空行上即把起点标在提示符末列，随后追加
+    /// 键入再回车能采到完整命令（走 send_text 则只会记下追加部分）。带换行的
+    /// 粘贴会立即执行：引擎清状态，v1 不记。传输期被 gate 静默吞——gate 吞掉
+    /// 时写入未发生，引擎也不通知（标记一个没有对应回显的起点会错位）。
+    pub fn paste_input(&mut self, bytes: &[u8]) {
+        // 括号粘贴（DECSET 2004）：vim 等进入插入模式时向终端开启该模式并
+        // 期待粘贴内容被 \e[200~ … \e[201~ 包裹。不包裹时每个换行都被当作
+        // 真实回车，触发 autoindent 与注释续行（shell 文件里每行被补 #）。
+        // 内容里夹带的结束标记一并剥离，防止伪造 201~ 提前越出粘贴区。
+        let bracketed = self
+            .state
+            .with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
+        let payload = if bracketed {
+            let mut wrapped = Vec::with_capacity(bytes.len() + 12);
+            wrapped.extend_from_slice(b"\x1b[200~");
+            wrapped.extend_from_slice(&strip_paste_end(bytes));
+            wrapped.extend_from_slice(b"\x1b[201~");
+            wrapped
+        } else {
+            bytes.to_vec()
+        };
+        if self.pty_write(&payload) && self.command_callback.is_some() {
+            self.cmdline.note_pasted(bytes, &TermProbe(&self.state));
+        }
+    }
+
+    /// 输出字节入网格的统一入口（读线程合批后调用）：先喂 VTE 解析器更新
+    /// 网格，再把同一批原始字节交给输出观察回调（回调在 term 锁外执行）。
+    fn ingest_output(&mut self, bytes: &[u8]) {
+        self.state.process_bytes(bytes);
+        if let Some(callback) = &self.output_callback {
+            callback(bytes);
+        }
     }
 
     /// 把窗口像素坐标换算为终端网格坐标。
@@ -2147,12 +2292,14 @@ impl TerminalView {
                 }
                 TerminalEvent::ClipboardLoad => {
                     // OSC 52 读：把系统剪贴板内容写入终端输入（等价粘贴）。
-                    // 传输期被 gate 静默吞（等价粘贴也属「键入」，见 pty_write）。
+                    // 走 paste_input 统一入口（Ctrl+Shift+V / 历史「填入」同款）：
+                    // 采集引擎把这次写入当作键入，之后追加键入再回车能采到完整
+                    // 命令；传输期被 gate 静默吞。
                     if let Ok(text) = crate::clipboard::Clipboard::new()
                         .and_then(|mut clipboard| clipboard.paste())
                         && !text.is_empty()
                     {
-                        self.pty_write(text.as_bytes());
+                        self.paste_input(text.as_bytes());
                     }
                 }
                 TerminalEvent::Exit => {
@@ -2315,6 +2462,8 @@ impl TerminalView {
     /// * `cols` - New number of columns
     /// * `rows` - New number of rows
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        // 列变化 reflow 重排历史行：进行中的命令行起点（列 + 原文）不再可信。
+        self.cmdline.invalidate();
         let cols = cols.max(1);
         let rows = rows.max(1);
         self.state.resize(cols, rows);
@@ -2341,6 +2490,11 @@ impl TerminalView {
     /// Send text directly to the PTY, used by trusted quick-command UI actions.
     /// 传输期被 gate 静默吞（快捷命令不是协议应答，见 pty_write）。
     pub fn send_text(&mut self, text: &str) {
+        // 命令面板与工作流动作下发的都是整行：当前输入行视作已提交，通知采集
+        // 引擎清起点，下一条键入重新标起点。不带换行的 send_text 不通知。
+        if text.contains(['\n', '\r']) {
+            self.cmdline.note_external_submit();
+        }
         self.pty_write(text.as_bytes());
     }
 
@@ -2402,7 +2556,7 @@ impl TerminalView {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
             && !text.is_empty()
         {
-            self.write_input(text.as_bytes());
+            self.paste_input(text.as_bytes());
         }
     }
 
@@ -2440,6 +2594,8 @@ impl TerminalView {
         // reset_state 会 grid.reset() 清掉全部历史内容：绝对行号所指内容
         // 不复存在，提示符标记一并作废（与 resize 作废同一失效类别）。
         self.state.invalidate_prompt_marks();
+        // 网格已清空：进行中的命令行不复存在，起点一并作废。
+        self.cmdline.invalidate();
         cx.notify();
     }
 
@@ -2806,6 +2962,8 @@ impl TerminalView {
         }
         if config.scrollback != self.config.scrollback {
             self.state.set_scrollback(config.scrollback);
+            // 缩小滚动上限会把最老行挤出缓冲：进行中的命令行起点一并作废。
+            self.cmdline.invalidate();
         }
         if config.kitty_keyboard != self.config.kitty_keyboard {
             // kitty 协议开关运行期切换：Term::set_options 会清空协议模式栈
@@ -3304,6 +3462,8 @@ impl Render for TerminalView {
                                 // 提示符标记整体作废（与 TerminalState::resize
                                 // 同一决策，见 crate::osc 模块注记）
                                 view.state.invalidate_prompt_marks();
+                                // 进行中的命令行起点同样锚在重排前的行列上，一并作废
+                                view.cmdline.invalidate();
                             }
                         });
                         renderer.paint_frame(
@@ -3550,6 +3710,29 @@ fn escape_applescript_string(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// 剥离字节流中夹带的括号粘贴结束标记 `\e[201~`。
+///
+/// 括号粘贴开启时收端以 201~ 作为「粘贴结束、后续为真实键入」的分界；
+/// 剪贴板内容若被构造夹带该序列（如网页复制投毒），会把标记后的内容
+/// 越过粘贴区直接注入应用。逐字节扫描，`\e` 后不匹配即原样放行。
+fn strip_paste_end(bytes: &[u8]) -> Vec<u8> {
+    const END: &[u8] = b"\x1b[201~";
+    if !bytes.windows(END.len()).any(|w| w == END) {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(END) {
+            i += END.len();
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// 粘贴快捷键判定：Ctrl+Shift+V 或 Shift+Insert。
 ///
 /// 纯函数无视图状态，供 `on_key_down` 在搜索拦截分支之后匹配；
@@ -3571,6 +3754,74 @@ pub fn paste_shortcut_matches(keystroke: &Keystroke) -> bool {
     }
     // Shift+Insert：笔记本无菜单键场景的主粘贴键；Ctrl/Alt 附加时不认
     !m.control && !m.platform && m.shift && keystroke.key == "insert"
+}
+
+/// 真实网格的采集探针：把 [`TerminalState`] 适配成 [`GridProbe`]。
+///
+/// 一律以光标为参照，不做任何绝对行号换算（原因见 [`crate::cmdline`] 模块
+/// 注记）。三个方法各自只持一把 term 锁，读完即放。
+pub(crate) struct TermProbe<'a>(pub &'a TerminalState);
+
+impl GridProbe for TermProbe<'_> {
+    fn cursor(&self) -> (usize, bool) {
+        self.0.with_term(|term| {
+            (
+                term.grid().cursor.point.column.0,
+                term.mode().contains(TermMode::ALT_SCREEN),
+            )
+        })
+    }
+
+    fn row_above(&self, up: usize) -> Option<CmdlineRow> {
+        self.0.with_term(|term| row_above_cursor(term, up))
+    }
+
+    fn command_running(&self) -> bool {
+        self.0.command_running()
+    }
+}
+
+/// 读光标上方第 `up` 行（0 = 光标行本身）；越过历史顶返回 `None`。
+///
+/// 必须先做范围检查再索引：越界的 `grid[Line]` 会触发 alacritty 的
+/// debug_assert（storage.rs compute_index），与 [`TerminalState::extract_url_span_at`
+/// 的防御同一口径。逐格取文本与 `Term::bounds_to_string` 同口径：跳过
+/// WIDE_CHAR_SPACER 与 LEADING_WIDE_CHAR_SPACER，NUL 归一为空格，并附带
+/// 格内的零宽字符。
+fn row_above_cursor(
+    term: &alacritty_terminal::term::Term<GpuiEventProxy>,
+    up: usize,
+) -> Option<CmdlineRow> {
+    let grid = term.grid();
+    let line = Line(grid.cursor.point.line.0 - up as i32);
+    if line < grid.topmost_line() || line > grid.bottommost_line() {
+        return None;
+    }
+    let columns = grid.columns();
+    let grid_line = &grid[line];
+    let mut cells = Vec::with_capacity(columns);
+    for column in 0..columns {
+        let cell = &grid_line[Column(column)];
+        if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        // NUL 规范化：空 cell 按渲染与搜索口径记为空格
+        cells.push((column, if cell.c == '\0' { ' ' } else { cell.c }));
+        if let Some(zero_width) = cell.zerowidth() {
+            cells.extend(zero_width.iter().map(|&ch| (column, ch)));
+        }
+    }
+    Some(CmdlineRow {
+        cells,
+        columns,
+        // 末列带 WRAPLINE = 本行软换行进入下一行
+        wrapped: grid_line[Column(columns - 1)]
+            .flags
+            .contains(Flags::WRAPLINE),
+    })
 }
 
 #[cfg(test)]
@@ -5486,6 +5737,666 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::SeqCst), 0, "失败输入不广播");
+    }
+
+    // ───────────── 命令行采集（历史面板数据源，见 crate::cmdline） ─────────────
+
+    /// 带预置输出的会话替身：读线程读到 `0` 里的全部字节后即 EOF。
+    struct PresetOutputSession(Vec<u8>);
+    impl TerminalSession for PresetOutputSession {
+        fn backend(&self) -> BackendKind {
+            BackendKind::Local
+        }
+        fn title(&self) -> String {
+            String::new()
+        }
+        fn take_streams(&self) -> std::io::Result<SessionStreams> {
+            Ok(SessionStreams {
+                reader: Box::new(std::io::Cursor::new(self.0.clone())),
+                writer: Box::new(std::io::sink()),
+            })
+        }
+        fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn kill(&self) {}
+    }
+
+    type CapturedCommands = Vec<super::CapturedCommand>;
+
+    /// 采集回调收集端：返回（共享收集向量，可直接挂到 builder 的回调）。
+    fn command_recorder() -> (
+        Arc<std::sync::Mutex<CapturedCommands>>,
+        impl Fn(super::CapturedCommand) + Send + Sync + 'static,
+    ) {
+        let captured: Arc<std::sync::Mutex<CapturedCommands>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        (captured, move |command| sink.lock().unwrap().push(command))
+    }
+
+    fn captured_command(text: &str, prompt: &str, alt_screen: bool) -> super::CapturedCommand {
+        super::CapturedCommand {
+            text: text.to_owned(),
+            prompt: prompt.to_owned(),
+            alt_screen,
+        }
+    }
+
+    /// 带采集回调的测试终端。
+    fn capturing_terminal(
+        cx: &mut TestAppContext,
+        config: TerminalConfig,
+    ) -> (
+        gpui::Entity<TerminalView>,
+        &mut gpui::VisualTestContext,
+        Arc<std::sync::Mutex<CapturedCommands>>,
+    ) {
+        let (captured, record) = command_recorder();
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(Arc::new(FinishedSession), config, cx).with_command_callback(record)
+        });
+        (terminal, cx, captured)
+    }
+
+    /// 模拟「键入文本并看到回显」：键入只写 PTY 不改网格，回显必须整段喂入
+    /// （只喂增量会得到错误的提示符前缀——真实 shell 对每个键都回显）。
+    fn type_echoed(
+        terminal: &mut TerminalView,
+        typed: &str,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<TerminalView>,
+    ) {
+        use gpui::EntityInputHandler;
+        terminal.replace_text_in_range(None, typed, window, cx);
+        terminal.state.process_bytes(typed.as_bytes());
+    }
+
+    /// 真实网格的 (列数, 行数, 总行数)。测试窗口在 `add_window_view` 的首帧
+    /// 布局就把网格量成窗口尺寸（canvas 直连 Term::resize，`dimensions()` 会
+    /// 滞后），需要固定尺寸的用例先显式 `resize` 并在同一個 update 内完成。
+    fn grid_size(terminal: &TerminalView) -> (usize, usize, usize) {
+        terminal.state.with_term(|term| {
+            (
+                term.columns(),
+                term.screen_lines(),
+                term.grid().total_lines(),
+            )
+        })
+    }
+
+    /// 光标的 (行, 列)。
+    fn cursor_point(terminal: &TerminalView) -> (i32, usize) {
+        terminal.state.with_term(|term| {
+            (
+                term.grid().cursor.point.line.0,
+                term.grid().cursor.point.column.0,
+            )
+        })
+    }
+
+    fn row_text(row: &super::CmdlineRow) -> String {
+        row.cells.iter().map(|&(_, ch)| ch).collect()
+    }
+
+    /// (a) 光标停在行尾时命令文本取自「提示符末列到光标」的回显，提示符原文随参下发。
+    #[gpui::test]
+    fn command_capture_reads_echo_between_prompt_and_cursor(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            // 首键 `a`：只写 PTY，不改网格
+            terminal.replace_text_in_range(None, "a", window, cx);
+            assert_eq!(cursor_point(terminal), (0, 2), "键入本身不移动光标");
+            // 回显完整命令
+            terminal.state.process_bytes(b"ls -la");
+            assert_eq!(cursor_point(terminal), (0, 8), "回显后光标停在命令末尾");
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("ls -la", "$ ", false)]
+        );
+    }
+
+    /// 采集挂在 pty_write 成功之后、既有广播回调之前；广播字节逐字节不变。
+    #[gpui::test]
+    fn command_capture_runs_before_broadcast_without_changing_it(cx: &mut TestAppContext) {
+        use std::sync::Mutex;
+
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let commands = log.clone();
+        let inputs = log.clone();
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx)
+                .with_command_callback(move |command| {
+                    commands
+                        .lock()
+                        .unwrap()
+                        .push(format!("命令={}", command.text));
+                })
+                .with_input_callback(move |bytes| {
+                    inputs.lock().unwrap().push(format!("输入={bytes:?}"));
+                })
+        });
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            terminal.replace_text_in_range(None, "a", window, cx);
+            terminal.state.process_bytes(b"ls -la");
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["输入=[97]", "命令=ls -la", "输入=[13]"],
+            "先跑采集引擎，再触发广播；回车那次广播仍是被写入的原始字节"
+        );
+    }
+
+    /// 回显在途时回车放弃采集（宁漏勿错）：SSH 高延迟下快速打字后立即回车，
+    /// 尾部回显可能还在「读线程 → 主线程摄取」的路上，此刻读网格会截断命令
+    /// 尾部——放弃本条（起点清掉），回车字节照常写入与广播；批次消化后下一
+    /// 行重新标起点，照常入史。
+    #[gpui::test]
+    fn echo_in_flight_enter_abandons_capture_and_next_line_recovers(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+            use std::sync::atomic::Ordering;
+
+            terminal.state.process_bytes(b"$ ");
+            terminal.replace_text_in_range(None, "echo hello", window, cx);
+            terminal.state.process_bytes(b"echo hello");
+            // 模拟「已到读线程、尚未上屏」：在途计数 +1（真实链路里读线程
+            // send 时 +1、reader_task 摄取后按块数 -1；测试直接置数钉判定）。
+            terminal.pending_echo_batches.store(1, Ordering::Relaxed);
+            press_key(terminal, "enter", window, cx);
+        });
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "回显在途的回车放弃采集，不得记下截断命令"
+        );
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+            use std::sync::atomic::Ordering;
+
+            // 批次已消化：shell 回显换行 + 新提示符，下一行照常采集。
+            terminal.pending_echo_batches.store(0, Ordering::Relaxed);
+            terminal.state.process_bytes(b"\r\n$ ");
+            terminal.replace_text_in_range(None, "pwd", window, cx);
+            terminal.state.process_bytes(b"pwd");
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("pwd", "$ ", false)],
+            "在途回显消化后，下一行重新标起点并正常入史"
+        );
+    }
+
+    /// (b) 输入法整段提交：首字提交时标起点，回车读到含中文的完整回显。
+    #[gpui::test]
+    fn command_capture_takes_ime_commit_verbatim(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            // 预编辑不提交、不标起点
+            terminal.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(!terminal.marked_text.is_empty());
+            // 整段提交（宽字符在网格里占两格，探针须跳过占位列）
+            terminal.replace_text_in_range(None, "echo 你好", window, cx);
+            assert!(terminal.marked_text.is_empty());
+            terminal.state.process_bytes("echo 你好".as_bytes());
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("echo 你好", "$ ", false)]
+        );
+    }
+
+    /// (c) 起点后没有任何回显就回车：取文区间（起点列到回显末尾/光标列较大者）为空，回调不被调用。
+    #[gpui::test]
+    fn command_capture_skips_enter_without_echo(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            terminal.replace_text_in_range(None, "a", window, cx);
+            press_key(terminal, "enter", window, cx);
+        });
+        assert!(captured.lock().unwrap().is_empty(), "无回显的输入不入史");
+    }
+
+    /// (d) 粘贴走 paste_input：空行上标起点，回显后回车入史；write_input 不标起点。
+    #[gpui::test]
+    fn paste_input_captures_but_write_input_does_not(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.state.process_bytes(b"$ ");
+            terminal.paste_input(b"git status");
+            terminal.state.process_bytes(b"git status");
+            press_key(terminal, "enter", window, cx);
+            assert_eq!(
+                *captured.lock().unwrap(),
+                vec![captured_command("git status", "$ ", false)],
+                "不带换行的粘贴等同键入，入史"
+            );
+
+            // 广播目标 / 协议应答走 write_input：不是用户在本窗格键入
+            terminal.state.process_bytes(b"\r\n$ ");
+            terminal.write_input(b"ls");
+            terminal.state.process_bytes(b"ls");
+            press_key(terminal, "enter", window, cx);
+            assert_eq!(
+                captured.lock().unwrap().len(),
+                1,
+                "write_input 不标起点，之后的回车不入史"
+            );
+        });
+    }
+
+    /// 括号粘贴替身终端：stdin_writer 换成记录器，断言 PTY 实收字节。
+    fn recording_paste_terminal(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui::Entity<TerminalView>,
+        &mut gpui::VisualTestContext,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+    ) {
+        use std::sync::Mutex;
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let recorded = buffer.clone();
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            let view = TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx);
+            *view.stdin_writer.lock() = Box::new(RecordingWriter(recorded));
+            view
+        });
+        (terminal, cx, buffer)
+    }
+
+    /// 括号粘贴（DECSET 2004）：应用开启 2004 后粘贴须以 \e[200~ … \e[201~
+    /// 包裹透传——否则 vim 把每个换行当真实回车，触发注释续行（每行补 #）。
+    #[gpui::test]
+    fn bracketed_paste_wraps_when_mode_enabled(cx: &mut TestAppContext) {
+        let (terminal, cx, buffer) = recording_paste_terminal(cx);
+        terminal.update_in(cx, |terminal, _window, _| {
+            terminal.state.process_bytes(b"\x1b[?2004h");
+            terminal.paste_input(b"line1\nline2");
+        });
+        assert_eq!(
+            buffer.lock().unwrap().as_slice(),
+            b"\x1b[200~line1\nline2\x1b[201~",
+            "2004 开启时粘贴必须带括号标记"
+        );
+    }
+
+    /// 未开启 2004（传统 vi 等不识别括号标记的应用）时粘贴原样透传，
+    /// 不混入应用无法理解的包裹序列。
+    #[gpui::test]
+    fn plain_paste_passes_through_without_mode(cx: &mut TestAppContext) {
+        let (terminal, cx, buffer) = recording_paste_terminal(cx);
+        terminal.update_in(cx, |terminal, _window, _| {
+            terminal.paste_input(b"line1\nline2");
+        });
+        assert_eq!(buffer.lock().unwrap().as_slice(), b"line1\nline2");
+    }
+
+    /// 粘贴内容夹带 \e[201~（剪贴板投毒伪造粘贴结束、越出粘贴区注入）时
+    /// 被剥离，收尾标记只保留我们追加的那一个。
+    #[gpui::test]
+    fn bracketed_paste_strips_embedded_end_marker(cx: &mut TestAppContext) {
+        let (terminal, cx, buffer) = recording_paste_terminal(cx);
+        terminal.update_in(cx, |terminal, _window, _| {
+            terminal.state.process_bytes(b"\x1b[?2004h");
+            terminal.paste_input(b"a\x1b[201~evil\x1b[201~b");
+        });
+        assert_eq!(
+            buffer.lock().unwrap().as_slice(),
+            b"\x1b[200~aevilb\x1b[201~",
+            "夹带的结束标记须剥离"
+        );
+    }
+
+    /// (e) 历史「填入」走 paste_input：追加键入再回车得到完整命令。
+    #[gpui::test]
+    fn fill_in_then_typing_captures_full_command(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            terminal.paste_input(b"ls -la");
+            terminal.state.process_bytes(b"ls -la");
+            terminal.replace_text_in_range(None, " | wc", window, cx);
+            terminal.state.process_bytes(b" | wc");
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("ls -la | wc", "$ ", false)],
+            "填入后追加键入再回车 = 完整命令"
+        );
+    }
+
+    /// (f) 对照：同样的步骤改走不带换行的 send_text——起点落在填入文本的末尾，
+    /// 回车只记下追加部分。钉死「填入必须走 paste_input」。
+    #[gpui::test]
+    fn send_text_without_newline_only_captures_the_appended_part(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            terminal.send_text("ls -la");
+            terminal.state.process_bytes(b"ls -la");
+            terminal.replace_text_in_range(None, " | wc", window, cx);
+            terminal.state.process_bytes(b" | wc");
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("| wc", "$ ls -la", false)],
+            "send_text 绕过采集引擎：只得到残缺的追加部分"
+        );
+    }
+
+    /// (g) 真实 alacritty 复现评审场景：回滚已满、提示符在底行、长命令折行。
+    /// 绝对行号此刻会漂移，光标相对锚点还原完整 100 字符。
+    #[gpui::test]
+    fn command_capture_survives_full_scrollback_and_wrapping(cx: &mut TestAppContext) {
+        let config = TerminalConfig {
+            cols: 20,
+            rows: 4,
+            scrollback: 8,
+            ..TerminalConfig::default()
+        };
+        let (terminal, cx, captured) = capturing_terminal(cx, config);
+        terminal.update_in(cx, |terminal, window, cx| {
+            use super::GridProbe;
+            use gpui::EntityInputHandler;
+
+            // 首帧布局已把网格量成窗口尺寸：显式恢复评审场景的 20×4。整个用例在
+            // 这一个 update 内同步完成，期间不会绘制，网格不再被重排。
+            terminal.resize(20, 4);
+            for line in 0..30 {
+                terminal
+                    .state
+                    .process_bytes(format!("row-{line:02}\r\n").as_bytes());
+            }
+            terminal.state.process_bytes(b"$ ");
+            assert_eq!(
+                grid_size(terminal),
+                (20, 4, 12),
+                "4 行屏幕 + 8 行回滚，缓冲已满"
+            );
+            assert_eq!(cursor_point(terminal), (3, 2), "提示符在底行");
+
+            terminal.replace_text_in_range(None, "a", window, cx);
+            // 100 字符折成 6 行：提示符行被顶进回滚，期间屏幕滚动 5 次并淘汰更老的行
+            let typed = "a".repeat(100);
+            terminal.state.process_bytes(typed.as_bytes());
+            assert_eq!(grid_size(terminal), (20, 4, 12));
+            assert_eq!(cursor_point(terminal), (3, 2), "光标行只剩最后 2 个字符");
+            press_key(terminal, "enter", window, cx);
+            assert_eq!(
+                *captured.lock().unwrap(),
+                vec![captured_command(&typed, "$ ", false)]
+            );
+
+            // 历史顶之外取不到行（越界索引会触发 alacritty 的 debug_assert）
+            let probe = super::TermProbe(&terminal.state);
+            assert!(
+                probe.row_above(11).is_some(),
+                "光标在底行时回滚 8 行 = 第 11 行仍可达"
+            );
+            assert!(probe.row_above(12).is_none(), "再往上一行越过历史顶");
+        });
+    }
+
+    /// (h) 起点标下后发生 reset_terminal / resize / 滚动上限变化：这一行不再采，
+    /// 下一行照常入史。
+    #[gpui::test]
+    fn command_capture_skips_line_interrupted_by_layout_change(cx: &mut TestAppContext) {
+        for change in ["reset", "resize", "scrollback"] {
+            let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+            terminal.update_in(cx, |terminal, window, cx| {
+                use gpui::EntityInputHandler;
+
+                terminal.state.process_bytes(b"$ ");
+                terminal.replace_text_in_range(None, "l", window, cx);
+                match change {
+                    "reset" => terminal.reset_terminal(cx),
+                    "resize" => terminal.resize(100, 30),
+                    _ => {
+                        let mut config = terminal.config().clone();
+                        config.scrollback *= 2;
+                        terminal.update_config(config, cx);
+                    }
+                }
+                // shell 重绘提示符，用户继续键入并回车：作废的行不采
+                terminal.state.process_bytes(b"$ ");
+                type_echoed(terminal, "s", window, cx);
+                press_key(terminal, "enter", window, cx);
+                assert!(
+                    captured.lock().unwrap().is_empty(),
+                    "{change} 之后进行中的那一行不采"
+                );
+
+                // 下一行：起点重新标在提示符末列
+                terminal.state.process_bytes(b"\r\n$ ");
+                type_echoed(terminal, "pwd", window, cx);
+                press_key(terminal, "enter", window, cx);
+            });
+            assert_eq!(
+                *captured.lock().unwrap(),
+                vec![captured_command("pwd", "$ ", false)],
+                "{change} 之后下一行照常入史"
+            );
+        }
+    }
+
+    /// (h) 的第四条失效路径：canvas 在绘制期直接 resize 网格（字体变大 →
+    /// 列数变化）。绘制发生在每次顶层 update 的收尾，失效也发生在那一刻。
+    #[gpui::test]
+    fn command_capture_skips_line_interrupted_by_canvas_resize(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            terminal.replace_text_in_range(None, "l", window, cx);
+        });
+        let before = terminal.read_with(cx, |terminal, _| grid_size(terminal));
+
+        // 字体变大 → 下一帧 canvas 重新量出更小的网格（needs_resize 分支）
+        terminal.update(cx, |terminal, cx| {
+            let mut config = terminal.config().clone();
+            config.font_size = gpui::px(48.0);
+            terminal.update_config(config, cx);
+        });
+        cx.run_until_parked();
+        let after = terminal.read_with(cx, |terminal, _| grid_size(terminal));
+        assert_ne!(before, after, "字体变大后网格应被 canvas 重新量尺寸");
+
+        terminal.update_in(cx, |terminal, window, cx| {
+            // shell 重绘提示符，用户继续键入并回车：作废的行不采
+            terminal.state.process_bytes(b"$ ");
+            type_echoed(terminal, "s", window, cx);
+            press_key(terminal, "enter", window, cx);
+            assert!(
+                captured.lock().unwrap().is_empty(),
+                "canvas 重排网格后进行中的那一行不采"
+            );
+            terminal.state.process_bytes(b"\r\n$ ");
+            type_echoed(terminal, "pwd", window, cx);
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("pwd", "$ ", false)],
+            "canvas 重排后下一行照常入史"
+        );
+    }
+
+    /// (i) 备用屏内照常采集，并以 alt_screen = true 交宿主追加门控。
+    #[gpui::test]
+    fn command_capture_reports_alt_screen(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.state.process_bytes(b"\x1b[?1049h");
+            terminal.state.process_bytes(b"$ ");
+            type_echoed(terminal, "ls", window, cx);
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("ls", "$ ", true)],
+            "备用屏内入史并带上 alt_screen"
+        );
+    }
+
+    /// (j) send_text 下发整行：当前输入行视作已提交，下一条键入重新标起点——
+    /// 即便提示符原文变了（目录变化）也不会因旧起点对不上而漏记。
+    #[gpui::test]
+    fn send_text_with_newline_resets_capture_for_next_line(cx: &mut TestAppContext) {
+        let (terminal, cx, captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, window, cx| {
+            use gpui::EntityInputHandler;
+
+            terminal.state.process_bytes(b"$ ");
+            // 用户键入半截后改用命令面板下发
+            terminal.replace_text_in_range(None, "ec", window, cx);
+            terminal.send_text("echo hi\n");
+            assert!(captured.lock().unwrap().is_empty(), "程序下发不采集");
+            // 回显、新提示符（原文已变）
+            terminal.state.process_bytes(b"echo hi\r\n/tmp $ ");
+            type_echoed(terminal, "ls", window, cx);
+            press_key(terminal, "enter", window, cx);
+        });
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![captured_command("ls", "/tmp $ ", false)]
+        );
+    }
+
+    /// (k) 输出回调拿到的字节与喂给网格的逐字节一致，且在网格更新之后执行。
+    #[gpui::test]
+    fn output_callback_receives_grid_input_bytes(cx: &mut TestAppContext) {
+        use std::sync::Mutex;
+
+        let preset = b"$ ls -la\r\n$ ".to_vec();
+        type Observed = Vec<(Vec<u8>, i32, usize)>;
+        let observed: Arc<Mutex<Observed>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = observed.clone();
+        // 视图实体由窗口持有；本用例只经回调与网格副作用断言，不需要实体句柄
+        let (_view, cx) = cx.add_window_view(|_, cx| {
+            let view = TerminalView::new(
+                Arc::new(PresetOutputSession(preset.clone())),
+                TerminalConfig::default(),
+                cx,
+            );
+            let term = view.state.term_arc();
+            view.with_output_callback(move |bytes| {
+                // 回调若早于 process_bytes，此刻网格还是空白首帧
+                let term = term.lock();
+                let cursor = term.grid().cursor.point;
+                sink.lock()
+                    .unwrap()
+                    .push((bytes.to_vec(), cursor.line.0, cursor.column.0));
+            })
+        });
+        // 读线程是真实 OS 线程：仿 hidden_terminal_exits_without_render 轮询等待
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if !observed.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 1, "一次读到的字节合为一批");
+        assert_eq!(observed[0].0, preset, "回调字节与喂给网格的字节一致");
+        assert_eq!(
+            (observed[0].1, observed[0].2),
+            (1, 2),
+            "回调执行时网格已消化本批字节（光标停在新提示符末列）"
+        );
+    }
+
+    /// 探针读行口径：跳过宽字符占位列、NUL 归一为空格、末列 WRAPLINE 即 wrapped，
+    /// 且不越过历史顶（越界索引会触发 alacritty 的 debug_assert）。
+    #[gpui::test]
+    fn term_probe_reads_cells_wrap_flags_and_bounds(cx: &mut TestAppContext) {
+        use super::{CmdlineRow, GridProbe, TermProbe};
+
+        let config = TerminalConfig {
+            cols: 10,
+            rows: 4,
+            scrollback: 2,
+            ..TerminalConfig::default()
+        };
+        let (terminal, cx) =
+            cx.add_window_view(|_, cx| TerminalView::new(Arc::new(FinishedSession), config, cx));
+        terminal.update_in(cx, |terminal, _window, _cx| {
+            // 首帧布局已把网格量成窗口尺寸：显式恢复 10×4（回滚上限 2）
+            terminal.resize(10, 4);
+
+            // 写满首行恰到末列：alacritty 停在末列待折行，尚未置 WRAPLINE
+            terminal.state.process_bytes(b"ABCDEFGHIJ");
+            {
+                let probe = TermProbe(&terminal.state);
+                assert_eq!(probe.cursor(), (9, false));
+                let row: CmdlineRow = probe.row_above(0).unwrap();
+                assert_eq!(row_text(&row), "ABCDEFGHIJ");
+                assert_eq!(row.columns, 10);
+                assert!(!row.wrapped, "末列待折行不等于已折行");
+            }
+
+            // 再写一个字符才真正软换行：首行标 WRAPLINE，光标到下一行行首
+            terminal.state.process_bytes("K你".as_bytes());
+            {
+                let probe = TermProbe(&terminal.state);
+                let row = probe.row_above(1).unwrap();
+                assert!(row.wrapped, "末列带 WRAPLINE");
+                let row = probe.row_above(0).unwrap();
+                assert_eq!(
+                    row_text(&row),
+                    format!("K你{}", " ".repeat(7)),
+                    "跳过宽字符占位列，空格为 NUL 归一"
+                );
+                assert_eq!(row.cells[1], (1, '你'), "宽字符以其起始列代表");
+                assert!(!row.wrapped);
+                assert_eq!(probe.cursor(), (3, false));
+                assert!(!probe.command_running(), "无 OSC 133 集成时恒为 false");
+            }
+
+            // 进备用屏：cursor 的备用屏标志随模式翻转
+            terminal.state.process_bytes(b"\x1b[?1049h");
+            assert!(TermProbe(&terminal.state).cursor().1);
+            terminal.state.process_bytes(b"\x1b[?1049l");
+
+            // 历史顶之外取不到行：可达深度 = 光标行 − 历史顶行
+            let (cursor_line, topmost) = terminal.state.with_term(|term| {
+                (
+                    term.grid().cursor.point.line.0,
+                    term.grid().topmost_line().0,
+                )
+            });
+            let depth = (cursor_line - topmost) as usize;
+            let probe = TermProbe(&terminal.state);
+            assert!(probe.row_above(depth).is_some(), "历史顶那一行可达");
+            assert!(
+                probe.row_above(depth + 1).is_none(),
+                "越过历史顶返回 None 而不是触发 debug_assert"
+            );
+        });
     }
 
     #[gpui::test]

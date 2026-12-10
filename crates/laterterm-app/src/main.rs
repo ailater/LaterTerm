@@ -4,6 +4,7 @@ mod audit;
 mod branding;
 mod command_text_field;
 mod flow;
+mod history;
 mod import;
 #[cfg(target_os = "macos")]
 mod macos_permissions;

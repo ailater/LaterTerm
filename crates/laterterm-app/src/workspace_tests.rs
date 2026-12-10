@@ -809,3 +809,120 @@ fn volume_probe_classifies_eperm_only() {
         ErrorKind::Other
     )));
 }
+
+// ───────── 右键直达传输（上传/下载）纯逻辑 ─────────
+
+use super::sftp_panel::TransferKind;
+use super::workspace::{SftpDirectDrop, normalize_download_target};
+
+/// 下载路径归一化：绝对路径原样、`~/` 剥成主目录相对、裸相对保留；
+/// 空串/裸 `~`/目录尾斜杠/`.`/`..` 拒绝。
+#[test]
+fn download_target_normalization() {
+    // 绝对路径：原样保留 + 末段为文件名
+    assert_eq!(
+        normalize_download_target("/var/log/syslog"),
+        Ok(("/var/log/syslog".into(), "syslog".into()))
+    );
+    // `~/` 前缀：剥掉（新连接起始即主目录，相对路径天然主目录相对）
+    assert_eq!(
+        normalize_download_target("~/app/logs/a.log"),
+        Ok(("app/logs/a.log".into(), "a.log".into()))
+    );
+    // 裸相对路径保留（服务端按会话起始目录解析）
+    assert_eq!(
+        normalize_download_target("logs/app.log"),
+        Ok(("logs/app.log".into(), "app.log".into()))
+    );
+    // 前后空白收边
+    assert_eq!(
+        normalize_download_target("  /tmp/x.bin \n"),
+        Ok(("/tmp/x.bin".into(), "x.bin".into()))
+    );
+    // 非法：空、裸 ~、~ 后无路径、尾斜杠（无文件名）、穿越
+    assert!(normalize_download_target("").is_err());
+    assert!(normalize_download_target("   ").is_err());
+    assert!(normalize_download_target("~").is_err());
+    assert!(normalize_download_target("~/").is_err());
+    assert!(normalize_download_target("/var/log/").is_err());
+    assert!(normalize_download_target("/a/..").is_err());
+}
+
+/// 暂存任务 → 可入队条目：上传按面板远端目录拼接 + 非法名跳过；
+/// 下载原样透传（路径在弹窗提交时已归一化）。
+#[test]
+fn direct_drop_resolves_items() {
+    use std::path::PathBuf;
+
+    // 上传：home 下两个文件 + 一个非法名（含 `/` 的目录穿越名经 file_name
+    // 提取后不会再含 `/`，这里用 remote_join 拒绝不了的根名兜底口径验证
+    // 「合法名通过、空名跳过」）
+    let (kind, items) = super::workspace::direct_drop_items(
+        SftpDirectDrop::Upload {
+            server: "prod".into(),
+            files: vec![
+                PathBuf::from("/tmp/a.tar.gz"),
+                PathBuf::from("/"),
+                PathBuf::from("/home/me/b.conf"),
+            ],
+        },
+        "/srv/app",
+    );
+    assert_eq!(kind, TransferKind::Upload);
+    assert_eq!(
+        items,
+        vec![
+            (
+                "a.tar.gz".to_string(),
+                PathBuf::from("/tmp/a.tar.gz"),
+                "/srv/app/a.tar.gz".to_string()
+            ),
+            (
+                "b.conf".to_string(),
+                PathBuf::from("/home/me/b.conf"),
+                "/srv/app/b.conf".to_string()
+            ),
+        ],
+        "取不出文件名的路径（根）跳过，其余按远端目录拼接"
+    );
+
+    // 下载：三元组原样成一条
+    let (kind, items) = super::workspace::direct_drop_items(
+        SftpDirectDrop::Download {
+            server: "prod".into(),
+            remote_path: "var/log/syslog".into(),
+            local_path: PathBuf::from("/Downloads/syslog"),
+            file_name: "syslog".into(),
+        },
+        "/whatever",
+    );
+    assert_eq!(kind, TransferKind::Download);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "syslog");
+    assert_eq!(items[0].1, PathBuf::from("/Downloads/syslog"));
+    assert_eq!(items[0].2, "var/log/syslog");
+
+    // 服务器归属读取
+    assert_eq!(
+        SftpDirectDrop::Upload {
+            server: "prod".into(),
+            files: vec![],
+        }
+        .server(),
+        "prod"
+    );
+}
+
+/// 本地窗格拖入路径的单引号包裹：普通路径原样包引号；含单引号的按
+/// POSIX 惯例转义（'\'' 三段式）。
+#[test]
+fn shell_quote_single_escapes_embedded_quote() {
+    use super::workspace::shell_quote_single;
+    assert_eq!(shell_quote_single("/tmp/a b.png"), "'/tmp/a b.png'");
+    assert_eq!(
+        shell_quote_single("/tmp/it's.png"),
+        "'/tmp/it'\\''s.png'",
+        "内嵌单引号写成收引号+\\'+重开引号"
+    );
+    assert_eq!(shell_quote_single(""), "''");
+}

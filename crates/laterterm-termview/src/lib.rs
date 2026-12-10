@@ -316,6 +316,7 @@
 
 pub mod box_drawing;
 pub mod clipboard;
+pub mod cmdline;
 pub mod colors;
 pub mod event;
 pub mod input;
@@ -327,6 +328,7 @@ pub mod view;
 
 // Re-export main types for convenience
 pub use clipboard::Clipboard;
+pub use cmdline::{CapturedCommand, CmdlineRow, CmdlineTracker, GridProbe};
 pub use colors::{ColorPalette, ColorPaletteBuilder};
 pub use event::{GpuiEventProxy, TerminalEvent};
 pub use osc::{OscEvent, ProgressState, PromptDirection, PromptMark};

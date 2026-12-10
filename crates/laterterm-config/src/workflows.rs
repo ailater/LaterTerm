@@ -1,9 +1,11 @@
 //! 工作流：独立于服务器的自动化编排实体（2026-11-28 设计修订——不再内嵌
 //! ServerEntry，与命令/服务器/动态码平级，经**引用名**组合三类资源）。
 //!
-//! 形态：右侧面板第 4 页签列表 + CRUD + 运行。步骤四类动作：
-//! - `connect`：连接服务器（服务器名引用），v1 至多一个且必须是第一步——
+//! 形态：右侧面板页签列表 + CRUD + 运行。步骤动作：
+//! - `connect`：连接服务器（服务器名引用），至多一步且只能是第一步——
 //!   运行 = 发起连接，连接成功后剩余步骤在新会话字节流上自动推进；
+//!   **不含 connect 的纯步骤流**运行在当前焦点窗格上（历史命令保存为
+//!   工作流的主场景，见 app 层 start_pane_workflow）；
 //! - `totp` / `text` / `command`：expect 命中（或等提示符锚点）后发送动态码
 //!   /字面文本/快捷命令，引用名口径与命令/动态码面板一致——**真值不进
 //!   TOML**（TOTP 密钥在密钥环、命令模板在命令面板）。
@@ -27,6 +29,11 @@ pub const STEP_TIMEOUT_RANGE: (u64, u64) = (1, 600);
 /// expect 正则长度上限。
 pub const MAX_EXPECT_LEN: usize = 256;
 
+/// `text` 步字面文本长度上限（随「历史命令保存为工作流」新增的约束：
+/// 文本开始承载整条命令，超长命令在历史侧已被 8192 上限挡住，这里取更
+/// 保守的一半）。
+pub const MAX_TEXT_LEN: usize = 4096;
+
 /// 等待步骤的秒数上下限。
 pub const WAIT_SECS_RANGE: (u64, u64) = (1, 3600);
 
@@ -34,9 +41,9 @@ pub const WAIT_SECS_RANGE: (u64, u64) = (1, 3600);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WorkflowStep {
-    /// 连接服务器（服务器名引用）。v1 至多一个且必须是第一步：运行 =
-    /// 发起连接（凭据解析/跳板链走服务器面板既有流程），连接成功后剩余
-    /// 步骤在新会话上自动推进。
+    /// 连接服务器（服务器名引用）。至多一步且只能是第一步：运行 = 发起
+    /// 连接（凭据解析/跳板链走服务器面板既有流程），连接成功后剩余步骤
+    /// 在新会话上自动推进；没有 connect 步的纯步骤流运行在焦点窗格上。
     Connect {
         /// 服务器条目名（服务器面板的唯一键）。
         server: String,
@@ -55,7 +62,8 @@ pub enum WorkflowStep {
         /// TOTP 账户名（动态码面板条目名）。
         account: String,
     },
-    /// expect 命中后发送字面文本（菜单序号等非敏感内容；自动补回车）。
+    /// expect 命中后发送字面文本（菜单序号、历史保存的命令等；自动补回车）。
+    /// 长度上限 [`MAX_TEXT_LEN`]，禁止换行（一步一条命令）。
     Text {
         /// expect 正则；留空/缺省 = 等提示符锚点。
         #[serde(default)]
@@ -150,9 +158,10 @@ impl Default for WorkflowEntry {
 
 impl WorkflowEntry {
     /// UI 保存前严格校验：名称/步数/超时上限、connect 位置（至多一个且
-    /// 必须第一步）、expect 形状、引用名非空。引用**存在性**不在此查
-    /// （跨面板引用，运行期解析失败 toast 指明，与命令模板引用语义一致）；
-    /// 快捷键格式与跨类别查重由统一注册表负责。
+    /// 只能是第一步，纯步骤流合法）、expect 形状、引用名非空、text 步
+    /// 长度与换行。引用**存在性**不在此查（跨面板引用，运行期解析失败
+    /// toast 指明，与命令模板引用语义一致）；快捷键格式与跨类别查重由
+    /// 统一注册表负责。
     pub fn validate(&self) -> Result<()> {
         let name = self.name.trim();
         if name.is_empty() {
@@ -171,10 +180,20 @@ impl WorkflowEntry {
                 STEP_TIMEOUT_RANGE.1
             );
         }
-        // v1 运行口径：工作流运行 = 连接 + 自动跑，第一步必须是 connect
-        //（纯步骤流没有字节流挂点，等 audit 级注入方案再放开）
-        if !matches!(self.steps.first(), Some(WorkflowStep::Connect { .. })) {
-            bail!("工作流第一步必须是「连接服务器」");
+        // connect 位置：至多一步且只能是第一步。n == 0 是纯步骤流（运行在
+        // 焦点窗格，app 层 wrap_flow_session 只吃带 connect 的流，两分支
+        // 都不会再见到中途 connect）；中途或重复 connect 曾是运行期
+        // unreachable! panic，必须在保存期拦下。
+        let connect_count = self
+            .steps
+            .iter()
+            .filter(|step| matches!(step, WorkflowStep::Connect { .. }))
+            .count();
+        if connect_count > 1 {
+            bail!("「连接服务器」至多一步");
+        }
+        if connect_count == 1 && !matches!(self.steps.first(), Some(WorkflowStep::Connect { .. })) {
+            bail!("「连接服务器」只能是第一步");
         }
         for (index, step) in self.steps.iter().enumerate() {
             if let Some(expect) = step.expect() {
@@ -202,6 +221,20 @@ impl WorkflowEntry {
                             WAIT_SECS_RANGE.0,
                             WAIT_SECS_RANGE.1
                         );
+                    }
+                }
+                WorkflowStep::Text { text, .. } => {
+                    if text.trim().is_empty() {
+                        bail!(
+                            "第 {} 步的动作内容不能为空（动态码账户/文本/命令名）",
+                            index + 1
+                        );
+                    }
+                    if text.chars().count() > MAX_TEXT_LEN {
+                        bail!("第 {} 步文本过长（最多 {MAX_TEXT_LEN} 字）", index + 1);
+                    }
+                    if text.contains('\n') || text.contains('\r') {
+                        bail!("第 {} 步文本不能包含换行", index + 1);
                     }
                 }
                 _ => {
@@ -337,8 +370,11 @@ name = "cd /data"
             step_timeout_secs: timeout,
             steps,
         };
-        // 首步不是 connect（v1 运行口径：第一步必须是连接服务器）
-        assert!(base(vec![totp_step(None, "a")], 30).validate().is_err());
+        // 纯步骤流合法（validate 放开：首步不再强制 connect，运行在焦点窗格）
+        assert!(
+            base(vec![totp_step(None, "a")], 30).validate().is_ok(),
+            "不含 connect 的纯步骤流应通过校验"
+        );
         // connect 服务器名空
         assert!(
             base(
@@ -394,6 +430,79 @@ name = "cd /data"
             .validate()
             .is_ok()
         );
+    }
+
+    /// connect 位置校验：中途 connect 与重复 connect 都被拒（wrap_flow_session
+    /// 对非首 connect 曾是 unreachable!，必须在保存期拦下）。
+    #[test]
+    fn workflow_validate_rejects_misplaced_or_duplicated_connect() {
+        let base = |steps: Vec<WorkflowStep>| WorkflowEntry {
+            name: "测试".into(),
+            note: String::new(),
+            shortcut: None,
+            step_timeout_secs: 30,
+            steps,
+        };
+        let connect = |server: &str| WorkflowStep::Connect {
+            server: server.to_owned(),
+        };
+        let text = |t: &str| WorkflowStep::Text {
+            expect: None,
+            text: t.to_owned(),
+        };
+        // 中途 connect：首步是 text
+        assert!(
+            base(vec![text("cd /data"), connect("堡垒机"), text("ls")])
+                .validate()
+                .is_err(),
+            "connect 只能是第一步"
+        );
+        // 两个 connect：首步 connect + 中途 connect
+        assert!(
+            base(vec![connect("堡垒机"), text("ls"), connect("目标机")])
+                .validate()
+                .is_err(),
+            "connect 至多一步"
+        );
+        // 两个 connect 且首步不是 connect：先报位置（同为 err，语义由文案区分）
+        assert!(
+            base(vec![text("ls"), connect("堡垒机"), connect("目标机")])
+                .validate()
+                .is_err()
+        );
+    }
+
+    /// text 步形状校验：超长（MAX_TEXT_LEN）与含换行都被拒；恰在限内通过。
+    #[test]
+    fn workflow_validate_rejects_oversized_or_multiline_text() {
+        let base = |steps: Vec<WorkflowStep>| WorkflowEntry {
+            name: "测试".into(),
+            note: String::new(),
+            shortcut: None,
+            step_timeout_secs: 30,
+            steps,
+        };
+        let text = |t: String| WorkflowStep::Text {
+            expect: None,
+            text: t,
+        };
+        // 超过 4096 字
+        let oversized: String = "a".repeat(MAX_TEXT_LEN + 1);
+        assert!(
+            base(vec![text(oversized)]).validate().is_err(),
+            "超过 MAX_TEXT_LEN 应报错"
+        );
+        // 恰好 4096 字通过
+        assert!(
+            base(vec![text("a".repeat(MAX_TEXT_LEN))])
+                .validate()
+                .is_ok()
+        );
+        // 含 LF / CR
+        assert!(base(vec![text("ls\npwd".into())]).validate().is_err());
+        assert!(base(vec![text("ls\rpwd".into())]).validate().is_err());
+        // 空 text 仍被拒（沿用既有「动作内容不能为空」口径）
+        assert!(base(vec![text("   ".into())]).validate().is_err());
     }
 
     /// 归一化：trim、空 expect 降级 None、空引用步骤丢弃、timeout 钳制、

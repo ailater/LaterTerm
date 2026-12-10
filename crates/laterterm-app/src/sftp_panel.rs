@@ -545,6 +545,8 @@ impl LocalListing {
 
 /// 面板状态：浏览通道 + 双栏列表 + 选中集 + 传输队列。
 pub(crate) struct SftpPanelState {
+    /// 所属服务器条目名（右键直达传输按此匹配暂存任务与面板）。
+    pub(crate) server_name: String,
     /// 头部标题：目标机 `user@host`，经跳板链时后缀 ` ⇢ 跳1 ⇢ 跳2`
     /// （与 SshOptions::title 同款拼接）。
     pub(crate) title: String,
@@ -565,6 +567,7 @@ pub(crate) struct SftpPanelState {
 
 impl SftpPanelState {
     pub(crate) fn new(
+        server_name: String,
         title: String,
         browse: Arc<SftpHandle>,
         endpoint: SshEndpoint,
@@ -572,6 +575,7 @@ impl SftpPanelState {
         local_dir: PathBuf,
     ) -> Self {
         Self {
+            server_name,
             title,
             browse,
             endpoint,

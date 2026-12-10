@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub mod commands;
+pub mod history;
 pub mod importers;
 pub mod servers;
 pub mod session;
@@ -21,6 +22,7 @@ pub mod triggers;
 pub mod workflows;
 
 pub use commands::{CommandTemplate, normalize_shortcut, shortcut_conflicts};
+pub use history::{HistoryEntry, HistoryLog, HistorySource, HistorySourceKind, history_path};
 pub use importers::{
     deepin_commands_default_path, deepin_default_path, load_deepin_commands, load_deepin_servers,
     load_xshell_sessions,
@@ -245,6 +247,14 @@ pub struct Appearance {
     #[serde(default)]
     pub session_logging: bool,
 
+    /// 记录命令历史：把用户键入并回车提交的命令行记入右面板「历史」。数据在独立文件
+    /// history.jsonl（见 `history` 模块），不进 settings.toml、不随 WebDAV 同步。
+    /// 默认开——命令历史是 shell 的默认行为；无回显的密码输入已被结构性排除，文件
+    /// 0600、面板对疑似敏感内容默认打码、可随时关闭与清空。与 session_logging（PTY
+    /// 全量输出，默认关）不是同一风险等级。
+    #[serde(default = "default_true")]
+    pub record_command_history: bool,
+
     /// kitty keyboard protocol 支持开关（CSI > 1u / CSI ? u 协商）。默认
     /// 关闭：本端编码表是手写风险面，未经真实应用（fish/tmux）验证前不
     /// 默认开启；开启后应用经查询自动启用 disambiguate 层编码（Esc 与
@@ -336,6 +346,7 @@ impl Default for Appearance {
             confirm_close_running: true,
             bell_notification: false,
             session_logging: false,
+            record_command_history: true,
             kitty_keyboard: false,
             shell_integration: true,
             right_panel_pinned: true,
@@ -1188,6 +1199,24 @@ shortcut = "  legacy shortcut  "
         settings.save_to(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert!(loaded.appearance.session_logging);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn record_command_history_defaults_on_and_false_roundtrip() {
+        // 旧 settings.toml 缺 record_command_history 字段 → serde 补默认 true：
+        // 命令历史是 shell 的默认行为，且无回显输入已被结构性排除、文件 0600
+        let legacy: Settings = toml::from_str("[appearance]\nfont_size = 14.0\n").unwrap();
+        assert!(legacy.appearance.record_command_history);
+        assert!(Appearance::default().record_command_history);
+
+        // 显式关闭后 roundtrip 保持 false（不会被默认值覆盖）
+        let path = temp_settings_path("record-command-history");
+        let mut settings = Settings::default();
+        settings.appearance.record_command_history = false;
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert!(!loaded.appearance.record_command_history);
         std::fs::remove_file(&path).unwrap();
     }
 
