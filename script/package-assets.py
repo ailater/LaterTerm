@@ -141,12 +141,16 @@ def install_linux(args: argparse.Namespace) -> None:
 
 # Mach-O 首四字节魔数（32/64 位、双端序、fat 胖包）——签名只对真二进制
 # 有意义，测试的文本 fixture 跳过（codesign 对非 Mach-O 必报错）。
+# 注意 \x 前缀一个都不能省：`\f` 是换页符（0x0C），写成 `\fe` 会变成
+# 「换页 + 字母 e」两个字节（v0.1.3 真机踩坑：fat 魔数项因此永远匹配
+# 不上，universal2 产物静默跳过签名）。
 MACHO_MAGICS = {
     b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64（arm64/x86_64 常见形态）
-    b"\xfe\xed\fa\xcf",  # MH_CIGAM_64
+    b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64（字节序翻转）
     b"\xce\xfa\xed\xfe",  # MH_MAGIC（32 位）
-    b"\xfe\xed\fa\xce",  # MH_CIGAM
-    b"\xca\xfe\ba\xbe",  # FAT_MAGIC（universal2 胖包）
+    b"\xfe\xed\xfa\xce",  # MH_CIGAM
+    b"\xca\xfe\xba\xbe",  # FAT_MAGIC（universal2 胖包，big-endian 头）
+    b"\xbe\xba\xfe\xca",  # FAT_CIGAM（胖包另一端序）
 }
 
 
@@ -157,7 +161,7 @@ def sign_macos_bundle(app: Path, binary: Path) -> None:
     与资源）——不密封的 bundle 进程身份校验会失败，授权后仍反复弹窗
     （LaterScreen 真机踩过）；最后 verify 兜底。"""
     if binary.read_bytes()[:4] not in MACHO_MAGICS:
-        print("跳过签名（二进制非 Mach-O）")
+        print(f"跳过签名（二进制非 Mach-O: {binary.read_bytes()[:4].hex()}）")
         return
     identity = os.environ.get("LATERTERM_SIGN_IDENTITY", "")
     if identity:
