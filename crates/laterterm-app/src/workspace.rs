@@ -8890,6 +8890,85 @@ impl WorkspaceView {
         self.sftp_direct_enqueue(SftpDirectDrop::Upload { server, files }, cx);
     }
 
+    /// SFTP 面板远端「定位」：解析与面板同一服务器的 SSH 会话光标行提示符
+    /// 里的 cwd，跳转远端栏（`~` 形态用面板主目录展开，SFTP 服务端不认 ~）。
+    /// 纯启发式：识别不了给面板内提示，不猜。
+    pub(crate) fn sftp_locate_remote_cwd(&mut self, cx: &mut Context<Self>) {
+        let Some(server) = self
+            .sftp_panel
+            .as_ref()
+            .map(|panel| panel.server_name.clone())
+        else {
+            return;
+        };
+        // 目标窗格：焦点窗格优先，退而求第一个同服务器窗格
+        let matched = |pane: &Pane| {
+            pane.ssh_link
+                .as_ref()
+                .is_some_and(|link| link.entry.name == server)
+        };
+        let focused = self.focused_pane_id();
+        let pane_terminal = self
+            .panes
+            .iter()
+            .find(|pane| pane.id == focused && matched(pane))
+            .or_else(|| self.panes.iter().find(|pane| matched(pane)))
+            .map(|pane| pane.terminal.clone());
+        let notice = |panel: &mut SftpPanelState, message: String| {
+            panel.error = None;
+            panel.notice = Some(message);
+        };
+        let Some(terminal) = pane_terminal else {
+            if let Some(panel) = &mut self.sftp_panel {
+                notice(panel, "找不到该服务器的会话窗格".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        let Some(line) = terminal.update(cx, |view, _| view.current_prompt_line_text()) else {
+            if let Some(panel) = &mut self.sftp_panel {
+                notice(panel, "读不到提示符行（备用屏或空网格）".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        let Some(parsed) = sftp_panel::cwd_from_prompt_line(&line) else {
+            if let Some(panel) = &mut self.sftp_panel {
+                notice(
+                    panel,
+                    format!(
+                        "未能从提示符识别当前目录（支持 user@host:/path 与 [user@host /path] 风格）：{line}"
+                    ),
+                );
+            }
+            cx.notify();
+            return;
+        };
+        let Some(panel) = &mut self.sftp_panel else {
+            return;
+        };
+        let target = if parsed.starts_with('~') {
+            let Some(home) = panel.remote.home.clone() else {
+                notice(panel, "主目录未就绪，稍后再试".to_string());
+                cx.notify();
+                return;
+            };
+            match sftp_panel::expand_tilde_remote(&parsed, &home) {
+                Some(target) => target,
+                None => {
+                    notice(panel, format!("无法解析路径：{parsed}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            parsed
+        };
+        panel.refresh_remote(&target, &self.sftp_events_tx);
+        panel.notice = Some(format!("已定位: {target}"));
+        cx.notify();
+    }
+
     /// 右键「上传文件…」：多选本机文件（macOS NSOpenPanel），选中后交给
     /// 直达入队；取消选择静默收场。
     fn begin_menu_upload(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {

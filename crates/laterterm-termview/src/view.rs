@@ -1634,6 +1634,23 @@ impl TerminalView {
             return;
         }
 
+        // End（无修饰键）：已滚离底部时 = 跳到最新输出（消费不透传，iTerm
+        // 同款惯例——滚上去翻历史时按 End 回底部）；在底部时照常透传
+        // shell，readline 行内编辑（跳行尾）依赖该键不被劫持。
+        if keystroke.key == "end"
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.function
+        {
+            let offset = self.state.with_term(|term| term.grid().display_offset());
+            if offset != 0 {
+                self.snap_scroll_to_bottom(cx);
+                return;
+            }
+        }
+
         // macOS 的 Enter 会带 `key_char='\n'`；终端语义必须发送 CR，不能进入
         // InputHandler 的文本提交路径（LF 在 zsh/交互程序里不等价于回车）。
         // Tab 同理（macOS 也给它 key_char='\t'）：且 Tab 是 key equivalent，
@@ -1669,7 +1686,23 @@ impl TerminalView {
     /// 中止传输；其余键入照常被 gate 吞掉（不污染协议流）。
     fn commit_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.clear_selection_for_input(cx);
+        self.snap_scroll_to_bottom(cx);
         self.commit_input_bytes(bytes);
+    }
+
+    /// 用户键入/粘贴时吸附回滚底部（alacritty/iTerm 同款惯例）：滚上去翻
+    /// 历史时一敲键盘就回到最新输出——否则回车执行了命令却看不见回显。
+    /// 只清平滑滚动残差 + display_offset，不动网格；备用屏本无回滚，
+    /// offset 恒 0 时为 no-op。
+    fn snap_scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.scroll_residual = 0.0;
+        let offset = self.state.with_term(|term| term.grid().display_offset());
+        if offset != 0 {
+            self.state.with_term_mut(|term| {
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(-(offset as i32)))
+            });
+            cx.notify();
+        }
     }
 
     /// 用户键入前清空旧选区并触发重绘。
@@ -1785,6 +1818,16 @@ impl TerminalView {
     /// 粘贴会立即执行：引擎清状态，v1 不记。传输期被 gate 静默吞——gate 吞掉
     /// 时写入未发生，引擎也不通知（标记一个没有对应回显的起点会错位）。
     pub fn paste_input(&mut self, bytes: &[u8]) {
+        // 粘贴也是用户输入：滚上去翻历史时粘贴（含右键「粘贴」与历史「填入」）
+        // 同样吸附回最新输出，否则回显落在看不见的底部。备用屏 offset 恒
+        // 0 为 no-op。
+        self.scroll_residual = 0.0;
+        let offset = self.state.with_term(|term| term.grid().display_offset());
+        if offset != 0 {
+            self.state.with_term_mut(|term| {
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(-(offset as i32)))
+            });
+        }
         // 括号粘贴（DECSET 2004）：vim 等进入插入模式时向终端开启该模式并
         // 期待粘贴内容被 \e[200~ … \e[201~ 包裹。不包裹时每个换行都被当作
         // 真实回车，触发 autoindent 与注释续行（shell 文件里每行被补 #）。
@@ -2646,6 +2689,36 @@ impl TerminalView {
             return None;
         }
         self.state.cwd().map(str::to_owned)
+    }
+
+    /// 当前光标行（含上方软换行续行拼接）的整行文本——SFTP 面板「定位」
+    /// 解析提示符里的 cwd 用。空闲 shell 时光标停在提示符行，读到的即
+    /// 「提示符原文 + 已键入内容」。备用屏（vim/htop 等）无提示符语义，
+    /// 返回 None。
+    pub fn current_prompt_line_text(&self) -> Option<String> {
+        let probe = TermProbe(&self.state);
+        let (_, alt_screen) = probe.cursor();
+        if alt_screen {
+            return None;
+        }
+        // 自下而上收集软换行段：上方行带 WRAPLINE（它折行进入下一行）
+        // 才属于本段，最多回看 5 行防把长输出卷进来
+        const MAX_ROWS: usize = 5;
+        let mut parts = vec![probe.row_above(0)?];
+        while parts.len() < MAX_ROWS
+            && let Some(upper) = probe.row_above(parts.len())
+            && upper.wrapped
+        {
+            parts.push(upper);
+        }
+        // parts 自下而上；拼接按阅读顺序自上而下、列升序
+        let mut text = String::new();
+        for row in parts.iter().rev() {
+            let mut cells = row.cells.clone();
+            cells.sort_by_key(|(column, _)| *column);
+            text.extend(cells.into_iter().map(|(_, ch)| ch));
+        }
+        Some(text)
     }
 
     /// 最近一次 OSC 9;4 进度上报（ConEmu；state=0 移除后为 None）。
@@ -6062,6 +6135,87 @@ mod tests {
             b"\x1b[200~aevilb\x1b[201~",
             "夹带的结束标记须剥离"
         );
+    }
+
+    /// 滚上去翻历史时按回车：视图吸附回最新输出（回车后 offset 归零）。
+    #[gpui::test]
+    fn enter_snap_scrolls_to_bottom(cx: &mut TestAppContext) {
+        let (terminal, cx, _captured) = capturing_terminal(cx, TerminalConfig::default());
+        terminal.update_in(cx, |terminal, _window, cx| {
+            // 造足够回滚历史（网格 30 行，喂 60 行）
+            let feed = b"output line\r\n".repeat(60);
+            terminal.state.process_bytes(&feed);
+            // 测试窗口布局后的网格行数不可控（可能远高于 24），喂足量行
+            // 保证有回滚历史
+            let feed = b"output line\r\n".repeat(2000);
+            terminal.state.process_bytes(&feed);
+            terminal.state.with_term_mut(|term| {
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(2))
+            });
+            assert!(
+                terminal
+                    .state
+                    .with_term(|term| term.grid().display_offset())
+                    > 0,
+                "前置：已滚离底部"
+            );
+            terminal.commit_input(b"\r", cx);
+            assert_eq!(
+                terminal
+                    .state
+                    .with_term(|term| term.grid().display_offset()),
+                0,
+                "回车后应吸附回底部"
+            );
+        });
+    }
+
+    /// 已滚离底部时按 End：跳到最新输出且不透传 PTY（行内编辑语义让位）。
+    #[gpui::test]
+    fn end_key_scrolled_up_jumps_without_pty_write(cx: &mut TestAppContext) {
+        let (terminal, cx, buffer) = recording_paste_terminal(cx);
+        terminal.update_in(cx, |terminal, window, cx| {
+            // 同上：喂足量行保证回滚历史（测试窗口行数不可控）
+            let feed = b"output line\r\n".repeat(2000);
+            terminal.state.process_bytes(&feed);
+            terminal.state.with_term_mut(|term| {
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(3))
+            });
+            terminal.state.process_bytes(b"$ ");
+            press_key(terminal, "end", window, cx);
+            assert_eq!(
+                terminal
+                    .state
+                    .with_term(|term| term.grid().display_offset()),
+                0,
+                "End 应吸附回底部"
+            );
+            assert!(
+                buffer.lock().unwrap().is_empty(),
+                "滚离底部时 End 不透传 PTY"
+            );
+        });
+    }
+
+    /// 在底部时按 End：照常透传 shell（readline 行内编辑依赖），不劫持。
+    #[gpui::test]
+    fn end_key_at_bottom_passes_through_to_pty(cx: &mut TestAppContext) {
+        let (terminal, cx, buffer) = recording_paste_terminal(cx);
+        terminal.update_in(cx, |terminal, window, cx| {
+            assert_eq!(
+                terminal
+                    .state
+                    .with_term(|term| term.grid().display_offset()),
+                0,
+                "前置：处于底部"
+            );
+            press_key(terminal, "end", window, cx);
+            assert_eq!(
+                buffer.lock().unwrap().as_slice(),
+                b"\x1b[F",
+                "底部时 End 原样透传 shell"
+            );
+        });
     }
 
     /// (e) 历史「填入」走 paste_input：追加键入再回车得到完整命令。

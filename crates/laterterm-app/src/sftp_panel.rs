@@ -129,6 +129,65 @@ pub(crate) fn local_parent(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+// ---------- 纯逻辑：提示符 cwd 解析（「定位」用） ----------
+
+/// 从提示符行文本识别当前目录（纯启发式，识别不了返回 None）。覆盖常见
+/// PS1 口径：
+/// - `user@host:/path#`（Debian/bash 默认，`\w` 完整路径）
+/// - `[user@host /path]#` / `[user@host ~]#`（CentOS/bash 默认）
+/// - 裸路径收尾 `path$` / `path#`
+///
+/// `~` 形态原样返回（调用方经 [`expand_tilde_remote`] 用面板主目录展开）。
+/// oh-my-zsh 默认只显示末段目录名（无 `/` 前缀）无法定位，返回 None。
+pub(crate) fn cwd_from_prompt_line(line: &str) -> Option<String> {
+    // 去掉行尾提示符字符与空白（# $ % > ❯ › ✗ ✘ …）
+    let stripped = line.trim_end().trim_end_matches(|ch: char| {
+        matches!(ch, '#' | '$' | '%' | '>' | '❯' | '›' | '✗' | '✘' | ' ')
+    });
+    // CentOS 方括号风格：[root@host /data/wwwroot]
+    if let Some(inner) = stripped.strip_suffix(']')
+        && let Some(open) = inner.rfind('[')
+    {
+        let body = &inner[open + 1..];
+        if let Some(token) = body.split_whitespace().next_back()
+            && (token.starts_with('/') || token.starts_with('~'))
+        {
+            return Some(token.to_string());
+        }
+    }
+    // user@host:/path 风格：最后一个冒号之后
+    if let Some(colon) = stripped.rfind(':') {
+        let token = stripped[colon + 1..].trim();
+        if token.starts_with('/') || token.starts_with('~') {
+            return Some(token.to_string());
+        }
+    }
+    // 裸路径：最后一个空白分隔 token
+    if let Some(token) = stripped.split_whitespace().next_back()
+        && (token.starts_with('/') || token.starts_with('~'))
+    {
+        return Some(token.to_string());
+    }
+    None
+}
+
+/// 展开远端路径的 `~` / `~/rest` 前缀为绝对路径——SFTP 服务端不认 `~`
+/// （那是 sftp 客户端语义），用面板主目录客户端拼接。主目录未知或
+/// `~xxx` 形态（非 `~`/`~/`）返回 None。
+pub(crate) fn expand_tilde_remote(path: &str, home: &str) -> Option<String> {
+    let home = home.trim_end_matches('/');
+    if path == "~" {
+        return Some(home.to_string());
+    }
+    path.strip_prefix("~/").map(|rest| {
+        if rest.is_empty() {
+            home.to_string()
+        } else {
+            format!("{home}/{rest}")
+        }
+    })
+}
+
 // ---------- 纯逻辑：排序与截断 ----------
 
 /// 列表排序键：目录在前，名称不区分大小写升序（中文按码点序）。
@@ -450,6 +509,8 @@ pub(crate) const INITIAL_REMOTE_REQUEST: &str = ".";
 #[derive(Default)]
 pub(crate) struct RemoteListing {
     pub(crate) dir: String,
+    /// 主目录（初始加载 realpath(".") 的结果）；「定位」展开 `~` 提示符用。
+    pub(crate) home: Option<String>,
     /// 正在加载的请求标签（过期列表事件按此丢弃）。
     pub(crate) pending: Option<String>,
     pub(crate) entries: Arc<Vec<RemoteEntry>>,
@@ -480,6 +541,10 @@ impl RemoteListing {
             return false;
         }
         self.pending = None;
+        // 初始加载（哨兵标签）的 resolved 就是主目录：「定位」展开 ~ 用
+        if requested == INITIAL_REMOTE_REQUEST {
+            self.home = resolved.clone();
+        }
         self.dir = resolved.unwrap_or_else(|| requested.to_string());
         self.entries = Arc::new(entries);
         // 渲染快照与 entries 同帧成对重建（唯一写点，保证缓存不滞后）
@@ -1341,6 +1406,17 @@ fn file_pane(
                         }
                     })
                 }))
+                // 远端「定位」：跳到来源窗格 shell 的当前目录（提示符解析）
+                .children((!is_local).then(|| {
+                    chip("定位", true, &ui, {
+                        let view = view.clone();
+                        move |_event, _window, cx| {
+                            cx.stop_propagation();
+                            let _ = view
+                                .update(cx, |workspace, cx| workspace.sftp_locate_remote_cwd(cx));
+                        }
+                    })
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -1353,43 +1429,56 @@ fn file_pane(
                 ),
         )
         // 文件列表（uniform_list 虚拟化；空态/加载态占位）
-        .child(div().flex_1().min_h(px(0.0)).child(if rows.is_empty() {
+        .child(
             div()
-                .size_full()
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(ui.text_muted)
-                .child(if loading {
-                    "正在读取…"
-                } else {
-                    "空目录"
-                })
-                .into_any_element()
-        } else {
-            uniform_list(list_id, rows.len(), {
-                let rows = Arc::clone(&rows);
-                let selected = selected.clone();
-                let view = view.clone();
-                move |range, _window, _cx| {
-                    range
-                        .filter_map(|index| {
-                            let row = rows.get(index)?;
-                            Some(file_row(
-                                view.clone(),
-                                is_local,
-                                row.clone(),
-                                selected.contains(&row.name),
-                                &ui,
-                            ))
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(if rows.is_empty() {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .text_color(ui.text_muted)
+                        .child(if loading {
+                            "正在读取…"
+                        } else {
+                            "空目录"
                         })
-                        .collect::<Vec<_>>()
-                }
-            })
-            .with_sizing_behavior(ListSizingBehavior::Auto)
-            .into_any_element()
-        }))
+                        .into_any_element()
+                } else {
+                    uniform_list(list_id, rows.len(), {
+                        let rows = Arc::clone(&rows);
+                        let selected = selected.clone();
+                        let view = view.clone();
+                        move |range, _window, _cx| {
+                            range
+                                .filter_map(|index| {
+                                    let row = rows.get(index)?;
+                                    Some(file_row(
+                                        view.clone(),
+                                        is_local,
+                                        row.clone(),
+                                        selected.contains(&row.name),
+                                        &ui,
+                                    ))
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                    })
+                    // 列表本体必须自己拿高度（Auto 尺寸行为下高度全凭样式，默认
+                    // auto = 0 → 整列空白一行不画；同 history_ui 口径：flex_1 +
+                    // min_h(0) 落在列表自身。v0.1.3 真机踩坑：按钮/路径行/传输
+                    // 队列都正常、唯独文件区全空）
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .with_sizing_behavior(ListSizingBehavior::Auto)
+                    .into_any_element()
+                }),
+        )
         // 截断提示（read_dir 超上限时后台已截断并回传省略数）
         .children((truncated > 0).then(|| {
             div()

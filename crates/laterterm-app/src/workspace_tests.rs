@@ -926,3 +926,57 @@ fn shell_quote_single_escapes_embedded_quote() {
     );
     assert_eq!(shell_quote_single(""), "''");
 }
+
+// ───────── SFTP「定位」：提示符 cwd 解析与 ~ 展开 ─────────
+
+use super::sftp_panel::{cwd_from_prompt_line, expand_tilde_remote};
+
+/// 提示符 cwd 解析：Debian/bash、CentOS/bash、裸路径、`~` 形态；
+/// oh-my-zsh 末段目录名与无路径行返回 None。
+#[test]
+fn prompt_cwd_parsing_styles() {
+    // Debian/bash 默认（用户真机形态）
+    assert_eq!(
+        cwd_from_prompt_line("root@aliyun-zjk-zhw-zhwtest-srv-dev-02:/data/wwwroot/zhwapp_9507#"),
+        Some("/data/wwwroot/zhwapp_9507".to_string())
+    );
+    // CentOS 方括号 + ~
+    assert_eq!(
+        cwd_from_prompt_line("[root@web1 ~]#"),
+        Some("~".to_string())
+    );
+    assert_eq!(
+        cwd_from_prompt_line("[root@web1 /data/wwwroot]#"),
+        Some("/data/wwwroot".to_string())
+    );
+    // zsh user@host:~$
+    assert_eq!(cwd_from_prompt_line("me@host:~$"), Some("~".to_string()));
+    // 根目录
+    assert_eq!(cwd_from_prompt_line("root@host:/$"), Some("/".to_string()));
+    // 识别不了：oh-my-zsh 末段目录名、空串、纯输出行
+    assert_eq!(cwd_from_prompt_line("➜  zhwapp_9507"), None);
+    assert_eq!(cwd_from_prompt_line(""), None);
+    assert_eq!(cwd_from_prompt_line("total 48"), None);
+}
+
+/// `~` 展开用面板主目录客户端拼接（SFTP 服务端不认 ~）。
+#[test]
+fn tilde_expansion_uses_panel_home() {
+    assert_eq!(expand_tilde_remote("~", "/root"), Some("/root".to_string()));
+    assert_eq!(
+        expand_tilde_remote("~/app/logs", "/root"),
+        Some("/root/app/logs".to_string())
+    );
+    // 主目录带尾斜杠：拼接前收掉
+    assert_eq!(
+        expand_tilde_remote("~/x", "/root/"),
+        Some("/root/x".to_string())
+    );
+    // `~xxx`（非 ~ / ~/）与主目录未知：None
+    assert_eq!(expand_tilde_remote("~otheruser", "/root"), None);
+    assert_eq!(
+        expand_tilde_remote("~", ""),
+        Some("".to_string()),
+        "空主目录按原样拼接（调用方已先判就绪）"
+    );
+}
