@@ -1519,18 +1519,6 @@ impl TerminalView {
 
         let keystroke = &event.keystroke;
 
-        // Ctrl+Shift+F 打开回滚搜索
-        if keystroke.modifiers.control
-            && keystroke.modifiers.shift
-            && !keystroke.modifiers.alt
-            && !keystroke.modifiers.platform
-            && !keystroke.modifiers.function
-            && keystroke.key.eq_ignore_ascii_case("f")
-        {
-            self.open_search(cx);
-            return;
-        }
-
         // 提示符跳转（OSC 133 标记）：Alt+Shift+Up/Down（iTerm2 同款）。
         // 避让既有占用：窗格导航 Ctrl+方向（workspace）、搜索栏 Alt+C/R/W；
         // 无论命中与否都消费按键——未命中标记时也不把组合键透传 PTY，
@@ -3289,86 +3277,116 @@ impl Render for TerminalView {
             } else {
                 ui.warning
             };
+            // 悬浮卡片（LaterMD 家族风格）：右上角圆角描边小卡，两行布局——
+            // 行1 查询 + 计数、行2 开关/跳转钮 + 精简提示。wrapper 左右贴边
+            // 保证窄分屏下卡片不溢出（max_w_full 钳制），卡片本体靠右。
             div()
                 .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(30.0))
+                .top_2()
+                .left_2()
+                .right_2()
                 .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                // scrim 语义浮层遮罩：随主题亮暗翻转（overlay_scrim = 底色
-                // 微压暗 @0.96）。原 gpui::black 硬编码在浅色主题下会黑底
-                // 黑字（ui.text 为深色），必须走色板槽位
-                .bg(ui.overlay_scrim)
-                .text_size(px(12.0))
-                .text_color(ui.text)
-                // 「搜索」标签：0x7DCFFF → accent（有意变更：标签类语义
-                // 与 chrome 其他位置统一走 accent，原青色为 TN 专属游离值）
-                .child(div().text_color(ui.accent).child("搜索"))
-                .child(div().child(format!("{}▏", search.query)))
-                // Aa / .* / W 三开关钮 + ▲▼ 跳转钮（24px 方钮，见
-                // search_bar_button：点击 stop_propagation 不建选区；
-                // ▲▼/Aa/.*/W 保留文本字形——SVG 图标经 AssetSource 挂
-                // app 层，termview 无资产源可解析）
-                .child(search_bar_button(
-                    cx,
-                    &ui,
-                    disabled_text,
-                    "Aa",
-                    search.case_sensitive,
-                    false,
-                    |this, cx| this.toggle_search_case(cx),
-                ))
-                .child(search_bar_button(
-                    cx,
-                    &ui,
-                    disabled_text,
-                    ".*",
-                    search.regex,
-                    false,
-                    |this, cx| this.toggle_search_regex(cx),
-                ))
-                .child(search_bar_button(
-                    cx,
-                    &ui,
-                    disabled_text,
-                    "W",
-                    search.whole_word,
-                    search.regex, // 正则开启时全字置灰（互斥语义）
-                    |this, cx| this.toggle_search_whole_word(cx),
-                ))
-                .child(search_bar_button(
-                    cx,
-                    &ui,
-                    disabled_text,
-                    "▲",
-                    false,
-                    false,
-                    |this, cx| this.search_select_prev(cx),
-                ))
-                .child(search_bar_button(
-                    cx,
-                    &ui,
-                    disabled_text,
-                    "▼",
-                    false,
-                    false,
-                    |this, cx| this.search_select_next(cx),
-                ))
+                .justify_end()
                 .child(
                     div()
-                        .ml_auto()
-                        .text_color(counter_color)
-                        .child(counter_text),
+                        .w(px(380.0))
+                        .max_w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(ui.border_strong)
+                        // scrim 语义浮层底：随主题亮暗翻转（底色微压暗
+                        // @0.96），透明窗口模式下不盖死窗口透明像素
+                        .bg(ui.overlay_scrim)
+                        .text_size(px(12.0))
+                        .text_color(ui.text)
+                        // 行1：「搜索」标签（accent）+ 查询文本 + 计数
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_1()
+                                .child(div().text_color(ui.accent).child("搜索"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .child(format!("{}▏", search.query)),
+                                )
+                                .child(div().text_color(counter_color).child(counter_text)),
+                        )
+                        // 行2：Aa / .* / W 开关 + ▲▼ 跳转（search_bar_button
+                        // 点击 stop_propagation 不建选区；文本字形——SVG 图标
+                        // 经 AssetSource 挂 app 层，termview 无资产源可解析）
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(search_bar_button(
+                                    cx,
+                                    &ui,
+                                    disabled_text,
+                                    "Aa",
+                                    search.case_sensitive,
+                                    false,
+                                    |this, cx| this.toggle_search_case(cx),
+                                ))
+                                .child(search_bar_button(
+                                    cx,
+                                    &ui,
+                                    disabled_text,
+                                    ".*",
+                                    search.regex,
+                                    false,
+                                    |this, cx| this.toggle_search_regex(cx),
+                                ))
+                                .child(search_bar_button(
+                                    cx,
+                                    &ui,
+                                    disabled_text,
+                                    "W",
+                                    search.whole_word,
+                                    search.regex, // 正则开启时全字置灰（互斥语义）
+                                    |this, cx| this.toggle_search_whole_word(cx),
+                                ))
+                                .child(div().w(px(6.0)))
+                                .child(search_bar_button(
+                                    cx,
+                                    &ui,
+                                    disabled_text,
+                                    "▲",
+                                    false,
+                                    false,
+                                    |this, cx| this.search_select_prev(cx),
+                                ))
+                                .child(search_bar_button(
+                                    cx,
+                                    &ui,
+                                    disabled_text,
+                                    "▼",
+                                    false,
+                                    false,
+                                    |this, cx| this.search_select_next(cx),
+                                ))
+                                .child(
+                                    div()
+                                        .ml_auto()
+                                        .text_size(px(11.0))
+                                        .text_color(ui.text_muted)
+                                        .child("Enter↓ ⇧Enter↑ Esc 关闭"),
+                                ),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_color(ui.text_muted)
-                        .child("Enter↓ Shift+Enter↑ Alt+C 大小写 Alt+R 正则 Alt+W 全字 Esc 关闭"),
-                )
+            // Aa / .* / W 三开关钮 + ▲▼ 跳转钮（24px 方钮，见
+            // search_bar_button：点击 stop_propagation 不建选区；
+            // ▲▼/Aa/.*/W 保留文本字形——SVG 图标经 AssetSource 挂
+            // app 层，termview 无资产源可解析）
         });
 
         // 透明模式（background_opacity<1）该 filler 改画全透明：它被下方
@@ -5167,35 +5185,6 @@ mod tests {
             buffer.lock().unwrap().is_empty(),
             "右键不上报字节（既定决策）"
         );
-    }
-
-    #[gpui::test]
-    fn search_shortcut_rejects_extra_modifiers(cx: &mut TestAppContext) {
-        let (terminal, cx) = cx.add_window_view(|_, cx| {
-            TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx)
-        });
-        terminal.update_in(cx, |terminal, window, cx| {
-            for key in ["ctrl-alt-shift-f", "ctrl-shift-super-f", "ctrl-shift-fn-f"] {
-                terminal.on_key_down(
-                    &gpui::KeyDownEvent {
-                        keystroke: gpui::Keystroke::parse(key).unwrap(),
-                        is_held: false,
-                    },
-                    window,
-                    cx,
-                );
-                assert!(terminal.search.is_none(), "额外修饰键不能打开搜索: {key}");
-            }
-            terminal.on_key_down(
-                &gpui::KeyDownEvent {
-                    keystroke: gpui::Keystroke::parse("ctrl-shift-f").unwrap(),
-                    is_held: false,
-                },
-                window,
-                cx,
-            );
-            assert!(terminal.search.is_some(), "精确 Ctrl+Shift+F 必须打开搜索");
-        });
     }
 
     /// 提示符跳转（OSC 133）：Alt+Shift+Up/Down 键绑定与直调同效；

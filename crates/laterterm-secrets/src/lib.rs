@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use keyring::Entry;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 密钥存取契约。`account` 是服务内的条目名（如 `totp/跳板机`）。
@@ -109,6 +110,109 @@ pub fn default_store() -> Arc<dyn SecretStore> {
     Arc::new(KeyringStore::new())
 }
 
+/// 本机文件存储：JSON 映射（account → secret），Unix 0600 + tmp+rename 原子
+/// 替换。免系统密钥环的授权弹窗、不依赖桌面密钥环服务；代价是**明文落盘**
+/// （文件权限收紧到属主），安全性低于系统密钥环——由设置页明示权衡后启用。
+pub struct FileStore {
+    path: PathBuf,
+}
+
+impl FileStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn load(&self) -> std::collections::BTreeMap<String, String> {
+        std::fs::read(&self.path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default()
+    }
+
+    fn store(&self, map: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let data = serde_json::to_vec_pretty(map)?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, &data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+impl SecretStore for FileStore {
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        Ok(self.load().get(account).cloned())
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<()> {
+        let mut map = self.load();
+        map.insert(account.to_string(), secret.to_string());
+        self.store(&map)
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        let mut map = self.load();
+        map.remove(account);
+        self.store(&map)
+    }
+}
+
+/// 只补 `to` 中缺失的条目（已有值一律不覆盖）——启动期 keyring → 本机
+/// 文件的一次性迁移语义：幂等，不覆盖用户在新后端重存过的密钥。返回
+/// (成功条数, 失败明细)。
+pub fn fill_missing(
+    from: &dyn SecretStore,
+    to: &dyn SecretStore,
+    accounts: &[String],
+) -> (usize, Vec<String>) {
+    let mut moved = 0usize;
+    let mut failures = Vec::new();
+    for account in accounts {
+        match to.get(account) {
+            Ok(Some(_)) => {}
+            Ok(None) => match from.get(account) {
+                Ok(Some(secret)) => match to.set(account, &secret) {
+                    Ok(()) => moved += 1,
+                    Err(error) => failures.push(format!("{account}: 写入失败 {error:#}")),
+                },
+                Ok(None) => {}
+                Err(error) => failures.push(format!("{account}: 读取失败 {error:#}")),
+            },
+            Err(error) => failures.push(format!("{account}: 校验失败 {error:#}")),
+        }
+    }
+    (moved, failures)
+}
+
+/// 把 `accounts` 列出的条目从 `from` 搬到 `to`（读得到才写；源条目保留不删
+/// ——安全侧稳妥，删除交用户手动）。返回 (成功条数, 失败明细)。
+pub fn migrate_entries(
+    from: &dyn SecretStore,
+    to: &dyn SecretStore,
+    accounts: &[String],
+) -> (usize, Vec<String>) {
+    let mut moved = 0usize;
+    let mut failures = Vec::new();
+    for account in accounts {
+        match from.get(account) {
+            Ok(Some(secret)) => match to.set(account, &secret) {
+                Ok(()) => moved += 1,
+                Err(error) => failures.push(format!("{account}: 写入失败 {error:#}")),
+            },
+            Ok(None) => {}
+            Err(error) => failures.push(format!("{account}: 读取失败 {error:#}")),
+        }
+    }
+    (moved, failures)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +256,96 @@ mod tests {
         store.delete("totp/a").unwrap();
         assert_eq!(store.get("totp/a").unwrap(), None);
         store.delete("totp/a").unwrap(); // 幂等
+    }
+
+    #[test]
+    fn file_store_roundtrip_and_delete() {
+        let path = std::env::temp_dir().join(format!(
+            "laterterm-secrets-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = FileStore::new(path.clone());
+        assert_eq!(store.get("totp/a").unwrap(), None, "空文件读 None");
+        store.set("totp/a", "secret-a").unwrap();
+        store.set("totp/b", "secret-b").unwrap();
+        assert_eq!(store.get("totp/a").unwrap().as_deref(), Some("secret-a"));
+        // 覆盖写
+        store.set("totp/a", "secret-a2").unwrap();
+        assert_eq!(store.get("totp/a").unwrap().as_deref(), Some("secret-a2"));
+        // 重开（落盘语义）
+        let reopened = FileStore::new(path.clone());
+        assert_eq!(reopened.get("totp/b").unwrap().as_deref(), Some("secret-b"));
+        reopened.delete("totp/b").unwrap();
+        assert_eq!(reopened.get("totp/b").unwrap(), None);
+        // 权限 0600（unix）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "密钥文件必须 0600");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn migrate_entries_moves_and_reports_missing() {
+        use std::sync::Mutex;
+        /// set 支持 &self 的内存实现（Mutex 内部可变）。
+        struct MapStore(Mutex<std::collections::BTreeMap<String, String>>);
+        impl SecretStore for MapStore {
+            fn get(&self, account: &str) -> Result<Option<String>> {
+                Ok(self.0.lock().unwrap().get(account).cloned())
+            }
+            fn set(&self, account: &str, secret: &str) -> Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_string(), secret.to_string());
+                Ok(())
+            }
+            fn delete(&self, account: &str) -> Result<()> {
+                self.0.lock().unwrap().remove(account);
+                Ok(())
+            }
+        }
+        let source = MapStore(Mutex::new(
+            [
+                ("totp/a".to_string(), "s-a".to_string()),
+                ("totp/gone".to_string(), "s-gone".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let target = MapStore(Mutex::new(std::collections::BTreeMap::from([(
+            "totp/b".to_string(),
+            "s-b".to_string(),
+        )])));
+        let (moved, failures) = migrate_entries(
+            &source,
+            &target,
+            &["totp/a".into(), "totp/gone".into(), "totp/b".into()],
+        );
+        assert_eq!(moved, 2, "a 与 gone 源里都有，全部搬迁；b 源缺失跳过");
+        assert!(failures.is_empty());
+        assert_eq!(
+            target.0.lock().unwrap().get("totp/a").map(String::as_str),
+            Some("s-a")
+        );
+        assert_eq!(
+            target
+                .0
+                .lock()
+                .unwrap()
+                .get("totp/gone")
+                .map(String::as_str),
+            Some("s-gone"),
+            "源里存在的条目即使目标缺失也搬迁"
+        );
+        assert_eq!(
+            target.0.lock().unwrap().get("totp/b").map(String::as_str),
+            Some("s-b")
+        );
     }
 
     /// 本机冒烟：真实走一遍 Secret Service（gnome-keyring/kwallet）。

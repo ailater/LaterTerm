@@ -980,3 +980,57 @@ fn tilde_expansion_uses_panel_home() {
         "空主目录按原样拼接（调用方已先判就绪）"
     );
 }
+
+// ───────── 内置快捷键改绑 ─────────
+
+use super::workspace::LiveBuiltinKeys;
+use laterterm_config::Settings;
+/// live 表 sync：改绑保存后闭包快照换新键——旧键失联、新键命中。
+#[test]
+fn live_keys_sync_reflects_override() {
+    let mut settings = Settings::default();
+    let keys = LiveBuiltinKeys::new(&settings);
+    let event = |spec: &str| gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(spec).unwrap(),
+        is_held: false,
+    };
+    assert!(
+        keys.shortcut_for(&event("ctrl-j")).is_some(),
+        "默认键命中左右分屏"
+    );
+    settings.shortcuts.split_horizontal = Some("ctrl+alt+h".into());
+    keys.sync(&settings);
+    assert!(keys.shortcut_for(&event("ctrl-j")).is_none(), "旧键失效");
+    assert!(
+        keys.shortcut_for(&event("ctrl-alt-h")).is_some(),
+        "新键命中"
+    );
+    // 未覆盖动作不受影响
+    assert!(keys.shortcut_for(&event("ctrl-k")).is_some());
+}
+
+// ───────── 动态码侧栏直显纯逻辑 ─────────
+
+use super::workspace::{format_totp_code, totp_countdown_color};
+
+/// 码分组：6 位 3-3、8 位 4-4、其余原样。
+#[test]
+fn totp_code_grouping() {
+    assert_eq!(format_totp_code("123456"), "123 456");
+    assert_eq!(format_totp_code("12345678"), "1234 5678");
+    assert_eq!(format_totp_code("12345"), "12345");
+}
+
+/// 倒计时颜色档：>50% 强调、>25% 警告、其余危险红（UiPalette 构造无需 App）。
+#[test]
+fn totp_countdown_color_bands() {
+    let ui = laterterm_ui::UiPalette::tokyo_night_default();
+    let accent = totp_countdown_color(0.8, &ui);
+    let warning = totp_countdown_color(0.3, &ui);
+    let danger = totp_countdown_color(0.1, &ui);
+    assert_ne!(accent, danger, "高比例不应是危险红");
+    assert_ne!(warning, danger, "中比例不应是危险红");
+    assert_eq!(danger, ui.danger);
+    assert_eq!(totp_countdown_color(0.5, &ui), ui.warning);
+    assert_eq!(totp_countdown_color(0.25, &ui), ui.danger);
+}

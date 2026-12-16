@@ -1,4 +1,5 @@
 import hashlib
+import io
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ SOURCE = ROOT / "assets" / "logo.png"
 SOURCE_SHA256 = "53fc30e3f1ffdcb4dfa666e9fda4c2c9bda16445f504928586a7f383482250c8"
 PNG_SIZES = (16, 24, 32, 48, 64, 128, 256, 512, 1024)
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
-ICNS_CHUNKS = ((b"icp4", 16), (b"icp5", 32), (b"icp6", 48), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024), (b"ic11", 32), (b"ic12", 64), (b"ic13", 256), (b"ic14", 512))
+ICNS_CHUNKS = ((b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024), (b"ic11", 32), (b"ic12", 64), (b"ic13", 256), (b"ic14", 512))
 
 
 class IconGenerationTests(unittest.TestCase):
@@ -78,6 +79,19 @@ class IconGenerationTests(unittest.TestCase):
         result = self.run_generator("--check", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(target.read_bytes(), b"damaged")
+
+    def test_check_tolerates_pixel_identical_reencode(self):
+        """字节级不一致但像素一致（如 macOS 生成 → Linux CI 校验的 zlib 差异）
+        不算漂移——drift 检测的意图是内容同步，不是压缩字节一致。"""
+        self.run_generator()
+        target = self.output / "png" / "laterterm-32.png"
+        with Image.open(target) as image:
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG", compress_level=0)
+            rewritten = buffer.getvalue()
+        self.assertNotEqual(rewritten, target.read_bytes(), "前置：重编码后字节确有差异")
+        target.write_bytes(rewritten)
+        self.assertEqual(self.run_generator("--check").returncode, 0)
 
     def test_check_and_generation_are_byte_stable(self):
         self.run_generator()

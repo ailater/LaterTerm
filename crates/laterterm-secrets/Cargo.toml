@@ -9,3 +9,4 @@ description = "LaterTerm 密钥环封装：TOTP/SSH 凭据存取（Linux 走 Sec
 [dependencies]
 keyring.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true

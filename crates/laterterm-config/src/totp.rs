@@ -556,7 +556,9 @@ mod tests {
             })
             .unwrap();
         let raw = toml::to_string(&settings).unwrap();
-        assert!(!raw.contains("secret"), "密钥不允许进 TOML");
+        // 护栏意图：密钥值不得进 TOML（键值对形态）。[secrets] 段名（存储
+        // 后端设置）与密钥值无关，不在此列
+        assert!(!raw.contains("secret ="), "密钥不允许进 TOML");
         let parsed: crate::Settings = toml::from_str(&raw).unwrap();
         assert_eq!(parsed.totp, settings.totp);
         // 旧配置文件没有 totp 段也能读出空列表。

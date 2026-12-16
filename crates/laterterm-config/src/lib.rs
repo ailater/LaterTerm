@@ -49,6 +49,8 @@ pub struct Settings {
     /// 内置面板快捷键覆盖；缺字段时沿用现有默认绑定。
     #[serde(default)]
     pub shortcuts: PanelShortcuts,
+    /// 密钥存储（keyring / file）。
+    pub secrets: SecretsSettings,
     /// 用户自定义快捷命令模板；缺字段的旧配置自动为空。
     #[serde(default)]
     pub commands: Vec<CommandTemplate>,
@@ -142,10 +144,10 @@ impl ReconnectSettings {
     }
 }
 
-/// 内置面板与窗格操作的快捷键覆盖；`None` 表示使用默认绑定，原始文本保持不变。
-/// `zoom_pane` 的 `None` = 默认 `ctrl+shift+z`（窗格缩放是内置功能，永远有生效键，
-/// 「清空」语义即恢复默认，与命令/服务器面板的「清空 = 真解绑」不同——区分口径见
-/// 设置页行文案与编辑弹窗说明）。
+/// 内置面板、窗格与终端动作的快捷键覆盖；`None` 表示使用默认绑定，原始文本
+/// 保持不变。内置动作（缩放/新建标签/分屏等）永远有生效键，「清空」语义即
+/// 恢复默认，与命令/服务器面板的「清空 = 真解绑」不同——区分口径见设置页
+/// 行文案与编辑弹窗说明。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelShortcuts {
@@ -153,6 +155,24 @@ pub struct PanelShortcuts {
     pub servers_panel: Option<String>,
     /// 窗格缩放（放大/还原焦点窗格）；`None` = 默认 `ctrl+shift+z`。
     pub zoom_pane: Option<String>,
+    /// 新建标签；`None` = 默认 `ctrl+t`。
+    pub new_tab: Option<String>,
+    /// 关闭焦点窗格 / 标签；`None` = 默认 `ctrl+w`。
+    pub close_pane: Option<String>,
+    /// 左右分屏；`None` = 默认 `ctrl+j`。
+    pub split_horizontal: Option<String>,
+    /// 上下分屏；`None` = 默认 `ctrl+k`。
+    pub split_vertical: Option<String>,
+    /// 上一个窗格；`None` = 默认 `ctrl+shift+[`。
+    pub pane_previous: Option<String>,
+    /// 下一个窗格；`None` = 默认 `ctrl+shift+]`。
+    pub pane_next: Option<String>,
+    /// 回滚搜索；`None` = 默认 `ctrl+shift+f`。
+    pub search: Option<String>,
+    /// 广播输入开关；`None` = 默认 `ctrl+shift+b`。
+    pub broadcast: Option<String>,
+    /// 左侧导航开关；`None` = 默认 `ctrl+b`。
+    pub left_panel: Option<String>,
 }
 
 impl PanelShortcuts {
@@ -162,6 +182,15 @@ impl PanelShortcuts {
             ("快捷命令面板", &self.commands_panel),
             ("服务器面板", &self.servers_panel),
             ("窗格缩放", &self.zoom_pane),
+            ("新建标签", &self.new_tab),
+            ("关闭窗格", &self.close_pane),
+            ("左右分屏", &self.split_horizontal),
+            ("上下分屏", &self.split_vertical),
+            ("上一个窗格", &self.pane_previous),
+            ("下一个窗格", &self.pane_next),
+            ("回滚搜索", &self.search),
+            ("广播输入", &self.broadcast),
+            ("左侧导航", &self.left_panel),
         ] {
             if let Some(shortcut) = shortcut {
                 normalize_shortcut(shortcut).with_context(|| format!("{panel}快捷键格式不合法"))?;
@@ -169,6 +198,16 @@ impl PanelShortcuts {
         }
         Ok(())
     }
+}
+
+/// 密钥存储设置（`[secrets]` 段）。存储后端定为本机 0600 文件（免系统
+/// 授权弹窗）；本标记只负责「旧版 keyring 存量密钥」的一次性迁移——迁移
+/// 完成后不再触碰系统密钥环，杜绝重复授权弹窗。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsSettings {
+    /// 旧版 keyring 密钥是否已迁移到本机文件。
+    pub migrated_from_keyring: bool,
 }
 
 /// 终端光标形状。TOML 中以小写字符串存储（`cursor_style = "block"`）。
@@ -255,6 +294,19 @@ pub struct Appearance {
     #[serde(default = "default_true")]
     pub record_command_history: bool,
 
+    /// 历史面板「执行」是否自动回车（true = 发送整行并执行，默认；false =
+    /// 只敲入命令，回车交给用户检查后手动提交）。
+    #[serde(default = "default_true")]
+    pub history_auto_execute: bool,
+
+    /// 左侧导航栏宽度（px）；拖拽侧边分隔条调整，落盘记忆。
+    #[serde(default = "default_panel_width")]
+    pub left_panel_width: f32,
+
+    /// 右侧工具面板宽度（px，含悬浮态）；同上。
+    #[serde(default = "default_panel_width")]
+    pub right_panel_width: f32,
+
     /// kitty keyboard protocol 支持开关（CSI > 1u / CSI ? u 协商）。默认
     /// 关闭：本端编码表是手写风险面，未经真实应用（fish/tmux）验证前不
     /// 默认开启；开启后应用经查询自动启用 disambiguate 层编码（Esc 与
@@ -293,6 +345,10 @@ pub struct Appearance {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_panel_width() -> f32 {
+    240.0
 }
 
 fn default_background_opacity() -> f32 {
@@ -347,6 +403,9 @@ impl Default for Appearance {
             bell_notification: false,
             session_logging: false,
             record_command_history: true,
+            history_auto_execute: true,
+            left_panel_width: 240.0,
+            right_panel_width: 240.0,
             kitty_keyboard: false,
             shell_integration: true,
             right_panel_pinned: true,
@@ -830,6 +889,9 @@ mod tests {
         for raw in [
             "[shortcuts]\ncommands_panel = 'ctrl+shift+k'\n",
             "[shortcuts]\nservers_panel = 'ctrl+shift+s'\n",
+            // 内置动作覆盖：反序列化 + 校验 + round-trip
+            "[shortcuts]\nsearch = 'ctrl+shift+g'\n",
+            "[shortcuts]\nnew_tab = 'ctrl+alt+t'\nclose_pane = 'ctrl+alt+w'\n",
         ] {
             let settings: Settings = toml::from_str(raw).unwrap();
             assert_ne!(settings.shortcuts, PanelShortcuts::default());
@@ -844,7 +906,7 @@ mod tests {
         let shortcuts = PanelShortcuts {
             commands_panel: Some("  Control + Shift + K  ".into()),
             servers_panel: Some(" Super + Alt + S ".into()),
-            zoom_pane: None,
+            ..Default::default()
         };
         let original = shortcuts.clone();
         shortcuts.validate().unwrap();
@@ -1208,6 +1270,7 @@ shortcut = "  legacy shortcut  "
         // 命令历史是 shell 的默认行为，且无回显输入已被结构性排除、文件 0600
         let legacy: Settings = toml::from_str("[appearance]\nfont_size = 14.0\n").unwrap();
         assert!(legacy.appearance.record_command_history);
+        assert!(legacy.appearance.history_auto_execute);
         assert!(Appearance::default().record_command_history);
 
         // 显式关闭后 roundtrip 保持 false（不会被默认值覆盖）

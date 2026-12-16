@@ -16,7 +16,7 @@ use crate::update_check::{self, UpdateCheck};
 use crate::webdav_sync::{SyncOutcome, WebDavTaskKind, WebDavTaskState};
 use gpui::{
     AnimationExt as _, App, AppContext, AsyncApp, Bounds, Context, CursorStyle, DispatchPhase, Div,
-    Edges, Entity, ExternalPaths, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    Edges, Entity, ExternalPaths, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
     Pixels, Point, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, WeakEntity,
     Window, anchored, canvas, deferred, div, prelude::FluentBuilder, px, relative, rgb, svg,
@@ -69,7 +69,6 @@ pub(crate) use self::settings_ui::{
 pub(crate) use self::settings_ui::{PalettePreview, palette_preview};
 
 const TITLEBAR_HEIGHT: f32 = 34.0;
-const PANEL_WIDTH: f32 = 240.0;
 /// 纯步骤流 ticker 周期：窗格流存在期间每此间隔驱动一次事件泵（超时精度
 /// 与静默门响应都按它量化；250ms 与 totp ticker 同量级）。
 const PANE_FLOW_TICK: Duration = Duration::from_millis(250);
@@ -110,7 +109,7 @@ pub(crate) enum SplitDirection {
 }
 
 #[derive(Clone, Copy)]
-enum WorkspaceShortcut {
+pub(crate) enum WorkspaceShortcut {
     Split(SplitDirection),
     FocusPrevious,
     FocusNext,
@@ -466,18 +465,51 @@ enum CommandDialog {
     },
 }
 
-/// TOTP 侧面板对话框。Preview 的 code 为 None 表示正在从密钥环读取并计算。
+/// 侧栏直显的动态码密钥状态：页签可见时后台从密钥环取一次并缓存于内存
+/// （进程退出即失，暴露面与旧预览弹窗路径相同）；Missing 标记防反复打密钥环。
 #[derive(Clone, Debug)]
+enum TotpSecretState {
+    /// 后台加载中（render 期触发，防重入靠本变体占位）。
+    Loading,
+    /// 密钥环取回成功。
+    Ready(String),
+    /// 密钥环无此条目。
+    Missing,
+    /// 读取失败（授权拒绝/密钥环锁定等）——真错误不吞，带原始文案。
+    Failed(String),
+}
+
+/// 动态码密钥缓存：条目名 → 状态。仅主线程读写（后台取完回主线程落地）。
+#[derive(Default)]
+struct TotpSecretCache {
+    states: std::collections::HashMap<String, TotpSecretState>,
+}
+
+impl TotpSecretCache {
+    /// 无记录则置 Loading（render 期调用，占位变体天然防重入），
+    /// 返回是否本次刚派发（调用方接着派发后台取密钥环）。
+    fn ensure_loading(&mut self, name: &str) -> bool {
+        if self.states.contains_key(name) {
+            return false;
+        }
+        self.states
+            .insert(name.to_string(), TotpSecretState::Loading);
+        true
+    }
+
+    fn invalidate(&mut self, name: &str) {
+        self.states.remove(name);
+    }
+
+    fn clear(&mut self) {
+        self.states.clear();
+    }
+}
+
+/// 动态码编辑弹窗（侧栏直显动态码后不再有预览弹窗）。
+#[derive(Clone)]
 enum TotpDialog {
-    Edit {
-        original: Option<String>,
-    },
-    Preview {
-        name: String,
-        code: Option<String>,
-        generated_at: SystemTime,
-        period: u64,
-    },
+    Edit { original: Option<String> },
 }
 
 /// 服务器编辑弹窗的单条隧道草稿：kind/enabled 按钮态 + 4 个输入框实体。
@@ -692,21 +724,15 @@ impl SftpDirectDrop {
     }
 }
 
-/// 内置快捷键（不可改，但参与全局冲突检测）。
-/// pub(crate) 供 workspace_tests.rs 校验注册表内容与冲突链路。
+/// 内置快捷键中**固定不可改**的部分（仍参与全局冲突检测）：窗格方向导航
+/// （Ctrl+方向×4 与多个拦截点联动）、搜索模态内三开关（模态内硬编码生效）、
+/// 两条粘贴键（termview 键盘语义）。pub(crate) 供 workspace_tests.rs 校验
+/// 注册表内容与冲突链路。可改绑的内置动作见 [`BuiltinAction`]。
 pub(crate) const BUILTIN_SHORTCUTS: &[(&str, &str)] = &[
-    ("ctrl+t", "新建标签"),
-    ("ctrl+w", "关闭窗格 / 标签"),
-    ("ctrl+j", "左右分屏"),
-    ("ctrl+k", "上下分屏"),
     ("ctrl+left", "切换到左侧窗格"),
     ("ctrl+right", "切换到右侧窗格"),
     ("ctrl+up", "切换到上方窗格"),
     ("ctrl+down", "切换到下方窗格"),
-    ("ctrl+shift+[", "上一个窗格"),
-    ("ctrl+shift+]", "下一个窗格"),
-    ("ctrl+shift+f", "回滚搜索"),
-    ("ctrl+shift+b", "广播输入"),
     // 搜索模态内三开关（模态内硬编码生效，此处补注册）：进 all_shortcut_bindings
     // 后设置页「内置」组展示，并参与冲突检测——工作区 capture 分发先于搜索
     // 拦截，用户把命令/服务器/动态码绑到这三键会使搜索内开关失灵，
@@ -721,15 +747,196 @@ pub(crate) const BUILTIN_SHORTCUTS: &[(&str, &str)] = &[
     ("shift+insert", "粘贴"),
 ];
 
+/// 密钥存储后端定为本机 0600 JSON（免系统授权弹窗，明文落盘已在设置页
+/// 明示）；状态目录不可得时兜底系统密钥环（几乎不可达的防御分支）。
+fn default_file_store() -> Arc<dyn SecretStore> {
+    if let Some(dir) = laterterm_config::app_state_dir() {
+        return Arc::new(laterterm_secrets::FileStore::new(dir.join("secrets.json")));
+    }
+    default_store()
+}
+
+/// 启动一次性迁移：旧版密钥在系统密钥环的存量条目补齐到本机文件（只补
+/// 缺失不覆盖用户重存值）。标记落盘后不再触碰系统密钥环——杜绝重复授权
+/// 弹窗。密钥环读取若被拒绝按缺失静默（用户重录一次即摆脱旧条目）。
+fn start_secret_migration(cx: &mut Context<WorkspaceView>) {
+    // 判定与账号收集全部放进异步体：本函数在 cx.new 闭包内调用，实体尚在
+    // 构建（同步 read 会 panic「already being updated」）
+    cx.spawn(async move |this, cx| {
+        let Some(workspace) = this.upgrade() else {
+            return;
+        };
+        let Ok((migrated, accounts)) = workspace.read_with(cx, |workspace, _| {
+            (
+                workspace.settings.secrets.migrated_from_keyring,
+                all_secret_accounts(&workspace.settings),
+            )
+        }) else {
+            return;
+        };
+        if migrated {
+            return;
+        }
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let keyring = default_store();
+                let file_store = default_file_store();
+                laterterm_secrets::fill_missing(keyring.as_ref(), file_store.as_ref(), &accounts)
+            })
+            .await;
+        let _ = workspace.update(cx, |workspace, cx| {
+            // 无论搬没搬都落标记：迁移只此一次，之后不再触碰系统密钥环
+            //（避免每次启动的重复授权弹窗）；失败明细静默，重录即摆脱
+            workspace.settings.secrets.migrated_from_keyring = true;
+            let _ = workspace.persist_settings();
+            let (moved, failures) = result;
+            if moved > 0 {
+                let failures_note = if failures.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{} 条失败，可编辑重录）", failures.len())
+                };
+                workspace.show_server_notice_toast(
+                    format!("已从系统密钥环迁移 {moved} 条密钥到本机文件{failures_note}"),
+                    cx,
+                );
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// 全量迁移账号清单（动态码 + SSH 密码/口令 + WebDAV 密码）：四类共用
+/// 同一存储通道，切后端必须整体搬迁，否则未迁移类目的读取直接落空。
+fn all_secret_accounts(settings: &Settings) -> Vec<String> {
+    let mut accounts = Vec::new();
+    for entry in &settings.totp {
+        if let Ok(account) = totp_account(&entry.name) {
+            accounts.push(account);
+        }
+    }
+    for server in &settings.servers {
+        if let Ok(account) = laterterm_secrets::ssh_account(&server.name) {
+            accounts.push(account);
+        }
+        if let Ok(account) = laterterm_secrets::ssh_passphrase_account(&server.name) {
+            accounts.push(account);
+        }
+    }
+    if let Ok(account) = laterterm_secrets::webdav_account() {
+        accounts.push(account);
+    }
+    accounts
+}
+
+/// 可改绑的内置动作（设置→快捷键→内置组带「编辑快捷键」钮）：覆盖写进
+/// [`PanelShortcuts`] 同语义字段，`None` = 默认键；分发统一走
+/// [`WorkspaceView::effective_builtin_shortcut`]。方向导航与搜索模态内
+/// 开关不在其列（见 BUILTIN_SHORTCUTS 注记）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuiltinAction {
+    NewTab,
+    ClosePane,
+    SplitHorizontal,
+    SplitVertical,
+    PanePrevious,
+    PaneNext,
+    Search,
+    Broadcast,
+    LeftPanel,
+}
+
+impl BuiltinAction {
+    /// (动作, 默认键, 展示名) 全表——注册表/设置页共用，顺序即展示顺序。
+    pub(crate) const ALL: [(Self, &'static str, &'static str); 9] = [
+        (Self::NewTab, "ctrl+t", "新建标签"),
+        (Self::ClosePane, "ctrl+w", "关闭窗格 / 标签"),
+        (Self::SplitHorizontal, "ctrl+j", "左右分屏"),
+        (Self::SplitVertical, "ctrl+k", "上下分屏"),
+        (Self::PanePrevious, "ctrl+shift+[", "上一个窗格"),
+        (Self::PaneNext, "ctrl+shift+]", "下一个窗格"),
+        (Self::Search, "ctrl+shift+f", "回滚搜索"),
+        (Self::Broadcast, "ctrl+shift+b", "广播输入"),
+        (Self::LeftPanel, "ctrl+b", "切换左侧导航"),
+    ];
+
+    fn default_key(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(action, _, _)| *action == self)
+            .map(|(_, key, _)| *key)
+            .expect("动作必在 ALL 表内")
+    }
+
+    fn label(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(action, _, _)| *action == self)
+            .map(|(_, _, label)| *label)
+            .expect("动作必在 ALL 表内")
+    }
+
+    /// 读取该动作在设置里的覆盖值（None = 用默认键）。
+    fn override_of(self, shortcuts: &laterterm_config::PanelShortcuts) -> &Option<String> {
+        match self {
+            Self::NewTab => &shortcuts.new_tab,
+            Self::ClosePane => &shortcuts.close_pane,
+            Self::SplitHorizontal => &shortcuts.split_horizontal,
+            Self::SplitVertical => &shortcuts.split_vertical,
+            Self::PanePrevious => &shortcuts.pane_previous,
+            Self::PaneNext => &shortcuts.pane_next,
+            Self::Search => &shortcuts.search,
+            Self::Broadcast => &shortcuts.broadcast,
+            Self::LeftPanel => &shortcuts.left_panel,
+        }
+    }
+
+    /// 写回该动作的覆盖值（None = 恢复默认键）。
+    fn set_override(self, shortcuts: &mut laterterm_config::PanelShortcuts, value: Option<String>) {
+        match self {
+            Self::NewTab => shortcuts.new_tab = value,
+            Self::ClosePane => shortcuts.close_pane = value,
+            Self::SplitHorizontal => shortcuts.split_horizontal = value,
+            Self::SplitVertical => shortcuts.split_vertical = value,
+            Self::PanePrevious => shortcuts.pane_previous = value,
+            Self::PaneNext => shortcuts.pane_next = value,
+            Self::Search => shortcuts.search = value,
+            Self::Broadcast => shortcuts.broadcast = value,
+            Self::LeftPanel => shortcuts.left_panel = value,
+        }
+    }
+}
+
 /// 窗格缩放的默认键（可改绑，与 BUILTIN_SHORTCUTS 的「不可改」不同）：
 /// zoom 是内置功能永远有生效键——未设置（None）时用它，故不进 BUILTIN_SHORTCUTS
 /// 而走 PanelShortcuts.zoom_pane 覆盖；全仓库无其他占用（评审已核）。
 pub(crate) const DEFAULT_ZOOM_SHORTCUT: &str = "ctrl+shift+z";
 
+/// 侧栏拖宽方向：左栏拖右缘变宽、右面板拖左缘向左变宽。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelResizeSide {
+    Left,
+    Right,
+}
+
+/// 侧栏拖宽进行态：起点横坐标 + 起始宽度（拖拽中实时改 settings 宽度，
+/// 松开才落盘）。
+#[derive(Clone, Copy, Debug)]
+struct PanelResizeDrag {
+    side: PanelResizeSide,
+    start_x: Pixels,
+    start_width: f32,
+}
+
 /// 快捷键绑定归属：内置项不可编辑；其余以「类别:名称」唯一标识。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BindingOwner {
+    /// 固定不可改内置键（方向导航/搜索模态开关/粘贴键）。
     Builtin,
+    /// 可改绑内置动作（覆盖存 PanelShortcuts，编辑走 panel_shortcut_dialog）。
+    BuiltinAction(BuiltinAction),
     CommandsPanel,
     ServersPanel,
     /// 窗格缩放（面板快捷键注册表内的可改项，编辑走 panel_shortcut_dialog）。
@@ -744,6 +951,7 @@ impl BindingOwner {
     fn describe(&self) -> String {
         match self {
             Self::Builtin => "内置快捷键".into(),
+            Self::BuiltinAction(action) => action.label().to_string(),
             Self::CommandsPanel => "命令面板开关".into(),
             Self::ServersPanel => "服务器面板开关".into(),
             Self::PaneZoom => "窗格缩放".into(),
@@ -758,6 +966,70 @@ struct ShortcutEditor {
     owner: Option<BindingOwner>,
     recorder: Entity<ShortcutRecorder>,
     _subscription: gpui::Subscription,
+}
+
+/// 终端 key_handler 闭包（无 App 上下文）用的内置键快照：Arc 共享，设置
+/// 保存/热加载时经 [`Self::sync`] 与 settings 对齐——改绑后已存在的终端
+/// 视图立即按新键分发。只含闭包消费的 5 键；workspace capture 主链直接读
+/// settings（effective_builtin_shortcut），不经过此表。
+#[derive(Clone)]
+pub(crate) struct LiveBuiltinKeys(Arc<std::sync::Mutex<LiveBuiltinKeysInner>>);
+
+#[derive(Debug)]
+struct LiveBuiltinKeysInner {
+    split_horizontal: String,
+    split_vertical: String,
+    pane_previous: String,
+    pane_next: String,
+    broadcast: String,
+}
+
+impl LiveBuiltinKeys {
+    pub(crate) fn new(settings: &Settings) -> Self {
+        let table = Self(Arc::new(std::sync::Mutex::new(LiveBuiltinKeysInner {
+            split_horizontal: BuiltinAction::SplitHorizontal.default_key().to_string(),
+            split_vertical: BuiltinAction::SplitVertical.default_key().to_string(),
+            pane_previous: BuiltinAction::PanePrevious.default_key().to_string(),
+            pane_next: BuiltinAction::PaneNext.default_key().to_string(),
+            broadcast: BuiltinAction::Broadcast.default_key().to_string(),
+        })));
+        table.sync(settings);
+        table
+    }
+
+    /// 以当前 settings 覆盖快照（保存/热加载两处调用）。
+    pub(crate) fn sync(&self, settings: &Settings) {
+        let effective = |action: BuiltinAction| -> String {
+            action
+                .override_of(&settings.shortcuts)
+                .clone()
+                .unwrap_or_else(|| action.default_key().to_string())
+        };
+        let mut inner = self.0.lock().expect("live 快捷键表锁");
+        inner.split_horizontal = effective(BuiltinAction::SplitHorizontal);
+        inner.split_vertical = effective(BuiltinAction::SplitVertical);
+        inner.pane_previous = effective(BuiltinAction::PanePrevious);
+        inner.pane_next = effective(BuiltinAction::PaneNext);
+        inner.broadcast = effective(BuiltinAction::Broadcast);
+    }
+
+    /// 终端焦点路径的 5 键识别（与 workspace capture 主链同语义）。
+    pub(crate) fn shortcut_for(&self, event: &KeyDownEvent) -> Option<WorkspaceShortcut> {
+        let inner = self.0.lock().expect("live 快捷键表锁");
+        if keystroke_matches_shortcut(event, &inner.split_horizontal) {
+            Some(WorkspaceShortcut::Split(SplitDirection::Horizontal))
+        } else if keystroke_matches_shortcut(event, &inner.split_vertical) {
+            Some(WorkspaceShortcut::Split(SplitDirection::Vertical))
+        } else if keystroke_matches_shortcut(event, &inner.pane_previous) {
+            Some(WorkspaceShortcut::FocusPrevious)
+        } else if keystroke_matches_shortcut(event, &inner.pane_next) {
+            Some(WorkspaceShortcut::FocusNext)
+        } else if keystroke_matches_shortcut(event, &inner.broadcast) {
+            Some(WorkspaceShortcut::ToggleBroadcast)
+        } else {
+            None
+        }
+    }
 }
 
 /// 一条快捷键绑定。
@@ -1492,10 +1764,12 @@ pub struct WorkspaceView {
     totp_dialog: Option<TotpDialog>,
     totp_fields: Vec<(String, Entity<CommandTextField>)>,
     totp_meta_draft: TotpEntry,
-    totp_delete_confirm: Option<String>,
+    /// 删除动态码确认弹窗（Some(条目名) = 待确认；点删除图标即弹窗，
+    /// 替代旧两段点击确认）。
+    totp_delete_dialog: Option<String>,
     totp_error: Option<String>,
-    totp_target: Option<PaneId>,
-    totp_generating: bool,
+    /// 侧栏直显的动态码密钥缓存（见 TotpSecretCache）。
+    totp_secrets: TotpSecretCache,
     /// 触发器规则编辑弹窗与字段/错误（设置页「终端」节触发器卡，命令弹窗同构）。
     trigger_dialog: Option<TriggerDialog>,
     trigger_fields: Vec<(String, Entity<CommandTextField>)>,
@@ -1550,6 +1824,11 @@ pub struct WorkspaceView {
     settings_version: u64,
     /// 快捷键绑定派生缓存（Some = 与 settings_version 对齐）。
     shortcut_cache: Option<ShortcutBindingsCache>,
+    /// 侧栏拖宽进行态（None = 空闲）。
+    panel_resize: Option<PanelResizeDrag>,
+    /// 终端 key_handler 闭包用的内置键快照（保存/热加载时同步，见
+    /// LiveBuiltinKeys）。workspace capture 主链不走此表（直读 settings）。
+    live_keys: LiveBuiltinKeys,
     /// 导入来源选择弹窗（Some(已选来源) = 打开中）。
     server_import_dialog: Option<ServerImportSource>,
     /// 正在连接中的服务器名（None 表示空闲；期间禁止并发连接）。
@@ -1631,11 +1910,18 @@ impl WorkspaceView {
         // 该全局同时充当「启动路径」标记：是否挂配置热加载 watcher 以它为准
         // （原因见下方 watch_config_files 调用处）。
         let from_startup = cx.has_global::<crate::StartupSettings>();
+        // live 内置键表在下方 struct 初始化处由 settings 建立后再 move
+
         let mut settings = if from_startup {
             cx.remove_global::<crate::StartupSettings>().0
         } else {
             Settings::load_or_default()
         };
+        // live 内置键表：settings 装载后即建（保存/热加载时 sync 回新值），
+        // 供首窗格装配与 struct 初始化共用
+        let live_keys = LiveBuiltinKeys::new(&settings);
+        // 密钥存储后端同款提前取值（恒定本机文件）
+        let secret_store = default_file_store();
         // 外部指定的启动目录（main 从 argv/env 解析，如访达「在此处打开终端」）：
         // 有则首窗格落在这个目录；同样取走即清，直连构造路径无此全局。
         let startup_dir = if cx.has_global::<crate::StartupDir>() {
@@ -1667,8 +1953,10 @@ impl WorkspaceView {
         // 初始网格尺寸按当前窗口内容区估算：PTY 一启动就是正确尺寸，
         // 避免「首帧 resize → bash readline 把光标拉回提示符行首」的错位。
         let viewport = window.viewport_size();
+        // 启动态：左栏默认展示（宽度走设置），右面板默认不挂
+        let left_width = settings.appearance.left_panel_width.clamp(180.0, 420.0);
         let terminal_area = gpui::Size {
-            width: (viewport.width - px(PANEL_WIDTH)).max(px(1.0)),
+            width: (viewport.width - px(left_width)).max(px(1.0)),
             height: viewport.height - px(TITLEBAR_HEIGHT),
         };
         let (initial_cols, initial_rows) = estimate_grid_size(&settings.appearance, terminal_area);
@@ -1683,6 +1971,7 @@ impl WorkspaceView {
             history_tx.clone(),
             flow_tap.clone(),
             &audit_hub,
+            live_keys.clone(),
             initial_cols,
             initial_rows,
             resolve_shell(settings.shell.as_deref()),
@@ -1733,10 +2022,9 @@ impl WorkspaceView {
             trigger_error: None,
             totp_fields: Vec::new(),
             totp_meta_draft: TotpEntry::default(),
-            totp_delete_confirm: None,
+            totp_delete_dialog: None,
             totp_error: None,
-            totp_target: None,
-            totp_generating: false,
+            totp_secrets: TotpSecretCache::default(),
             right_panel_tab: RightPanelTab::Commands,
             server_dialog: None,
             server_tunnel_drafts: Vec::new(),
@@ -1761,6 +2049,8 @@ impl WorkspaceView {
             settings_save_path: None,
             settings_version: 0,
             shortcut_cache: None,
+            panel_resize: None,
+            live_keys,
             server_import_dialog: None,
             ssh_connecting: None,
             ssh_request: None,
@@ -1804,7 +2094,7 @@ impl WorkspaceView {
             tab_slide_offsets: BTreeMap::new(),
             tab_slide_animating: false,
             pending_server_tab_restore: BTreeMap::new(),
-            secret_store: default_store(),
+            secret_store,
             settings_section: SettingsSection::Appearance,
             settings_jump: None,
             settings_scroll: ScrollHandle::new(),
@@ -1898,6 +2188,7 @@ impl WorkspaceView {
             async {}
         }));
         view.start_totp_ticker(cx);
+        start_secret_migration(cx);
         view.start_sftp_pump(cx);
         view.start_quake_pump(cx);
         view.start_quake_focus_poller(cx);
@@ -2908,6 +3199,14 @@ impl WorkspaceView {
             .unwrap_or(DEFAULT_ZOOM_SHORTCUT)
     }
 
+    /// 内置动作的生效键：用户覆盖优先，否则默认键（与 zoom 同口径）。
+    pub(crate) fn effective_builtin_shortcut(&self, action: BuiltinAction) -> String {
+        action
+            .override_of(&self.settings.shortcuts)
+            .clone()
+            .unwrap_or_else(|| action.default_key().to_string())
+    }
+
     fn new_tab(&mut self, _event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         self.spawn_tab(window, cx);
@@ -2972,6 +3271,7 @@ impl WorkspaceView {
             self.history_tx.clone(),
             self.flow_tap.clone(),
             self.ui_colors(),
+            self.live_keys.clone(),
             cx,
         );
         subscribe_pane_lifecycle(&terminal, pane_id, window, cx);
@@ -3030,10 +3330,10 @@ impl WorkspaceView {
         let viewport = window.viewport_size();
         let mut width = viewport.width;
         if self.left_panel {
-            width -= px(PANEL_WIDTH);
+            width -= px(self.left_panel_width());
         }
         if self.right_panel_docked() {
-            width -= px(PANEL_WIDTH);
+            width -= px(self.right_panel_width());
         }
         gpui::Size {
             width: width.max(px(1.0)),
@@ -3512,16 +3812,18 @@ impl WorkspaceView {
     /// 关闭门卫本体：开关开启且 scope 内探测到运行中进程时弹聚合确认
     /// （返回 true = 已挂起，调用方不得继续关闭）；否则返回 false 放行。
     /// 确认弹窗已开时早退 true——按钮在遮罩下不可达，此为键盘路径防御。
-    fn guard_close(&mut self, scope: CloseScope, cx: &mut Context<Self>) -> bool {
+    /// `force`（键盘 Ctrl+W 路径）：无视开关与运行状态一律弹——误触即丢
+    /// 整个会话，指针路径（×/右键）是刻意点击保持原口径。
+    fn guard_close(&mut self, scope: CloseScope, force: bool, cx: &mut Context<Self>) -> bool {
         if self.close_confirm.is_some() {
             return true;
         }
-        if !self.settings.appearance.confirm_close_running {
+        if !force && !self.settings.appearance.confirm_close_running {
             return false;
         }
         let mut snapshot = None;
         let entries = self.collect_running_entries(scope, &mut snapshot);
-        if entries.is_empty() {
+        if entries.is_empty() && !force {
             return false;
         }
         // 确认弹窗与标签重命名互斥：rename 开着时直接丢弃（rename 未保存
@@ -3535,8 +3837,16 @@ impl WorkspaceView {
 
     /// 关闭窗格请求（窗格角标 × / Ctrl+W / 右键「关闭窗格」）：
     /// 无运行中直呼 close_pane，有则弹确认，确认后走既有 Closing 回收。
-    fn request_close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_close(CloseScope::Pane(id), cx) {
+    /// `from_shortcut`（Ctrl+W）= 一律先弹确认（空闲 shell 也弹，见
+    /// guard_close 的 force 口径）。
+    fn request_close_pane(
+        &mut self,
+        id: PaneId,
+        from_shortcut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.guard_close(CloseScope::Pane(id), from_shortcut, cx) {
             return;
         }
         self.close_pane(id, window, cx);
@@ -3544,7 +3854,7 @@ impl WorkspaceView {
 
     /// 关闭标签请求（标签栏 × / 侧栏悬停 × / 右键「关闭标签」）。
     fn request_close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_close(CloseScope::Tab(id), cx) {
+        if self.guard_close(CloseScope::Tab(id), false, cx) {
             return;
         }
         self.close_tab(id, window, cx);
@@ -3552,7 +3862,7 @@ impl WorkspaceView {
 
     /// 关闭其他标签请求（标签右键「关闭其他标签」）。
     fn request_close_other_tabs(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_close(CloseScope::OtherTabs(id), cx) {
+        if self.guard_close(CloseScope::OtherTabs(id), false, cx) {
             return;
         }
         self.close_other_tabs(id, window, cx);
@@ -3565,7 +3875,7 @@ impl WorkspaceView {
     /// should_close 回调必须同步返回 bool，确认后 quit() 不重入
     /// （platform.quit 仅 signal.stop()）。
     pub(crate) fn request_window_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.guard_close(CloseScope::Window, cx) {
+        if self.guard_close(CloseScope::Window, false, cx) {
             return false;
         }
         self.shutdown();
@@ -3849,6 +4159,32 @@ impl WorkspaceView {
         self.right_panel && self.right_panel_pinned
     }
 
+    /// 拖拽中实时改宽（钳制范围，不落盘——松开才 persist）。
+    fn set_panel_width(&mut self, side: PanelResizeSide, width: f32, cx: &mut Context<Self>) {
+        let clamped = width.clamp(180.0, 480.0);
+        match side {
+            PanelResizeSide::Left => self.settings.appearance.left_panel_width = clamped,
+            PanelResizeSide::Right => self.settings.appearance.right_panel_width = clamped,
+        }
+        cx.notify();
+    }
+
+    /// 左侧导航栏宽度（拖拽侧边分隔条调整，设置落盘记忆）。
+    fn left_panel_width(&self) -> f32 {
+        self.settings
+            .appearance
+            .left_panel_width
+            .clamp(180.0, 420.0)
+    }
+
+    /// 右侧工具面板宽度（含悬浮态）。
+    fn right_panel_width(&self) -> f32 {
+        self.settings
+            .appearance
+            .right_panel_width
+            .clamp(180.0, 480.0)
+    }
+
     /// 图钉按钮：固定 ↔ 自动隐藏模式切换。只切模式不动可见性——未固定时
     /// 面板就地转为悬浮，由点终端收起、快捷键/标题栏按钮唤出。
     fn toggle_pin_right_panel(
@@ -3895,6 +4231,10 @@ impl WorkspaceView {
             || self.command_dialog.is_some()
             || self.trigger_dialog.is_some()
             || self.totp_dialog.is_some()
+            || self.totp_delete_dialog.is_some()
+            || self.command_delete_confirm.is_some()
+            || self.server_delete_confirm.is_some()
+            || self.workflow_delete_confirm.is_some()
             || self.server_dialog.is_some()
             || self.server_import_dialog.is_some()
             || self.sftp_prompt.is_some()
@@ -4260,7 +4600,7 @@ impl WorkspaceView {
                 "关闭窗格",
                 true,
                 Box::new(move |this, window, cx| {
-                    this.request_close_pane(menu_pane, window, cx);
+                    this.request_close_pane(menu_pane, false, window, cx);
                 }),
             ));
         }
@@ -4846,6 +5186,8 @@ impl WorkspaceView {
         // 触发器规则集随设置热替换（坏正则在编译期休眠 + eprintln 告警）
         self.audit_hub.swap_rules(&self.settings.triggers);
         self.themes = themes;
+        // 快捷键改绑随热加载/同步合并立即生效（key_handler 闭包快照对齐）
+        self.live_keys.sync(&self.settings);
         // 外部/远程改动后旧预览作废：不清的话关面板时预览会覆盖新主题
         // （apply_appearance 在块尾统一执行，读已保存值天然正确）。
         self.theme_preview = None;
@@ -5289,10 +5631,13 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// 发送文本到窗格：`submit` 决定是否补回车——命令面板/历史执行 = true
+    /// （发送即执行）；动态码发送 = false（只敲入验证码，回车交给用户）。
     fn send_command_to_pane(
         &mut self,
         pane_id: PaneId,
         command: String,
+        submit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5304,7 +5649,12 @@ impl WorkspaceView {
         }
         let terminal = pane.terminal.clone();
         terminal.update(cx, |terminal, _cx| {
-            terminal.send_text(&format!("{command}\n"))
+            let text = if submit {
+                format!("{command}\n")
+            } else {
+                command
+            };
+            terminal.send_text(&text);
         });
         self.focus_pane(pane_id, window, cx);
     }
@@ -6017,6 +6367,7 @@ impl WorkspaceView {
             self.send_command_to_pane(
                 self.command_target.unwrap_or(self.focused_pane_id()),
                 command.template.clone(),
+                true,
                 window,
                 cx,
             );
@@ -6046,7 +6397,7 @@ impl WorkspaceView {
             .command_target
             .take()
             .unwrap_or_else(|| self.focused_pane_id());
-        self.send_command_to_pane(target, command, window, cx);
+        self.send_command_to_pane(target, command, true, window, cx);
         let _ = template;
         self.command_dialog = None;
         self.command_fields.clear();
@@ -6414,6 +6765,8 @@ impl WorkspaceView {
                     {
                         workspace.settings.remove_totp(previous);
                     }
+                    // 编辑可能换名/换密钥：全量失效缓存（下次进页签重取）
+                    workspace.totp_secrets.clear();
                     if let Err(error) = workspace.settings.upsert_totp(meta) {
                         workspace.settings = previous_settings;
                         workspace.totp_error = Some(error.to_string());
@@ -6439,92 +6792,131 @@ impl WorkspaceView {
     }
 
     /// 点击条目：后台读密钥环并生成当前码，完成后回填预览。
-    fn open_totp(&mut self, entry: &TotpEntry, cx: &mut Context<Self>) {
-        self.totp_dialog = Some(TotpDialog::Preview {
-            name: entry.name.clone(),
-            code: None,
-            generated_at: SystemTime::now(),
+    /// 侧栏直显的动态码复制（点击条目/快捷键统一入口）：密钥缓存直算直拷，
+    /// 免弹窗。未加载/缺失给出可行动的 toast。
+    fn copy_totp_code(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .settings
+            .totp
+            .iter()
+            .find(|item| item.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        match self.totp_secrets.states.get(name) {
+            Some(TotpSecretState::Ready(secret)) => {
+                let config = TotpConfig {
+                    algorithm: entry.algorithm,
+                    digits: entry.digits,
+                    period: entry.period,
+                };
+                match generate_code(secret, &config, SystemTime::now()) {
+                    Ok(code) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.code.clone()));
+                        self.show_server_notice_toast(
+                            format!(
+                                "已复制 {} 的动态码（剩 {}s）",
+                                entry.name,
+                                code.valid_for.as_secs()
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        self.show_server_error_toast(format!("生成动态码失败: {error:#}"), cx)
+                    }
+                }
+            }
+            Some(TotpSecretState::Loading) => {
+                self.show_server_notice_toast("正在读取密钥环，请稍候再试", cx);
+            }
+            other => {
+                let message = match other {
+                    Some(TotpSecretState::Failed(error)) => {
+                        format!("读取密钥失败: {error}（系统授权框选「始终允许」可免重复弹窗）")
+                    }
+                    _ => "密钥环中没有该条目的密钥（删除后重新编辑录入）".into(),
+                };
+                self.show_server_error_toast(message, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 发送动态码到焦点窗格（卡片「发送」钮，旧预览弹窗「发送」的直显版）：
+    /// 缓存密钥实时生成保证新鲜，发送后 toast 确认。目标窗格取当前焦点。
+    fn send_totp_code(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .settings
+            .totp
+            .iter()
+            .find(|item| item.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(TotpSecretState::Ready(secret)) = self.totp_secrets.states.get(name) else {
+            self.show_server_notice_toast("动态码尚未就绪，稍候再试", cx);
+            return;
+        };
+        let config = TotpConfig {
+            algorithm: entry.algorithm,
+            digits: entry.digits,
             period: entry.period,
-        });
-        self.totp_target = Some(self.focused_pane_id());
-        self.totp_error = None;
-        self.totp_generating = true;
+        };
+        match generate_code(secret, &config, SystemTime::now()) {
+            Ok(code) => {
+                let target = self.focused_pane_id();
+                self.send_command_to_pane(target, code.code, false, window, cx);
+                self.show_server_notice_toast(
+                    format!("已把 {} 的动态码敲入当前窗格（未回车）", entry.name),
+                    cx,
+                );
+            }
+            Err(error) => self.show_server_error_toast(format!("生成动态码失败: {error:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// 后台从密钥环取回条目密钥并落地缓存（render 期 ensure_loading 触发）。
+    fn spawn_totp_secret_load(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .settings
+            .totp
+            .iter()
+            .find(|item| item.name == name)
+            .cloned()
+        else {
+            return;
+        };
         let store = self.secret_store.clone();
-        let entry = entry.clone();
         cx.spawn(async move |this, cx| {
+            let entry_name = entry.name.clone();
+            let entry_name_for_account = entry_name.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let account = totp_account(&entry.name)?;
-                    let store = store.clone();
-                    let secret = run_secret_op(move || store.get(&account))?
-                        .ok_or_else(|| anyhow::anyhow!("密钥环中没有该条目的密钥"))?;
-                    let code = generate_code(
-                        &secret,
-                        &TotpConfig {
-                            algorithm: entry.algorithm,
-                            digits: entry.digits,
-                            period: entry.period,
-                        },
-                        SystemTime::now(),
-                    )?;
-                    Ok::<_, anyhow::Error>((entry.name.clone(), code))
+                    let account = totp_account(&entry_name_for_account)?;
+                    // None 与 Err 分开：真没有（Missing）≠ 读取失败（外层
+                    // Failed，如签名迁移后的钥匙串授权拒绝）——文案不能混
+                    let secret = run_secret_op(move || store.get(&account))?;
+                    Ok::<_, anyhow::Error>(match secret {
+                        Some(secret) => TotpSecretState::Ready(secret),
+                        None => TotpSecretState::Missing,
+                    })
                 })
                 .await;
             let _ = this.update(cx, |workspace, cx| {
-                workspace.totp_generating = false;
-                match result {
-                    Ok((name, code)) => {
-                        if let Some(TotpDialog::Preview {
-                            name: current,
-                            code: slot,
-                            generated_at,
-                            period,
-                        }) = &mut workspace.totp_dialog
-                            && *current == name
-                        {
-                            *slot = Some(code.code);
-                            *generated_at = SystemTime::now();
-                            *period = entry.period;
-                        }
-                    }
-                    Err(error) => {
-                        workspace.totp_dialog = None;
-                        workspace.totp_error = Some(format!("生成动态码失败: {error:#}"));
-                    }
-                }
+                let state = match result {
+                    Ok(state) => state,
+                    Err(error) => TotpSecretState::Failed(format!("{error:#}")),
+                };
+                workspace.totp_secrets.states.insert(entry_name, state);
                 cx.notify();
             });
         })
         .detach();
-    }
-
-    fn confirm_totp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(TotpDialog::Preview {
-            code: Some(code),
-            generated_at,
-            period,
-            ..
-        }) = self.totp_dialog.clone()
-        else {
-            self.totp_error = Some("动态码尚未生成".into());
-            cx.notify();
-            return;
-        };
-        // 过期码发上去就是错误输入；让用户重新点击条目生成新码。
-        if generated_at + Duration::from_secs(period) <= SystemTime::now() {
-            self.totp_dialog = None;
-            self.totp_error = Some("动态码已过期，请重新点击条目生成".into());
-            cx.notify();
-            return;
-        }
-        let target = self
-            .totp_target
-            .take()
-            .unwrap_or_else(|| self.focused_pane_id());
-        self.send_command_to_pane(target, code, window, cx);
-        self.totp_dialog = None;
-        cx.notify();
     }
 
     fn cancel_totp(
@@ -6542,21 +6934,26 @@ impl WorkspaceView {
         self.totp_dialog = None;
         self.shortcut_editor = None;
         self.totp_error = None;
-        self.totp_target = None;
         self.totp_fields.clear();
-        self.totp_delete_confirm = None;
+        self.totp_delete_dialog = None;
         self.focus_active(window, cx);
         cx.notify();
     }
 
-    fn delete_totp(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.totp_delete_confirm.as_deref() != Some(name) {
-            self.totp_delete_confirm = Some(name.to_string());
-            cx.notify();
+    /// 点删除图标：弹确认弹窗（列名可见，替代旧两段点击确认）。
+    fn confirm_delete_totp_dialog(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.totp_error = None;
+        self.totp_delete_dialog = Some(name.to_string());
+        cx.notify();
+    }
+
+    /// 弹窗确认：执行删除（密钥存储 + 条目 + 缓存失效）。
+    fn delete_totp_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.totp_delete_dialog.take() else {
             return;
-        }
+        };
         let store = self.secret_store.clone();
-        let Ok(account) = totp_account(name) else {
+        let Ok(account) = totp_account(&name) else {
             self.totp_error = Some("条目名称非法".into());
             cx.notify();
             return;
@@ -6570,10 +6967,11 @@ impl WorkspaceView {
             let _ = this.update(cx, |workspace, cx| match result {
                 Ok(()) => {
                     workspace.settings.remove_totp(&name);
+                    workspace.totp_secrets.invalidate(&name);
                     if let Err(error) = workspace.persist_settings() {
                         workspace.totp_error = Some(format!("删除动态码失败: {error:#}"));
                     } else {
-                        workspace.totp_delete_confirm = None;
+                        workspace.totp_delete_dialog = None;
                         workspace.totp_error = None;
                     }
                     cx.notify();
@@ -7079,6 +7477,28 @@ impl WorkspaceView {
     }
 
     /// 二次点击确认后删除：密钥环凭据一并清理（后台线程）。
+    /// 条目删除确认弹窗的统一收场（Esc/遮罩/取消钮共用）：清各页签确认态，
+    /// 焦点归还终端。
+    fn dismiss_entry_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_delete_confirm = None;
+        self.server_delete_confirm = None;
+        self.workflow_delete_confirm = None;
+        self.totp_delete_dialog = None;
+        self.history_delete_confirm = false;
+        self.history_clear_confirm = false;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// 工作流删除的执行半程（弹窗「删除」钮调用）：原两段点击的第二击
+    /// 内联逻辑提取——确认字段在此清。
+    fn delete_workflow_confirmed(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.workflow_delete_confirm = None;
+        self.settings.remove_workflow(name);
+        let _ = self.persist_settings();
+        cx.notify();
+    }
+
     fn delete_server(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.server_delete_confirm.as_deref() != Some(name) {
             self.server_delete_confirm = Some(name.to_string());
@@ -9542,6 +9962,9 @@ impl WorkspaceView {
             BindingOwner::CommandsPanel => self.settings.shortcuts.commands_panel.clone(),
             BindingOwner::ServersPanel => self.settings.shortcuts.servers_panel.clone(),
             BindingOwner::PaneZoom => self.settings.shortcuts.zoom_pane.clone(),
+            BindingOwner::BuiltinAction(action) => {
+                action.override_of(&self.settings.shortcuts).clone()
+            }
             _ => return,
         };
         self.begin_shortcut_edit(value, Some(owner.clone()), cx);
@@ -9575,6 +9998,10 @@ impl WorkspaceView {
             BindingOwner::ServersPanel => self.settings.shortcuts.servers_panel = value,
             // 保存 None = 恢复默认键 ctrl+shift+z（zoom 永远有生效键，非解绑）
             BindingOwner::PaneZoom => self.settings.shortcuts.zoom_pane = value,
+            // 内置动作同口径：None = 恢复默认键（动作永远有生效键）
+            BindingOwner::BuiltinAction(action) => {
+                action.set_override(&mut self.settings.shortcuts, value)
+            }
             _ => return,
         }
         let result = self
@@ -9690,12 +10117,24 @@ impl WorkspaceView {
     /// 全量快捷键绑定：内置、面板与条目共用同一冲突注册表。
     fn all_shortcut_bindings(&self) -> Vec<ShortcutBinding> {
         let mut bindings = Vec::new();
+        // 固定不可改项（方向导航/搜索模态开关/粘贴键）
         for (keystroke, label) in BUILTIN_SHORTCUTS {
             if let Ok(normalized) = normalize_shortcut(keystroke) {
                 bindings.push(ShortcutBinding {
                     owner: BindingOwner::Builtin,
                     normalized,
                     label: (*label).to_string(),
+                });
+            }
+        }
+        // 可改绑内置动作：计入生效键（覆盖后旧默认键释放，冲突检测如实）
+        for (action, _, label) in BuiltinAction::ALL {
+            let normalized = normalize_shortcut(&self.effective_builtin_shortcut(action));
+            if let Ok(normalized) = normalized {
+                bindings.push(ShortcutBinding {
+                    owner: BindingOwner::BuiltinAction(action),
+                    normalized,
+                    label: label.to_string(),
                 });
             }
         }
@@ -9837,6 +10276,10 @@ impl WorkspaceView {
         }
         if self.command_dialog.is_some()
             || self.totp_dialog.is_some()
+            || self.totp_delete_dialog.is_some()
+            || self.command_delete_confirm.is_some()
+            || self.server_delete_confirm.is_some()
+            || self.workflow_delete_confirm.is_some()
             || self.server_dialog.is_some()
             || self.server_import_dialog.is_some()
         {
@@ -9887,6 +10330,21 @@ impl WorkspaceView {
                 self.cancel_close(window, cx);
             } else if plain_enter {
                 self.confirm_close(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // 条目删除确认弹窗（命令/服务器/工作流/动态码/历史）：Esc 取消
+        // （删除走「删除」钮，危险动作不绑 Enter）。
+        if self.command_delete_confirm.is_some()
+            || self.server_delete_confirm.is_some()
+            || self.workflow_delete_confirm.is_some()
+            || self.totp_delete_dialog.is_some()
+            || self.history_delete_confirm
+            || self.history_clear_confirm
+        {
+            if plain_escape {
+                self.dismiss_entry_delete(window, cx);
             }
             cx.stop_propagation();
             return;
@@ -9994,14 +10452,20 @@ impl WorkspaceView {
         }
         // Ctrl+B：切换左侧导航（标签竖排/横排二态的总开关，VS Code 同款惯例）。
         // 全局拦截含终端焦点——注意与 tmux prefix（C-b）冲突，tmux 用户需自行换 prefix。
-        if keystroke_matches_shortcut(event, "ctrl+b") {
+        if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::LeftPanel),
+        ) {
             if !event.is_held {
                 self.apply_toggle_left_panel(cx);
             }
             cx.stop_propagation();
             return;
         }
-        if keystroke_matches_shortcut(event, "ctrl+shift+b") {
+        if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::Broadcast),
+        ) {
             if !event.is_held {
                 self.toggle_broadcast(cx);
             }
@@ -10074,7 +10538,7 @@ impl WorkspaceView {
             })
             .cloned()
         {
-            self.open_totp(&entry, cx);
+            self.copy_totp_code(&entry.name, cx);
             cx.stop_propagation();
             return;
         }
@@ -10094,19 +10558,34 @@ impl WorkspaceView {
             // 方向键不是方向导航时应交还给终端（例如 Ctrl+Shift+Left）。
             return;
         }
-        if keystroke_matches_shortcut(event, "ctrl+j") {
+        if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::SplitHorizontal),
+        ) {
             self.split_focused(SplitDirection::Horizontal, window, cx);
             cx.stop_propagation();
-        } else if keystroke_matches_shortcut(event, "ctrl+k") {
+        } else if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::SplitVertical),
+        ) {
             self.split_focused(SplitDirection::Vertical, window, cx);
             cx.stop_propagation();
-        } else if keystroke_matches_shortcut(event, "ctrl+shift+[") {
+        } else if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::PanePrevious),
+        ) {
             self.cycle_focus(false, window, cx);
             cx.stop_propagation();
-        } else if keystroke_matches_shortcut(event, "ctrl+shift+]") {
+        } else if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::PaneNext),
+        ) {
             self.cycle_focus(true, window, cx);
             cx.stop_propagation();
-        } else if keystroke_matches_shortcut(event, "ctrl+t") {
+        } else if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::NewTab),
+        ) {
             self.new_tab(
                 &MouseDownEvent {
                     position: gpui::point(px(0.0), px(0.0)),
@@ -10121,7 +10600,18 @@ impl WorkspaceView {
             cx.stop_propagation();
         } else if keystroke_matches_shortcut(event, "ctrl+w") {
             let id = self.focused_pane_id();
-            self.request_close_pane(id, window, cx);
+            self.request_close_pane(id, true, window, cx);
+            cx.stop_propagation();
+        } else if keystroke_matches_shortcut(
+            event,
+            &self.effective_builtin_shortcut(BuiltinAction::Search),
+        ) {
+            // 回滚搜索打开已从 termview 硬编码提升到此（capture 先于终端
+            // 键盘分发）：唯一入口，改绑即生效，旧默认键随覆盖失效
+            if !event.is_held {
+                self.focused_terminal()
+                    .update(cx, |view, cx| view.open_search(cx));
+            }
             cx.stop_propagation();
         }
     }
@@ -10466,6 +10956,7 @@ impl WorkspaceView {
             self.history_tx.clone(),
             self.flow_tap.clone(),
             self.ui_colors(),
+            self.live_keys.clone(),
             cx,
         );
         subscribe_pane_lifecycle(&terminal, pane_id, window, cx);
@@ -10620,6 +11111,7 @@ impl Render for WorkspaceView {
         self.process_trigger_events(window, cx);
         self.process_transfer_events(window, cx);
         self.process_flow_events(window, cx);
+
         self.process_reconnect_results(window, cx);
         // 历史搜索框焦点兜底：页签不可见（切页签、标题栏按钮收面板、自动隐藏、
         // SSH 失败跳服务器页等）时把焦点还给窗格——一处覆盖所有让页签消失的
@@ -11152,6 +11644,7 @@ impl Render for WorkspaceView {
                             &tab_labels,
                             &tab_titles,
                             active_tab_id,
+                            self.left_panel_width(),
                             &self.tab_scroll,
                             &ui,
                             TabDragVisual {
@@ -11162,6 +11655,31 @@ impl Render for WorkspaceView {
                         )
                     } else {
                         div()
+                    })
+                    .when(left_panel, |root| {
+                        root.child(panel_resize_handle(
+                            PanelResizeSide::Left,
+                            ui.panel_bg,
+                            self.panel_resize
+                                .is_some_and(|drag| drag.side == PanelResizeSide::Left),
+                            &ui,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                // 双击 = 折叠/展开左栏（egui fold 语义）；单击
+                                // 进入拖宽
+                                if event.click_count >= 2 {
+                                    this.left_panel = !this.left_panel;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.panel_resize = Some(PanelResizeDrag {
+                                    side: PanelResizeSide::Left,
+                                    start_x: event.position.x,
+                                    start_width: this.left_panel_width(),
+                                });
+                                cx.stop_propagation();
+                            }),
+                        ))
                     })
                     .child(
                         div()
@@ -11182,6 +11700,30 @@ impl Render for WorkspaceView {
                                 cx,
                             )),
                     )
+                    .when(right_panel_docked, |root| {
+                        root.child(panel_resize_handle(
+                            PanelResizeSide::Right,
+                            ui.panel_bg,
+                            self.panel_resize
+                                .is_some_and(|drag| drag.side == PanelResizeSide::Right),
+                            &ui,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                // 双击 = 收起/展开右面板；单击进入拖宽
+                                if event.click_count >= 2 {
+                                    this.right_panel = !this.right_panel;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.panel_resize = Some(PanelResizeDrag {
+                                    side: PanelResizeSide::Right,
+                                    start_x: event.position.x,
+                                    start_width: this.right_panel_width(),
+                                });
+                                cx.stop_propagation();
+                            }),
+                        ))
+                    })
                     .child(if right_panel_docked {
                         quick_panel(self, cx)
                     } else {
@@ -11208,6 +11750,61 @@ impl Render for WorkspaceView {
             })
             .when(self.welcome_visible, |root| {
                 root.child(self.welcome_overlay(cx))
+            })
+            // 侧栏拖宽进行态：paint 阶段注册窗口级 capture 监听 move/up
+            // （每帧重注册；div 构建期注册会命中 debug_assert_paint 直接
+            // abort——layout 阶段非 paint，真机崩溃 2026-12-16）。capture
+            // 先于面板内容派发，右侧拖窄不会被 quick_panel 子树拦截。
+            .when(self.panel_resize.is_some(), |root| {
+                let workspace = cx.weak_entity();
+                let workspace_for_up = workspace.clone();
+                root.child(
+                    canvas(
+                        // 第一闭包是 layout 阶段（on_mouse_event 在此注册会
+                        // debug_assert_paint abort）；注册必须在下面 paint
+                        // 闭包内。
+                        |_, _, _| gpui::Pixels::default(),
+                        move |_, _, window, _cx| {
+                            let workspace = workspace.clone();
+                            let workspace_for_up = workspace_for_up.clone();
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase: DispatchPhase, _window, cx| {
+                                    if phase != DispatchPhase::Capture {
+                                        return;
+                                    }
+                                    let _ = workspace.update(cx, |workspace, cx| {
+                                        if let Some(drag) = workspace.panel_resize {
+                                            let delta = f32::from(event.position.x - drag.start_x);
+                                            let width = match drag.side {
+                                                PanelResizeSide::Left => drag.start_width + delta,
+                                                PanelResizeSide::Right => drag.start_width - delta,
+                                            };
+                                            workspace.set_panel_width(drag.side, width, cx);
+                                        }
+                                    });
+                                },
+                            );
+                            window.on_mouse_event(
+                                move |event: &MouseUpEvent, phase: DispatchPhase, _window, cx| {
+                                    if phase != DispatchPhase::Capture
+                                        || event.button != MouseButton::Left
+                                    {
+                                        return;
+                                    }
+                                    let _ = workspace_for_up.update(cx, |workspace, cx| {
+                                        workspace.panel_resize = None;
+                                        if let Err(error) = workspace.persist_settings() {
+                                            eprintln!("保存面板宽度失败: {error:#}");
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size(px(0.0)),
+                )
             })
             // 命令/动态码/服务器/标签重命名对话框：窗口级模态弹窗
             .when_some(render_active_dialog(self, &ui, cx), |root, overlay| {
@@ -11808,7 +12405,7 @@ fn render_layout(
                         disabled: false,
                     },
                     cx.listener(move |this, _event, window, cx| {
-                        this.request_close_pane(close_id, window, cx)
+                        this.request_close_pane(close_id, false, window, cx)
                     }),
                 )));
                 if *id == focused {
@@ -11993,23 +12590,24 @@ fn sidebar_being_dragged(visual: &TabDragVisual<'_>, id: TabId) -> bool {
 
 /// 标签列表采用固定标题和独立滚动区域，长标题不挤占关闭按钮。
 /// 颜色全部走 `ui`（主题派生），不再写死 Tokyo Night 色值。
+#[allow(clippy::too_many_arguments)]
 fn left_sidebar(
     tab_labels: &[TabLabelRow],
     tab_titles: &[gpui::SharedString],
     active_tab_id: TabId,
+    width: f32,
     scroll: &ScrollHandle,
     ui: &UiPalette,
     drag_visual: TabDragVisual<'_>,
     cx: &mut Context<WorkspaceView>,
 ) -> gpui::Div {
     div()
-        .w(px(PANEL_WIDTH))
+        .w(px(width))
         .h_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
         .bg(ui.panel_bg)
-        .border_r_1()
         .border_color(ui.divider)
         .child(
             div()
@@ -12286,7 +12884,6 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
     let ui = workspace.ui_colors();
     let error = workspace.command_error.clone();
     let notice = workspace.command_notice.clone();
-    let delete_confirm = workspace.command_delete_confirm.clone();
     let active_tab = workspace.right_panel_tab;
     let item_count = match active_tab {
         RightPanelTab::Commands => workspace.settings.commands.len(),
@@ -12348,7 +12945,6 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
             })
             .children(workspace.settings.commands.iter().map(|command| {
                 let has_separate_template = command.template != command.name;
-                let pending_delete = delete_confirm.as_deref() == Some(command.name.as_str());
                 // 行内监听只持有名称（每帧唯一捕获），点击时再查整条
                 let name = command.name.clone();
                 entry_card(&ui)
@@ -12382,29 +12978,7 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                                     .truncate()
                                     .text_color(ui.text)
                                     .child(command.name.clone()),
-                            ),
-                    )
-                    .when(has_separate_template, |card| {
-                        card.child(
-                            div()
-                                .pt_1()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(ui.text_secondary)
-                                .child(command.template.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .pt_2()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            // 快捷键仅展示；修改入口统一在编辑弹窗里。
-                            .when_some(command.shortcut.as_deref(), |row, shortcut| {
-                                row.child(sidebar_shortcut_chip(shortcut, &ui))
-                            })
-                            .child(div().flex_1().min_w(px(0.0)))
+                            )
                             .child(
                                 sidebar_icon_button(
                                     format!("cmd-edit-{name}"),
@@ -12418,6 +12992,7 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                                     cx.listener({
                                         let name = name.clone();
                                         move |this, _event, window, cx| {
+                                            cx.stop_propagation();
                                             if let Some(command) = this
                                                 .settings
                                                 .commands
@@ -12431,26 +13006,7 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                                     }),
                                 ),
                             )
-                            .child(if pending_delete {
-                                div()
-                                    .px_1()
-                                    .h(px(22.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded_sm()
-                                    .text_size(px(11.0))
-                                    .text_color(ui.danger)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener({
-                                            let name = name.clone();
-                                            move |this, _event, _window, cx| {
-                                                this.delete_command(&name, cx)
-                                            }
-                                        }),
-                                    )
-                                    .child("确认删除")
-                            } else {
+                            .child(
                                 sidebar_icon_button(
                                     format!("cmd-delete-{name}"),
                                     "icons/trash.svg",
@@ -12463,12 +13019,34 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                                     cx.listener({
                                         let name = name.clone();
                                         move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
                                             this.delete_command(&name, cx)
                                         }
                                     }),
-                                )
-                            }),
+                                ),
+                            ),
                     )
+                    .when(has_separate_template, |card| {
+                        card.child(
+                            div()
+                                .pt_1()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(ui.text_secondary)
+                                .child(command.template.clone()),
+                        )
+                    })
+                    .when_some(command.shortcut.as_deref(), |card, shortcut| {
+                        card.child(
+                            div()
+                                .pt_2()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                // 快捷键仅展示；修改入口统一在编辑弹窗里。
+                                .child(sidebar_shortcut_chip(shortcut, &ui)),
+                        )
+                    })
             })),
         RightPanelTab::Totp => render_totp_section(workspace, panel, &ui, cx),
         RightPanelTab::Servers => render_server_section(workspace, panel, &ui, cx),
@@ -12479,14 +13057,12 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
     };
 
     div()
-        .w(px(PANEL_WIDTH))
+        .w(px(workspace.right_panel_width()))
         .h_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
         .bg(ui.panel_bg)
-        .border_l_1()
-        .border_color(ui.divider)
         .child(sidebar_header(
             "工具",
             item_count,
@@ -12510,7 +13086,7 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                         cx.listener(move |this, _event, _window, cx| {
                             this.right_panel_tab = tab;
                             this.command_delete_confirm = None;
-                            this.totp_delete_confirm = None;
+                            this.totp_delete_dialog = None;
                             this.server_delete_confirm = None;
                             // 历史页的两段确认随切页签复位（清空标志与设置卡
                             // 共用，跨页残留确认态会误触发真删/真清）。
@@ -12553,13 +13129,39 @@ fn quick_panel_overlay(
     workspace: &mut WorkspaceView,
     cx: &mut Context<WorkspaceView>,
 ) -> gpui::Div {
+    let active = workspace
+        .panel_resize
+        .is_some_and(|drag| drag.side == PanelResizeSide::Right);
+    let ui = workspace.ui_colors();
     div()
         .absolute()
         .top(px(TITLEBAR_HEIGHT))
         .right_0()
         .bottom_0()
-        .w(px(PANEL_WIDTH))
+        .w(px(workspace.right_panel_width()))
         .occlude()
+        // 悬浮态同样可拖宽：手柄 absolute 贴 overlay 左缘（宽随右面板设置）
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .child(panel_resize_handle(
+                    PanelResizeSide::Right,
+                    ui.panel_bg,
+                    active,
+                    &ui,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.panel_resize = Some(PanelResizeDrag {
+                            side: PanelResizeSide::Right,
+                            start_x: event.position.x,
+                            start_width: this.right_panel_width(),
+                        });
+                        cx.stop_propagation();
+                    }),
+                )),
+        )
         .child(quick_panel(workspace, cx))
 }
 
@@ -12579,6 +13181,9 @@ fn render_active_dialog(
         let batch = matches!(state.scope, CloseScope::Window | CloseScope::OtherTabs(_));
         let intro = if batch {
             format!("将关闭 {} 个运行中的终端：", state.entries.len())
+        } else if state.entries.is_empty() {
+            // Ctrl+W 键盘路径的空闲 shell：无运行中进程也确认（误触防线）
+            "确定关闭该终端？".into()
         } else {
             "以下终端仍在运行：".into()
         };
@@ -12781,21 +13386,127 @@ fn render_active_dialog(
     if let Some(TotpDialog::Edit { original }) = workspace.totp_dialog.clone() {
         return Some(totp_edit_modal(workspace, ui, original, cx));
     }
-    if let Some(TotpDialog::Preview {
-        name,
-        code,
-        generated_at,
-        period,
-    }) = workspace.totp_dialog.clone()
-    {
-        return Some(totp_preview_modal(
-            workspace,
+    // 条目删除确认（命令/服务器/工作流/动态码共用一弹）：各页签删除钮首击
+    // 置 confirm 字段即弹窗，弹窗「删除」钮重复调用双态删除函数的第二击
+    // 执行分支——确认逻辑零改动，只换交互形态。
+    let delete_subject = [
+        workspace
+            .command_delete_confirm
+            .as_deref()
+            .map(|name| (format!("命令「{name}」"), name.to_string(), "command")),
+        workspace
+            .server_delete_confirm
+            .as_deref()
+            .map(|name| (format!("服务器「{name}」"), name.to_string(), "server")),
+        workspace
+            .workflow_delete_confirm
+            .as_deref()
+            .map(|name| (format!("工作流「{name}」"), name.to_string(), "workflow")),
+        workspace
+            .totp_delete_dialog
+            .as_deref()
+            .map(|name| (format!("动态码「{name}」"), name.to_string(), "totp")),
+    ]
+    .into_iter()
+    .flatten()
+    .next();
+    if let Some((subject, name, kind)) = delete_subject {
+        let body = div()
+            .p_4()
+            .child(
+                div()
+                    .text_color(ui.text)
+                    .child(format!("将删除{subject}，同时清除关联的密钥与配置。")),
+            )
+            .child(div().pt_2().text_color(ui.danger).child("此操作无法撤回。"))
+            .child(dialog_footer(vec![
+                setting_button(
+                    ui,
+                    "删除",
+                    true,
+                    cx.listener(move |this, _, _, cx| match kind {
+                        "command" => this.delete_command(&name, cx),
+                        "server" => this.delete_server(&name, cx),
+                        "workflow" => this.delete_workflow_confirmed(&name, cx),
+                        _ => this.delete_totp_confirmed(cx),
+                    }),
+                ),
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.dismiss_entry_delete(window, cx);
+                    }),
+                ),
+            ]));
+        return Some(modal_dialog(
             ui,
-            name,
-            code,
-            generated_at,
-            period,
-            cx,
+            format!("删除确认 · {subject}"),
+            body,
+            dismiss_listener(cx, WorkspaceView::dismiss_entry_delete),
+        ));
+    }
+    // 历史记录删除/清空确认：删除选中（N 条）或清空全部，走各自第二击。
+    if workspace.history_delete_confirm {
+        let count = workspace.history_selection.len();
+        let body = div()
+            .p_4()
+            .child(
+                div()
+                    .text_color(ui.text)
+                    .child(format!("将删除选中的 {count} 条历史记录。")),
+            )
+            .child(div().pt_2().text_color(ui.danger).child("此操作无法撤回。"))
+            .child(dialog_footer(vec![
+                setting_button(
+                    ui,
+                    "删除",
+                    true,
+                    cx.listener(|this, _, _, cx| this.history_delete(cx)),
+                ),
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(|this, _, window, cx| this.dismiss_entry_delete(window, cx)),
+                ),
+            ]));
+        return Some(modal_dialog(
+            ui,
+            "删除历史记录",
+            body,
+            dismiss_listener(cx, WorkspaceView::dismiss_entry_delete),
+        ));
+    }
+    if workspace.history_clear_confirm {
+        let body = div()
+            .p_4()
+            .child(
+                div()
+                    .text_color(ui.text)
+                    .child("将清空全部历史记录（含其它会话写入的部分）。"),
+            )
+            .child(div().pt_2().text_color(ui.danger).child("此操作无法撤回。"))
+            .child(dialog_footer(vec![
+                setting_button(
+                    ui,
+                    "清空",
+                    true,
+                    cx.listener(|this, _, _, cx| this.history_clear(cx)),
+                ),
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(|this, _, window, cx| this.dismiss_entry_delete(window, cx)),
+                ),
+            ]));
+        return Some(modal_dialog(
+            ui,
+            "清空历史记录",
+            body,
+            dismiss_listener(cx, WorkspaceView::dismiss_entry_delete),
         ));
     }
     if workspace.server_save.is_some() {
@@ -12807,7 +13518,7 @@ fn render_active_dialog(
                 div()
                     .pt_2()
                     .text_color(ui.text_muted)
-                    .child("可取消后续操作；已经进入系统密钥环的写入无法撤回。"),
+                    .child("可取消后续操作；密钥写入无法撤回，重复保存以新值覆盖。"),
             )
             .child(dialog_footer(vec![setting_button(
                 ui,
@@ -13404,57 +14115,6 @@ fn totp_edit_modal(
     )
 }
 
-fn totp_preview_modal(
-    workspace: &WorkspaceView,
-    ui: &UiPalette,
-    name: String,
-    code: Option<String>,
-    generated_at: SystemTime,
-    period: u64,
-    cx: &mut Context<WorkspaceView>,
-) -> gpui::Div {
-    let error = workspace.totp_error.clone();
-    let remaining = totp_preview_remaining(generated_at, period);
-    let expired = code.is_some() && remaining == 0;
-    let ready = code.is_some() && !expired;
-    let body_line = match (code, expired) {
-        (None, _) => div()
-            .text_color(ui.text_secondary)
-            .child("正在从密钥环读取…"),
-        (Some(code), false) => div()
-            .text_color(ui.text)
-            .child(format!("{code}   {remaining}s 后轮换")),
-        (Some(_), true) => div()
-            .text_color(ui.danger)
-            .child("已过期，重新点击条目生成"),
-    };
-    let body = div()
-        .flex()
-        .flex_col()
-        .p_4()
-        .when_some(error, |body, error| {
-            body.child(dialog_error_line(ui, error))
-        })
-        .child(body_line)
-        .child(dialog_footer(vec![
-            setting_button(
-                ui,
-                "发送",
-                ready,
-                cx.listener(|this, _event, window, cx| {
-                    this.confirm_totp(window, cx);
-                }),
-            ),
-            setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_totp)),
-        ]));
-    modal_dialog(
-        ui,
-        format!("动态码 · {name}"),
-        body,
-        dismiss_listener(cx, WorkspaceView::dismiss_totp),
-    )
-}
-
 fn server_edit_modal(
     workspace: &WorkspaceView,
     ui: &UiPalette,
@@ -13993,41 +14653,46 @@ fn server_import_modal(
     )
 }
 /// 当前时间窗口的剩余秒数（条目行内的轮换提示，随 ticker 每秒刷新）。
-fn totp_window_remaining(period: u64) -> u64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    period - now % period
+/// 动态码显示分组：6 位 3-3、8 位 4-4（可读性；其余位数原样）。
+pub(crate) fn format_totp_code(code: &str) -> String {
+    match code.len() {
+        6 => format!("{} {}", &code[..3], &code[3..]),
+        8 => format!("{} {}", &code[..4], &code[4..]),
+        _ => code.to_string(),
+    }
 }
 
-/// 预览里该动态码距过期的秒数。
-fn totp_preview_remaining(generated_at: SystemTime, period: u64) -> u64 {
-    SystemTime::now()
-        .duration_since(generated_at)
-        .map(|elapsed| period.saturating_sub(elapsed.as_secs()))
-        .unwrap_or(0)
+/// 倒计时剩余比例 → 语义色档：>50% 主题强调、>25% 警告、其余危险红
+/// （30s 周期即 >15s / >7.5s / 红档，对齐「最后几秒变红」直觉）。
+pub(crate) fn totp_countdown_color(ratio: f32, ui: &UiPalette) -> Hsla {
+    if ratio > 0.5 {
+        ui.accent
+    } else if ratio > 0.25 {
+        ui.warning
+    } else {
+        ui.danger
+    }
 }
 
-/// 右面板「动态码」区：条目列表（编辑/预览走窗口级模态弹窗）。
-/// 条目行借用渲染 + 点击时查整条，不整表克隆 totp。
+/// 右面板「动态码」区：条目卡片直显动态码（点击复制，倒计时条分色）；
+/// 密钥缓存按需后台加载，不整表克隆 totp。
 fn render_totp_section(
     workspace: &mut WorkspaceView,
-    panel: gpui::Div,
+    mut panel: gpui::Div,
     ui: &UiPalette,
     cx: &mut Context<WorkspaceView>,
 ) -> gpui::Div {
-    let delete_confirm = workspace.totp_delete_confirm.clone();
+    let delete_dialog = workspace.totp_delete_dialog.clone();
     let error = workspace.totp_error.clone();
 
-    panel
+    panel = panel
         .child(setting_button(
             ui,
             "新建动态码",
             true,
             cx.listener(|this, _event, window, cx| this.edit_totp(None, window, cx)),
         ))
-        .child(panel_caption("密钥保存在系统密钥环中", ui))
+        .child(panel_caption("密钥存储于本机文件，免系统授权弹窗", ui))
         .when_some(error, |panel, error| {
             panel.child(div().text_color(ui.danger).child(error))
         })
@@ -14037,72 +14702,100 @@ fn render_totp_section(
                 "支持粘贴密钥或 otpauth 链接",
                 ui,
             ))
-        })
-        .children(workspace.settings.totp.iter().map(|entry| {
-            // 行内监听只持有名称（每帧唯一捕获），点击时再查整条
-            let name = entry.name.clone();
-            let remaining = totp_window_remaining(entry.period);
-            let pending_delete = delete_confirm.as_deref() == Some(entry.name.as_str());
-            entry_card(ui)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_1()
+        });
+    // 条目先克隆：循环体内要可变借用 workspace（缓存 ensure_loading +
+    // 后台加载派发），不能与 settings.totp 的迭代借用共存
+    let entries = workspace.settings.totp.clone();
+    panel.children(entries.iter().map(|entry| {
+        let name = entry.name.clone();
+        let pending_delete = delete_dialog.as_deref() == Some(entry.name.as_str());
+        // 密钥缓存：无记录即置 Loading 并派发后台加载（render 期可变写，
+        // 占位变体天然防重入）；加载完成回主线程落地
+        let spawned = workspace.totp_secrets.ensure_loading(&name);
+        if spawned {
+            workspace.spawn_totp_secret_load(name.clone(), cx);
+        }
+        let state = workspace.totp_secrets.states.get(&name);
+        // 状态 → 码/提示/倒计时（每帧按 counter 直算：HMAC-SHA1 小数据
+        // 微秒级，60fps × 条目数可忽略，免码缓存失效逻辑）
+        let (code_text, code_color, hint, ratio): (String, Hsla, Option<String>, f32) = match state
+        {
+            Some(TotpSecretState::Ready(secret)) => {
+                match generate_code(
+                    secret,
+                    &TotpConfig {
+                        algorithm: entry.algorithm,
+                        digits: entry.digits,
+                        period: entry.period,
+                    },
+                    SystemTime::now(),
+                ) {
+                    Ok(code) => {
+                        let remaining = code.valid_for.as_secs() as f32;
+                        let ratio = (remaining / entry.period as f32).clamp(0.0, 1.0);
+                        (format_totp_code(&code.code), ui.text, None, ratio)
+                    }
+                    Err(error) => (
+                        String::new(),
+                        ui.danger,
+                        Some(format!("生成失败: {error:#}")),
+                        0.0,
+                    ),
+                }
+            }
+            Some(TotpSecretState::Loading) => (
+                String::new(),
+                ui.text_muted,
+                Some("正在读取密钥环…".into()),
+                0.0,
+            ),
+            Some(TotpSecretState::Missing) | None => (
+                String::new(),
+                ui.danger,
+                Some("密钥环中没有该条目的密钥".into()),
+                0.0,
+            ),
+            Some(TotpSecretState::Failed(error)) => {
+                (String::new(), ui.danger, Some(error.clone()), 0.0)
+            }
+        };
+        let countdown = totp_countdown_color(ratio, ui);
+        entry_card(ui)
+            // 整卡可点 = 复制（码直显后主交互从「发到终端」改为「进剪贴板」）
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener({
+                    let name = name.clone();
+                    move |this, _event, _window, cx| this.copy_totp_code(&name, cx)
+                }),
+            )
+            // 行1（统一条目卡口径）：名称 + 剩余秒 + 全部操作图标钮右对齐。
+            // 各钮 stop_propagation 防触发整卡复制；删除为弹窗确认（确认中
+            // 图标转红）。
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(ui.text)
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        sidebar_icon_button(
+                            format!("totp-{name}-edit"),
+                            "icons/pen.svg",
+                            ui.accent,
+                            Some("totp-edit"),
+                            ui,
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener({
-                                let name = name.clone();
-                                move |this, _event, _window, cx| {
-                                    if let Some(entry) = this
-                                        .settings
-                                        .totp
-                                        .iter()
-                                        .find(|item| item.name == name)
-                                        .cloned()
-                                    {
-                                        this.open_totp(&entry, cx)
-                                    }
-                                }
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_color(ui.text)
-                                .child(entry.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(ui.text_muted)
-                                .child(format!("{remaining}s")),
-                        ),
-                )
-                .when_some(entry.shortcut.clone(), |card, shortcut| {
-                    card.child(
-                        div()
-                            .pt_1()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(ui.text_muted)
-                            .child(shortcut),
-                    )
-                })
-                .child(
-                    div()
-                        .pt_1()
-                        .flex()
-                        .gap_1()
-                        // 行级重复 label：id 按条目名拼唯一（见 setting_button_keyed）
-                        .child(setting_button_keyed(
-                            ui,
-                            format!("totp-{name}-edit"),
-                            "编辑",
-                            false,
                             cx.listener({
                                 let name = name.clone();
                                 move |this, _event, window, cx| {
@@ -14117,28 +14810,121 @@ fn render_totp_section(
                                     }
                                 }
                             }),
-                        ))
-                        .child(setting_button_keyed(
-                            ui,
+                        ),
+                    )
+                    .child(
+                        sidebar_icon_button(
                             format!("totp-{name}-delete"),
-                            if pending_delete {
-                                "确认删除"
-                            } else {
-                                "删除"
-                            },
-                            pending_delete,
-                            cx.listener(move |this, _event, _window, cx| {
-                                this.delete_totp(&name, cx)
+                            "icons/trash.svg",
+                            if pending_delete { ui.danger } else { ui.accent },
+                            Some("totp-delete"),
+                            ui,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let name = name.clone();
+                                move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_delete_totp_dialog(&name, cx)
+                                }
                             }),
-                        )),
+                        ),
+                    )
+                    .child(
+                        sidebar_icon_button(
+                            format!("totp-{name}-send"),
+                            "icons/upload.svg",
+                            ui.accent,
+                            Some("totp-send"),
+                            ui,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let name = name.clone();
+                                move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.send_totp_code(&name, window, cx);
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        sidebar_icon_button(
+                            format!("totp-{name}-copy"),
+                            "icons/copy.svg",
+                            ui.accent,
+                            Some("totp-copy"),
+                            ui,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let name = name.clone();
+                                move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.copy_totp_code(&name, cx);
+                                }
+                            }),
+                        ),
+                    ),
+            )
+            // 行2：动态码大字（3-3 分组）+ 剩余秒靠右（颜色随倒计时同步）
+            .child(if hint.is_none() {
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(code_color)
+                            .child(code_text),
+                    )
+                    .child(
+                        div()
+                            .ml_auto()
+                            .text_size(px(11.0))
+                            .text_color(countdown)
+                            .child(format!("{}s", (ratio * entry.period as f32).ceil() as u64)),
+                    )
+            } else {
+                div()
+                    .pt_1()
+                    .text_size(px(11.0))
+                    .text_color(code_color)
+                    .child(hint.clone().unwrap_or_default())
+            })
+            // 行3：倒计时条（Ready 才画；分色随剩余比例收窄变红）。
+            // 与上方码行的间距用外距——padding 会吃掉 4px 容器的内容高度
+            // （border-box），内条 h_full 变 0，整条只剩底槽看不见
+            .when(hint.is_none(), |card| {
+                card.child(
+                    div()
+                        .mt_1()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_sm()
+                        .bg(ui.hover_bg)
+                        .overflow_hidden()
+                        .child(div().h_full().rounded_sm().bg(countdown).w(relative(ratio))),
                 )
-        }))
+            })
+            .when_some(entry.shortcut.clone(), |card, shortcut| {
+                card.child(
+                    div()
+                        .pt_1()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(ui.text_muted)
+                        .child(shortcut),
+                )
+            })
+    }))
 }
 
-/// 右面板「服务器」区：条目列表（编辑/连接凭据走窗口级模态弹窗）。
-/// 有分组时按组折叠展示（组名升序、未分组殿后）；纯未分组时与旧版平铺外观一致。
-/// 条目行借用渲染（不整表克隆 servers）；分组每帧从借用数据即时重建，
-/// 保证外部直改 settings（含测试注入）也零陈旧。
 /// 工作流步骤草稿值 → WorkflowStep（保存读回的纯映射）。
 pub(crate) fn workflow_step_from_values(
     kind: WorkflowDraftKind,
@@ -14208,7 +14994,7 @@ fn render_workflow_section(
                 .gap_1()
                 .child(div().flex_1().min_w(px(0.0)).child(setting_button(
                     ui,
-                    "+ 新建工作流",
+                    "新建工作流",
                     true,
                     cx.listener(|this, _event, window, cx| this.edit_workflow(None, window, cx)),
                 ))),
@@ -14263,21 +15049,26 @@ fn workflow_entry_row(
                         .text_color(ui.text)
                         .child(workflow.name.clone()),
                 )
-                .child(ui_button(
-                    format!("workflow-run-{}", workflow.name),
-                    "运行",
-                    ButtonKind::Primary,
-                    ui,
-                    false,
-                    cx.listener({
-                        let name = workflow.name.clone();
-                        move |this, _event, _window, cx| this.run_workflow(&name, cx)
-                    }),
-                ))
+                .child(
+                    sidebar_icon_button(
+                        format!("workflow-run-{}", workflow.name),
+                        "icons/play.svg",
+                        ui.accent,
+                        Some("workflow-run"),
+                        ui,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let name = workflow.name.clone();
+                            move |this, _event, _window, cx| this.run_workflow(&name, cx)
+                        }),
+                    ),
+                )
                 .child(
                     sidebar_icon_button(
                         format!("workflow-edit-{}", workflow.name),
-                        "icons/settings.svg",
+                        "icons/pen.svg",
                         ui.text_secondary,
                         Some("workflow-edit"),
                         ui,
@@ -14300,39 +15091,29 @@ fn workflow_entry_row(
                         }),
                     ),
                 )
-                .child(if pending_delete {
-                    ui_button(
-                        format!("workflow-delete-confirm-{}", workflow.name),
-                        "确认删除",
-                        ButtonKind::Secondary,
-                        ui,
-                        false,
-                        cx.listener({
-                            let name = workflow.name.clone();
-                            move |this, _event, _window, cx| {
-                                this.workflow_delete_confirm = None;
-                                this.settings.remove_workflow(&name);
-                                let _ = this.persist_settings();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                } else {
-                    ui_button(
+                .child(
+                    sidebar_icon_button(
                         format!("workflow-delete-{}", workflow.name),
-                        "删除",
-                        ButtonKind::Secondary,
+                        "icons/trash.svg",
+                        if pending_delete { ui.danger } else { ui.accent },
+                        Some("workflow-delete"),
                         ui,
-                        false,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
                         cx.listener({
                             let name = workflow.name.clone();
                             move |this, _event, _window, cx| {
-                                this.workflow_delete_confirm = Some(name.clone());
-                                cx.notify();
+                                // 首击置 confirm（弹确认弹窗）；执行统一走
+                                // 弹窗「删除」钮的 delete_workflow_confirmed
+                                if this.workflow_delete_confirm.as_deref() != Some(name.as_str()) {
+                                    this.workflow_delete_confirm = Some(name.clone());
+                                    cx.notify();
+                                }
                             }
                         }),
-                    )
-                }),
+                    ),
+                ),
         )
         .child(
             div()
@@ -14632,7 +15413,6 @@ fn render_server_section(
     ui: &UiPalette,
     cx: &mut Context<WorkspaceView>,
 ) -> gpui::Div {
-    let delete_confirm = workspace.server_delete_confirm.clone();
     let collapsed = workspace.server_groups_collapsed.clone();
     let disband_confirm = workspace.server_group_confirm.clone();
 
@@ -14649,7 +15429,7 @@ fn render_server_section(
                         .min_w(px(0.0))
                         .child(setting_button(
                             ui,
-                            "+ 新建",
+                            "新建服务器",
                             true,
                             cx.listener(|this, _event, window, cx| {
                                 this.edit_server(None, window, cx)
@@ -14673,7 +15453,10 @@ fn render_server_section(
                         )),
                 ),
         )
-        .child(panel_caption("凭据保存在系统密钥环中", ui))
+        .child(panel_caption(
+            "凭据存储于本机文件（免系统授权弹窗；旧版自动迁移）",
+            ui,
+        ))
         .when(workspace.settings.servers.is_empty(), |panel| {
             panel.child(sidebar_empty(
                 "还没有服务器",
@@ -14694,13 +15477,7 @@ fn render_server_section(
                     .into_iter()
                     .map(|index| {
                         let entry = &workspace.settings.servers[index];
-                        server_entry_row(
-                            entry,
-                            delete_confirm.as_deref() == Some(entry.name.as_str()),
-                            server_tunnel_chip(&workspace.panes, entry),
-                            ui,
-                            cx,
-                        )
+                        server_entry_row(entry, server_tunnel_chip(&workspace.panes, entry), ui, cx)
                     })
                     .collect::<Vec<_>>()
             } else {
@@ -14722,7 +15499,6 @@ fn render_server_section(
                                 let entry = &workspace.settings.servers[index];
                                 server_entry_row(
                                     entry,
-                                    delete_confirm.as_deref() == Some(entry.name.as_str()),
                                     server_tunnel_chip(&workspace.panes, entry),
                                     ui,
                                     cx,
@@ -14900,7 +15676,6 @@ fn server_group_header(
 /// `tunnel_chip` 为 Some 时第一行附隧道状态 chip（活跃绿 / 异常·断开红）。
 fn server_entry_row(
     entry: &ServerEntry,
-    pending_delete: bool,
     tunnel_chip: Option<TunnelChip>,
     ui: &UiPalette,
     cx: &mut Context<WorkspaceView>,
@@ -14953,22 +15728,27 @@ fn server_entry_row(
                             .child(label),
                     )
                 })
-                // 连接=主操作（选中态实心 accent）；分屏/文件=图标钮（三连
+                // 三连图标钮（连接=plug 插头 / 分屏=split-h / 文件=folder）：
                 // 文本钮会把 240px 面板里的名称挤成两三个字符，图标省下的
-                // 宽度还给名称）。分屏=在当前焦点窗格旁打开远程会话（不建
-                // 新标签），split-h 与快捷键分屏语义一致；文件=columns-2
-                // 呼应 SFTP 双栏面板。
-                .child(ui_button(
-                    format!("server-connect-{}", entry.name),
-                    "连接",
-                    ButtonKind::Primary,
-                    ui,
-                    false,
-                    cx.listener({
-                        let name = entry.name.clone();
-                        move |this, _event, _window, cx| this.connect_server(&name, cx)
-                    }),
-                ))
+                // 宽度还给名称。分屏=在当前焦点窗格旁打开远程会话（不建新
+                // 标签），split-h 与快捷键分屏语义一致；folder 呼应 SFTP
+                // 双栏面板（columns-2 与 split-h 图形近似曾致混淆）。
+                .child(
+                    sidebar_icon_button(
+                        format!("server-connect-{}", entry.name),
+                        "icons/plug.svg",
+                        ui.accent,
+                        Some("server-connect"),
+                        ui,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let name = entry.name.clone();
+                            move |this, _event, _window, cx| this.connect_server(&name, cx)
+                        }),
+                    ),
+                )
                 .child(
                     sidebar_icon_button(
                         format!("server-split-{}", entry.name),
@@ -14990,7 +15770,7 @@ fn server_entry_row(
                 .child(
                     sidebar_icon_button(
                         format!("server-sftp-{}", entry.name),
-                        "icons/columns-2.svg",
+                        "icons/folder.svg",
                         ui.accent,
                         Some("server-sftp"),
                         ui,
@@ -15000,6 +15780,53 @@ fn server_entry_row(
                         cx.listener({
                             let name = entry.name.clone();
                             move |this, _event, _window, cx| this.open_sftp_panel(&name, cx)
+                        }),
+                    ),
+                )
+                .child(
+                    sidebar_icon_button(
+                        format!("server-edit-{}", entry.name),
+                        "icons/pen.svg",
+                        ui.accent,
+                        Some("server-edit"),
+                        ui,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            // 每帧只持有名称：点击时再查整条，避免逐帧克隆
+                            let name = entry.name.clone();
+                            move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(entry) = this
+                                    .settings
+                                    .servers
+                                    .iter()
+                                    .find(|item| item.name == name)
+                                    .cloned()
+                                {
+                                    this.edit_server(Some(&entry), window, cx)
+                                }
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    sidebar_icon_button(
+                        format!("server-delete-{}", entry.name),
+                        "icons/trash.svg",
+                        ui.danger,
+                        Some("server-delete"),
+                        ui,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let name = entry.name.clone();
+                            move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.delete_server(&name, cx)
+                            }
                         }),
                     ),
                 ),
@@ -15044,68 +15871,6 @@ fn server_entry_row(
                             .bg(ui.card_bg)
                             .child(shortcut.to_string()),
                     )
-                })
-                .child(div().flex_1().min_w(px(0.0)))
-                .child(
-                    sidebar_icon_button(
-                        format!("server-edit-{}", entry.name),
-                        "icons/pen.svg",
-                        ui.accent,
-                        Some("server-edit"),
-                        ui,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener({
-                            // 每帧只持有名称：点击时再查整条，避免逐帧克隆
-                            let name = entry.name.clone();
-                            move |this, _event, window, cx| {
-                                if let Some(entry) = this
-                                    .settings
-                                    .servers
-                                    .iter()
-                                    .find(|item| item.name == name)
-                                    .cloned()
-                                {
-                                    this.edit_server(Some(&entry), window, cx)
-                                }
-                            }
-                        }),
-                    ),
-                )
-                .child(if pending_delete {
-                    div()
-                        .debug_selector(|| "server-delete".into())
-                        .px_1()
-                        .h(px(22.0))
-                        .flex()
-                        .items_center()
-                        .rounded_sm()
-                        .text_size(px(11.0))
-                        .text_color(ui.danger)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener({
-                                let name = entry.name.clone();
-                                move |this, _event, _window, cx| this.delete_server(&name, cx)
-                            }),
-                        )
-                        .child("确认删除")
-                } else {
-                    sidebar_icon_button(
-                        format!("server-delete-{}", entry.name),
-                        "icons/trash.svg",
-                        ui.danger,
-                        Some("server-delete"),
-                        ui,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener({
-                            let name = entry.name.clone();
-                            move |this, _event, _window, cx| this.delete_server(&name, cx)
-                        }),
-                    )
                 }),
         )
 }
@@ -15128,6 +15893,43 @@ fn sidebar_shortcut_chip(text: &str, ui: &UiPalette) -> gpui::Div {
 /// 唯一 group hover），仅尺寸缩小到 22×22 / 12px 适配行内密度。
 /// `id` 为动态字符串：列表循环内须带条目名（如 `format!("server-edit-{name}")`），
 /// group 名是窗口级全局解析，静态同名会让非末条目的 hover 失效。
+/// 侧栏拖宽分隔手柄：6px 命中区，底色与相邻面板一致（视觉上是面板的
+/// 延伸，不割裂）；中央 2px 分隔线承担原 border 职责，悬停/拖拽中变
+/// accent 提示可拖。
+fn panel_resize_handle(
+    side: PanelResizeSide,
+    bg: gpui::Hsla,
+    active: bool,
+    ui: &UiPalette,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let id: gpui::SharedString = match side {
+        PanelResizeSide::Left => "panel-resize-left".into(),
+        PanelResizeSide::Right => "panel-resize-right".into(),
+    };
+    let group_id = id.clone();
+    div()
+        .id(id)
+        .group(group_id.clone())
+        .w(px(6.0))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(bg)
+        .cursor(gpui::CursorStyle::ResizeLeftRight)
+        .hover(move |style| style.bg(bg))
+        .on_mouse_down(MouseButton::Left, on_down)
+        .child(
+            div()
+                .w(px(2.0))
+                .h_full()
+                .bg(if active { ui.accent } else { ui.divider })
+                .group_hover(group_id, move |style| style.bg(ui.accent)),
+        )
+}
+
 fn sidebar_icon_button(
     id: impl Into<gpui::SharedString>,
     icon: &'static str,
@@ -15707,6 +16509,7 @@ fn create_local_terminal(
     history_tx: flume::Sender<HistoryCapture>,
     flow_tap: FlowTapRegistry,
     audit_hub: &crate::audit::AuditHub,
+    live_keys: LiveBuiltinKeys,
     cols: usize,
     rows: usize,
     shell: String,
@@ -15751,6 +16554,7 @@ fn create_local_terminal(
         history_tx,
         flow_tap,
         UiPalette::from_theme(&theme.colors),
+        live_keys,
         cx,
     );
     (terminal, session_control, audit, transfer_rx)
@@ -15901,6 +16705,7 @@ fn create_terminal_view(
     history_tx: flume::Sender<HistoryCapture>,
     flow_tap: FlowTapRegistry,
     initial_palette: UiPalette,
+    live_keys: LiveBuiltinKeys,
     cx: &mut Context<WorkspaceView>,
 ) -> Entity<TerminalView> {
     // A0 初始下发：构建后立即注入当前主题色板（非 TN 主题下首帧即正确）。
@@ -15908,21 +16713,12 @@ fn create_terminal_view(
     // 此处 upgrade+read 工作区实体会 panic（实体已在 update 中）。
     cx.new(|cx| {
         let shortcut_tx = shortcut_tx.clone();
+        let keys = live_keys.clone();
         let mut view = TerminalView::new(session, config, cx)
             .with_key_handler(move |event| {
-                let shortcut = if keystroke_matches_shortcut(event, "ctrl+j") {
-                    Some(WorkspaceShortcut::Split(SplitDirection::Horizontal))
-                } else if keystroke_matches_shortcut(event, "ctrl+k") {
-                    Some(WorkspaceShortcut::Split(SplitDirection::Vertical))
-                } else if keystroke_matches_shortcut(event, "ctrl+shift+[") {
-                    Some(WorkspaceShortcut::FocusPrevious)
-                } else if keystroke_matches_shortcut(event, "ctrl+shift+]") {
-                    Some(WorkspaceShortcut::FocusNext)
-                } else if keystroke_matches_shortcut(event, "ctrl+shift+b") {
-                    Some(WorkspaceShortcut::ToggleBroadcast)
-                } else {
-                    None
-                };
+                // 内置键走 live 快照（改绑保存/热加载时同步），与 workspace
+                // capture 主链的 effective 口径一致
+                let shortcut = keys.shortcut_for(event);
                 if let Some(shortcut) = shortcut {
                     let _ = shortcut_tx.send((id, shortcut));
                     true
@@ -16459,12 +17255,19 @@ mod exit_regression_tests {
         );
         let edit = cx.debug_bounds("server-edit").expect("编辑按钮应可见");
         let delete = cx.debug_bounds("server-delete").expect("删除按钮应可见");
+        let connect = cx.debug_bounds("server-connect").expect("连接按钮应可见");
         // 键帽（带内边距）与 22px 图标钮高度不同：一行内的判定用垂直中心而非顶边
         let same_row = |a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>| {
             (a.center().y - b.center().y).abs() < gpui::px(2.0)
         };
-        assert!(same_row(shortcut, edit), "次要操作应在同一行");
+        // 统一条目卡口径：全部操作图标钮在名称行（行1），shortcut 键帽在
+        // 地址行之后
+        assert!(same_row(connect, edit), "连接与编辑应在名称行同一行");
         assert!(same_row(edit, delete), "编辑和删除应在同一行");
+        assert!(
+            shortcut.top() >= edit.bottom(),
+            "shortcut 键帽应在操作钮行之下"
+        );
         workspace.read_with(cx, |view, _| {
             for pane in &view.panes {
                 pane.session.close();
@@ -16888,7 +17691,7 @@ mod exit_regression_tests {
         // 面板内部（头部空白区：横取面板中线避开左徽章/右图钉，纵取头部 52px 内）：
         // 悬浮面板 occlude 遮住下层窗格监听，不得触发自动隐藏
         let inside_panel = gpui::point(
-            gpui::px(900.0 - super::PANEL_WIDTH / 2.0),
+            gpui::px(900.0 - 240.0 / 2.0),
             gpui::px(super::TITLEBAR_HEIGHT + 26.0),
         );
         cx.simulate_mouse_down(
@@ -20372,8 +21175,66 @@ mod ssh_split_tests {
 /// = 审计 tap 内层 + 传输拦截外层，装饰器转发链路一并被测）。
 #[cfg(test)]
 mod close_confirm_tests {
-    use super::{CloseScope, LayoutNode, PaneId, TabId, TabStatus, WorkspaceTab, WorkspaceView};
+    use super::{
+        BuiltinAction, CloseScope, LayoutNode, PaneId, TabId, TabStatus, WorkspaceTab,
+        WorkspaceView,
+    };
     use gpui::TestAppContext;
+
+    /// Ctrl+W 快捷键路径空闲 shell 也弹确认（force 口径，误触防线）：
+    /// entries 为空（弹窗走通用文案）；指针路径（×/右键）空闲直接关闭不弹。
+    #[gpui::test]
+    fn shortcut_close_confirms_even_when_idle(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let (_tab_id, pane_id, _killed) = workspace.update_in(cx, |view, window, cx| {
+            inject_running_tab(view, window, cx, None)
+        });
+        workspace.update_in(cx, |view, window, cx| {
+            view.request_close_pane(pane_id, true, window, cx);
+            let state = view
+                .close_confirm
+                .as_ref()
+                .expect("空闲 shell 快捷键关闭也应弹确认");
+            assert_eq!(state.scope, CloseScope::Pane(pane_id));
+            assert!(state.entries.is_empty(), "空闲 shell 无运行中条目");
+            view.cancel_close(window, cx);
+            assert!(view.close_confirm.is_none());
+        });
+        workspace.update_in(cx, |view, window, cx| {
+            view.request_close_pane(pane_id, false, window, cx);
+            assert!(view.close_confirm.is_none(), "指针路径空闲直接关闭不弹确认");
+        });
+        close_sessions(&workspace, cx);
+    }
+
+    /// 内置动作改绑：settings 覆盖后 effective 键跟着变，未覆盖动作回默认。
+    #[gpui::test]
+    fn builtin_shortcut_override_changes_effective_key(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        assert_eq!(
+            workspace.read_with(cx, |view, _| view
+                .effective_builtin_shortcut(BuiltinAction::Search)),
+            "ctrl+shift+f",
+            "未覆盖用默认键"
+        );
+        workspace.update(cx, |view, _| {
+            view.settings.shortcuts.search = Some("ctrl+shift+g".into());
+        });
+        assert_eq!(
+            workspace.read_with(cx, |view, _| view
+                .effective_builtin_shortcut(BuiltinAction::Search)),
+            "ctrl+shift+g",
+            "覆盖后生效键跟着变"
+        );
+        assert_eq!(
+            workspace.read_with(cx, |view, _| view
+                .effective_builtin_shortcut(BuiltinAction::NewTab)),
+            "ctrl+t",
+            "未覆盖动作不受影响"
+        );
+    }
     use laterterm_core::{
         BackendKind, ProcessSnapshot, RunningProcess, SessionStreams, TerminalSession,
     };
@@ -21610,8 +22471,9 @@ mod history_tests {
             original,
             "确认前文件不动"
         );
-        let second_click = visible(cx, "history-clear-button").center();
-        cx.simulate_click(second_click, Modifiers::none());
+        // 第二击走确认弹窗的「清空」钮（modal 覆盖下原按钮不可点，直呼同
+        // 一函数模拟钮行为）
+        workspace.update(cx, |view, cx| view.history_clear(cx));
         cx.run_until_parked();
         workspace.read_with(cx, |view, _| {
             assert!(!view.history_clear_confirm, "清空后退出确认态");
@@ -21662,8 +22524,8 @@ mod history_tests {
         let first_click = visible(cx, "history-clear-button").center();
         cx.simulate_click(first_click, Modifiers::none());
         cx.run_until_parked();
-        let second_click = visible(cx, "history-clear-button").center();
-        cx.simulate_click(second_click, Modifiers::none());
+        // 第二击走确认弹窗的「清空」钮（同上，直呼同一函数）
+        workspace.update(cx, |view, cx| view.history_clear(cx));
         cx.run_until_parked();
         workspace.read_with(cx, |view, _| {
             assert!(!view.history_clear_confirm, "清空后退出确认态");

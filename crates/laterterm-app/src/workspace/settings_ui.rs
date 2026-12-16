@@ -1216,6 +1216,27 @@ fn history_card(workspace: &WorkspaceView, ui: &UiPalette, cx: &mut Context<Work
             )
             .debug_selector(|| "history-record-switch".into()),
         ))
+        .child(setting_row(
+            ui,
+            "执行时自动回车",
+            value_chip(ui, "默认开"),
+            toggle_controls(
+                ui,
+                cx,
+                "历史执行自动回车",
+                ("开", true),
+                ("关", false),
+                workspace.settings.appearance.history_auto_execute,
+                |s: &mut Appearance, value| s.history_auto_execute = value,
+            )
+            .debug_selector(|| "history-auto-execute-switch".into()),
+        ))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(ui.text_muted)
+                .child("关：历史「执行」只把命令敲入窗格，回车时机由你掌握"),
+        )
         .child(
             div()
                 .text_size(px(11.0))
@@ -2153,12 +2174,48 @@ fn settings_shortcuts_body(
         );
     }
     body.push(group_title(ui, "内置"));
-    for binding in cache
-        .bindings
-        .iter()
-        .filter(|binding| matches!(binding.owner, BindingOwner::Builtin))
-    {
-        body.push(row(binding));
+    for binding in cache.bindings.iter().filter(|binding| {
+        matches!(
+            binding.owner,
+            BindingOwner::Builtin | BindingOwner::BuiltinAction(_)
+        )
+    }) {
+        // 可改绑内置动作：行卡片带「编辑快捷键」钮（面板组同款录制弹窗）；
+        // 固定项（方向导航/搜索模态开关/粘贴键）保持纯展示。
+        if let BindingOwner::BuiltinAction(action) = binding.owner {
+            let conflicted = cache
+                .counts
+                .get(binding.normalized.as_str())
+                .copied()
+                .unwrap_or(1)
+                > 1;
+            body.push(
+                setting_card(ui)
+                    .child(shortcut_row(
+                        ui,
+                        &mono,
+                        &binding.label,
+                        &binding.normalized,
+                        conflicted,
+                    ))
+                    .child(setting_button_keyed(
+                        ui,
+                        format!("shortcut-builtin-{:?}-edit", action),
+                        "编辑快捷键",
+                        false,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.edit_panel_shortcut(
+                                BindingOwner::BuiltinAction(action),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )),
+            );
+        } else {
+            body.push(row(binding));
+        }
     }
     body.push(group_title(ui, "面板"));
     // 归一化读缓存（下标与 panel_normalized 对位），不再每帧 normalize。

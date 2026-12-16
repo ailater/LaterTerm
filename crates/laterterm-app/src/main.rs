@@ -1,3 +1,7 @@
+// 发布版声明为 GUI 子系统：Windows 启动不再带出 conhost 控制台窗口
+// （zip/msi 的 exe 都是它本身，双击即开终端）；调试版保留 console 便于
+// 看 eprintln 日志。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! LaterTerm — 跨平台 GPU 终端。
 
 mod audit;

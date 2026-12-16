@@ -24,12 +24,12 @@ use laterterm_ui::{ButtonKind, UiPalette, ui_button};
 use regex::Regex;
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use super::TabStatus;
 use super::WorkspaceView;
 use super::panel_caption;
 use super::settings_ui::setting_button_keyed;
 use super::sidebar_empty;
 use super::unix_time_secs;
+use super::{TabStatus, sidebar_icon_button};
 
 /// 打码后的占位（替换命中片段的「值」；键名保留）。
 const MASK_PLACEHOLDER: &str = "••••";
@@ -254,8 +254,6 @@ pub(super) fn history_section(
     let ui = *ui;
     let has_selection = !selection.is_empty();
     let selected_count = selection.len();
-    let delete_confirm = workspace.history_delete_confirm;
-    let clear_confirm = workspace.history_clear_confirm;
     let table_empty = workspace.history.is_empty();
 
     // 列表区：空表/无匹配两种空态文案；否则虚拟化列表（行等高 44px）。
@@ -348,56 +346,56 @@ pub(super) fn history_section(
                 .gap_1()
                 .pt_1()
                 .child(
-                    ui_button(
+                    sidebar_icon_button(
                         "history-fill",
-                        "填入",
-                        ButtonKind::Secondary,
+                        "icons/pen.svg",
+                        ui.accent,
+                        Some("history-fill"),
                         &ui,
-                        !has_selection,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
                         cx.listener(|this, _event, window, cx| this.history_fill(window, cx)),
-                    )
-                    .flex_1()
-                    .min_w(px(0.0)),
+                    ),
                 )
                 .child(
-                    ui_button(
+                    sidebar_icon_button(
                         "history-run",
-                        "执行",
-                        ButtonKind::Secondary,
+                        "icons/play.svg",
+                        ui.accent,
+                        Some("history-run"),
                         &ui,
-                        !has_selection,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
                         cx.listener(|this, _event, window, cx| this.history_run(window, cx)),
-                    )
-                    .flex_1()
-                    .min_w(px(0.0)),
+                    ),
                 )
                 .child(
-                    ui_button(
+                    sidebar_icon_button(
                         "history-copy",
-                        "复制",
-                        ButtonKind::Secondary,
+                        "icons/copy.svg",
+                        ui.accent,
+                        Some("history-copy"),
                         &ui,
-                        !has_selection,
-                        cx.listener(|this, _event, _window, cx| this.history_copy(cx)),
                     )
-                    .flex_1()
-                    .min_w(px(0.0)),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.history_copy(cx)),
+                    ),
                 )
                 .child(
-                    ui_button(
+                    sidebar_icon_button(
                         "history-delete",
-                        if delete_confirm {
-                            "确认删除"
-                        } else {
-                            "删除"
-                        },
-                        ButtonKind::Secondary,
+                        "icons/trash.svg",
+                        ui.danger,
+                        Some("history-delete"),
                         &ui,
-                        !has_selection,
-                        cx.listener(|this, _event, _window, cx| this.history_delete(cx)),
                     )
-                    .flex_1()
-                    .min_w(px(0.0)),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.history_delete(cx)),
+                    ),
                 ),
         )
         // 动作行 B：主操作占满一行，清空随后
@@ -423,11 +421,7 @@ pub(super) fn history_section(
                 )
                 .child(ui_button(
                     "history-clear",
-                    if clear_confirm {
-                        "确认清空"
-                    } else {
-                        "清空"
-                    },
+                    "清空",
                     ButtonKind::Secondary,
                     &ui,
                     false,
@@ -625,7 +619,10 @@ impl WorkspaceView {
                 return;
             }
         };
-        self.send_command_to_pane(pane_id, text, window, cx);
+        // 历史「执行」：默认发送整行并回车执行；设置关闭自动回车时只敲入
+        // 命令（回车交给用户——长命令先目检再提交）
+        let submit = self.settings.appearance.history_auto_execute;
+        self.send_command_to_pane(pane_id, text, submit, window, cx);
     }
 
     /// 复制全部选中（按选择顺序、换行连接）写剪贴板。None = 无选中。

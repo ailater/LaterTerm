@@ -39,8 +39,16 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/svg/columns-2.svg"),
     ),
     (
+        "icons/copy.svg",
+        include_bytes!("../../../assets/icons/svg/copy.svg"),
+    ),
+    (
         "icons/download.svg",
         include_bytes!("../../../assets/icons/svg/download.svg"),
+    ),
+    (
+        "icons/folder.svg",
+        include_bytes!("../../../assets/icons/svg/folder.svg"),
     ),
     (
         "icons/maximize-2.svg",
@@ -63,8 +71,16 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/svg/panel-right.svg"),
     ),
     (
+        "icons/plug.svg",
+        include_bytes!("../../../assets/icons/svg/plug.svg"),
+    ),
+    (
         "icons/pen.svg",
         include_bytes!("../../../assets/icons/svg/pen.svg"),
+    ),
+    (
+        "icons/play.svg",
+        include_bytes!("../../../assets/icons/svg/play.svg"),
     ),
     (
         "icons/pin.svg",
