@@ -43,6 +43,13 @@ base64.workspace = true
 # 合并回退底稿（本地 settings.toml 缺失时序列化默认设置）：workspace 已声明
 # （laterterm-config 同链），零新增 crate。
 toml.workspace = true
+# TOTP 二维码识别/回显：arboard 读剪贴板图片（跨平台含 X11/Wayland，termview
+# 已同链）；rqrr 解码、qrcodegen 生成、image 0.25 编 PNG（gpui 传递依赖同版，
+# 零新增编译单元）。版本口径见 workspace Cargo.toml 注记。
+arboard.workspace = true
+rqrr.workspace = true
+qrcodegen.workspace = true
+image.workspace = true
 
 # Quake 全局热键（portal worker）仅 Linux：ashpd feature 并集由 workspace 声明补齐
 # （default-features=false + async-std，与 gpui 一致），async-io 供独立线程 block_on。
@@ -50,6 +57,11 @@ toml.workspace = true
 ashpd.workspace = true
 async-io.workspace = true
 futures-lite.workspace = true
+
+# 「扫屏幕二维码」（macOS）：CGDisplay::image + CGBitmapContext 读回 RGBA 喂
+# rqrr。版本对齐 gpui 的 core-graphics 0.23（lock 已有，零新增编译单元）。
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.23"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

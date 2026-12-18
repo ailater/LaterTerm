@@ -20,6 +20,7 @@ mod server_connection;
 mod sftp_panel;
 mod shortcut_recorder;
 mod ssh_command;
+mod totp_qr;
 mod update_check;
 mod webdav_sync;
 mod workspace;

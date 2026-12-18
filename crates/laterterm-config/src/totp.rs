@@ -202,10 +202,28 @@ pub fn generate_code(secret: &str, config: &TotpConfig, at: SystemTime) -> Resul
         .duration_since(UNIX_EPOCH)
         .map_err(|_| anyhow::anyhow!("系统时间早于 Unix 纪元，无法生成动态码"))?;
     let counter = elapsed.as_secs() / config.period;
-    let valid_for = Duration::from_secs(config.period - elapsed.as_secs() % config.period);
+    // 剩余有效期保留亚秒精度：UI 倒计时条按它线性收缩（整秒精度会让进度条
+    // 一秒一跳）；对齐到整秒边界的时刻（如测试 at(59)）结果与整秒版一致。
+    let period_nanos = config.period as u128 * 1_000_000_000;
+    let valid_for = Duration::from_nanos((period_nanos - elapsed.as_nanos() % period_nanos) as u64);
     let digest = hmac_digest(&decode_base32(&normalized), counter, config.algorithm);
     let code = dynamic_truncate(&digest, config.digits);
     Ok(TotpCode { code, valid_for })
+}
+
+/// 当前时刻在周期内的剩余比例（亚秒精度）。与 [`generate_code`] 的
+/// `valid_for` 同式（1 − elapsed%period/period），但返回 f32、专为 UI 倒计时
+/// 条在动画帧里直接按钟重算——条宽逐帧连续，不依赖整秒或固定节拍。
+pub fn remaining_ratio(period: u64, at: SystemTime) -> f32 {
+    let Ok(elapsed) = at.duration_since(UNIX_EPOCH) else {
+        return 0.0;
+    };
+    let period_nanos = period as u128 * 1_000_000_000;
+    if period_nanos == 0 {
+        return 0.0;
+    }
+    let phase = (elapsed.as_nanos() % period_nanos) as f32;
+    (1.0 - phase / period_nanos as f32).clamp(0.0, 1.0)
 }
 
 fn hmac_digest(secret: &[u8], counter: u64, algorithm: TotpAlgorithm) -> Vec<u8> {
@@ -347,6 +365,45 @@ mod tests {
 
     fn at(seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    /// 剩余有效期保留亚秒精度：59.5s 处（周期 30）应剩 0.5s，UI 倒计时条
+    /// 据此线性收缩；对齐整秒的断言见 six_digit_code_is_prefix_of_eight_digit。
+    #[test]
+    fn valid_for_keeps_subsecond_precision() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let config = TotpConfig::default();
+        let mid = UNIX_EPOCH + Duration::from_millis(59_500);
+        assert_eq!(
+            generate_code(secret, &config, mid).unwrap().valid_for,
+            Duration::from_millis(500)
+        );
+        // 周期边界（elapsed % period == 0）= 整段周期
+        assert_eq!(
+            generate_code(secret, &config, at(60)).unwrap().valid_for,
+            Duration::from_secs(30)
+        );
+    }
+
+    /// remaining_ratio 与 valid_for 同式：59.5s 处 = 0.5/30；周期边界 = 1.0；
+    /// 早于纪元 = 0.0（UI 直接消费，不许出 NaN/负值）。
+    #[test]
+    fn remaining_ratio_matches_valid_for() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let config = TotpConfig::default();
+        let mid = UNIX_EPOCH + Duration::from_millis(59_500);
+        let ratio = remaining_ratio(30, mid);
+        assert!((ratio - 0.5 / 30.0).abs() < 1e-6, "got {ratio}");
+        let code = generate_code(secret, &config, mid).unwrap();
+        assert!(
+            (ratio - code.valid_for.as_secs_f32() / 30.0).abs() < 1e-6,
+            "与 generate_code 的 valid_for 同式"
+        );
+        assert_eq!(remaining_ratio(30, at(60)), 1.0);
+        assert_eq!(
+            remaining_ratio(30, UNIX_EPOCH - Duration::from_secs(1)),
+            0.0
+        );
     }
 
     #[test]

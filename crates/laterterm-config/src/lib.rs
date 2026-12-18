@@ -34,7 +34,9 @@ pub use servers::{
 // WebDAV 同步元数据类型最常用，随手 re-export；其余走 sync:: 路径。
 pub use sync::WebdavSyncSettings;
 pub use theme::{DEFAULT_THEME, Theme, ThemeRegistry, themes_dir};
-pub use totp::{TotpAlgorithm, TotpConfig, TotpEntry, generate_code, parse_secret_input};
+pub use totp::{
+    TotpAlgorithm, TotpConfig, TotpEntry, generate_code, parse_secret_input, remaining_ratio,
+};
 pub use triggers::{TriggerAction, TriggerRule};
 pub use workflows::{WorkflowEntry, WorkflowStep};
 

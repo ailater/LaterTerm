@@ -1,4 +1,32 @@
-use super::workspace::{LayoutNode, PaneId, SplitDirection, TabStatus};
+use super::workspace::probe_server_tcp;
+use super::workspace::{LayoutNode, PaneId, ServerTestState, SplitDirection, TabStatus};
+
+/// 连通探测：本地 listener（不发横幅）→ Ok「TCP 可达」。
+#[test]
+fn probe_reports_tcp_reachable_for_local_listener() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    match probe_server_tcp("127.0.0.1", port) {
+        ServerTestState::Ok { detail, ms: _ } => {
+            assert!(detail.contains("TCP 可达"), "got {detail}");
+            assert!(detail.contains("未见 SSH 横幅"));
+        }
+        other => panic!("本地 listener 应判定可达: {other:?}"),
+    }
+}
+
+/// 连通探测：本机无监听端口 → 连接失败。不用 .invalid 域名——真实网络
+/// 存在 DNS 通配劫持（实测 .invalid 也能解析并 TCP 通），失败源必须取
+/// 确定性强的「本机未监听端口」。
+#[test]
+fn probe_reports_failure_for_unlistened_local_port() {
+    match probe_server_tcp("127.0.0.1", 1) {
+        ServerTestState::Failed { reason, ms: _ } => {
+            assert!(!reason.is_empty(), "失败原因不得为空");
+        }
+        other => panic!("127.0.0.1:1 无监听却连接成功: {other:?}"),
+    }
+}
 
 #[test]
 fn tab_status_transitions_are_idempotent() {
@@ -1011,7 +1039,7 @@ fn live_keys_sync_reflects_override() {
 
 // ───────── 动态码侧栏直显纯逻辑 ─────────
 
-use super::workspace::{format_totp_code, totp_countdown_color};
+use super::workspace::{format_totp_code, totp_bar_ratio, totp_countdown_color};
 
 /// 码分组：6 位 3-3、8 位 4-4、其余原样。
 #[test]
@@ -1033,4 +1061,39 @@ fn totp_countdown_color_bands() {
     assert_eq!(danger, ui.danger);
     assert_eq!(totp_countdown_color(0.5, &ui), ui.warning);
     assert_eq!(totp_countdown_color(0.25, &ui), ui.danger);
+}
+
+/// 条宽曲线：1s 一格、秒内 smoothstep 滑动。格首取整秒阶梯值、格尾无缝落到
+/// 下一格阶梯值（C0 连续，接缝无顿挫）；周期边界回满与码换代同步。
+#[test]
+fn totp_bar_ratio_smoothsteps_within_each_second() {
+    let at = |millis: u64| std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis);
+    let period = 30;
+    // 周期起点：满条；该秒中点：smoothstep(0.5)=0.5 → 恰好 (30−0.5)/30
+    assert_eq!(totp_bar_ratio(period, at(60_000)), 1.0);
+    let mid = totp_bar_ratio(period, at(60_500));
+    assert!((mid - 29.5 / 30.0).abs() < 1e-6, "got {mid}");
+    // 格尾（t=1−ε）≈ (s−1)/p，与下一格开头相等——无接缝
+    let tail = totp_bar_ratio(period, at(61_000 - 1));
+    let head = totp_bar_ratio(period, at(61_000));
+    assert!((tail - head).abs() < 1e-3, "格间应连续: {tail} vs {head}");
+    assert!(
+        (head - 29.0 / 30.0).abs() < 1e-6,
+        "下一格从 (s−1)/p 起步: {head}"
+    );
+    // 单调递减抽查：秒内后点 < 前点
+    assert!(totp_bar_ratio(period, at(62_900)) < totp_bar_ratio(period, at(62_100)));
+    // 周期最后 1 秒收尾：整秒边界回满（与码换代同步）
+    assert_eq!(totp_bar_ratio(period, at(90_000)), 1.0);
+    // 防御：周期 0 / 早于纪元不产 NaN，分别回落 0.0
+    assert_eq!(totp_bar_ratio(0, at(1_000)), 0.0);
+    assert_eq!(
+        totp_bar_ratio(
+            period,
+            std::time::UNIX_EPOCH - std::time::Duration::from_secs(1)
+        ),
+        0.0
+    );
+    // 纪元起点本身 = 周期起点 = 满条
+    assert_eq!(totp_bar_ratio(period, at(0)), 1.0);
 }

@@ -557,6 +557,12 @@ pub struct TerminalView {
     /// Writer for sending input to the terminal process
     stdin_writer: Arc<parking_lot::Mutex<Box<dyn Write + Send>>>,
 
+    /// stdin 后台泵的发送端（懒启动）：首个超限载荷（见 STDIN_INLINE_MAX）
+    /// 才拉起泵线程并置 Some；此后所有写点（含小块键入）一律入队，与待发
+    /// 粘贴保持 FIFO 序。None = 泵未启动，走调用线程同步直写（缺省路径，
+    /// 既有测试的确定性依赖它——替身 writer 的断言都是同步读）。
+    stdin_pump: parking_lot::Mutex<Option<StdinPump>>,
+
     /// Receiver for terminal events from the event proxy
     event_rx: mpsc::Receiver<TerminalEvent>,
 
@@ -572,6 +578,9 @@ pub struct TerminalView {
     _sync_task: Task<()>,
     /// 已渲染的数据版本号（主线程侧），与 state.data_epoch() 对账。
     rendered_epoch: u64,
+    /// 上次强制刷新时刻（主线程侧，reader_task 的 drain 批内读写）：输出
+    /// 洪峰的 refresh 节流状态，见 PTY_REFRESH_MIN_INTERVAL 注记。
+    last_refresh_at: Option<std::time::Instant>,
     /// 最近一次渲染的时刻（UNIX 毫秒；与 rendered_epoch 同款的主线程字段
     /// 模式，blink tick 在实体更新内读取，无需原子量）：blink 停摆门控的
     /// 依据——隐藏标签/最小化期间不翻转相位、不产生无效重绘。
@@ -695,7 +704,9 @@ pub struct TerminalView {
     /// 由宿主工作区在传输 Started/Finished/Failed 事件时经
     /// [`Self::set_transfer_active`] 开关（事件驱动，非视图自检测——视图
     /// 只见 VT 解析后的网格，协议字节根本不到这里）。
-    transfer_gate: parking_lot::Mutex<Option<TransferFlavor>>,
+    /// Arc 供 stdin 泵线程共享：泵出时刻须复核 gate（入队后才开启的传输
+    /// 不得被粘贴污染）。
+    transfer_gate: Arc<parking_lot::Mutex<Option<TransferFlavor>>>,
 
     /// 所属窗口句柄；首帧 render 时记录，PTY 数据路径用它把 notify
     /// 绑定到窗口上下文，避免后台任务通知不触发窗口重绘。
@@ -755,11 +766,50 @@ fn search_counter_text(search: &SearchState) -> String {
 const SEARCH_BUTTON_EDGE: f32 = 24.0;
 
 /// blink 停摆门控阈值（毫秒）：约 3 个闪烁周期（530ms/次）无渲染即视为
-/// 视图不可见，冻结相位（见 blink 任务的注记）。
+/// 视图不可见，冻结相位（见 blink 任务的注记）。同值亦被 PTY 泵的可见性
+/// 门控复用（paint_idle：隐藏窗格只 ingest 不 notify/refresh）。
 const BLINK_IDLE_GATE_MS: u64 = 1500;
 
-/// PTY 消费端单批上限（64KiB）：drain 合批的累计上限（见 reader_task 注记）。
-const PTY_BATCH_LIMIT: usize = 64 * 1024;
+/// PTY 消费端单批上限（256KiB）：drain 合批的累计上限（见 reader_task 注记）。
+/// 曾经 64KiB——大粘贴/全屏重绘的转义序列被 ZLE 放大到兆级时批数过多，
+/// 每批一次 render 把输出洪峰期的主线程钉死在绘制上，键入回显在通道里
+/// 积压几十秒（用户实测「粘贴多行后按回车卡几十秒才出来」）；ingest 本身
+/// 便宜（VTE 解析 + 网格写入），放大单批、减少批数即放大消费速率。
+const PTY_BATCH_LIMIT: usize = 256 * 1024;
+
+/// 输出洪峰的 refresh 节流间隔：距上次强制刷新不足此值时跳过（notify 已
+/// 标脏，vsync 帧自然上屏）。洪峰期每批 refresh 会让平台按最高帧率持续
+/// 全量重绘，与批消费速率互相拖累；节流后消费端全速 drain，绘制合并到
+/// 帧调度（Linux 兜底仍有 200ms 对账任务，见 sync_task 注记）。
+const PTY_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(33);
+
+/// stdin 同步直写上限（2KiB）：不超过它的载荷沿用调用线程同步直写（小块
+/// 键入的既有语义——写错误同步可见，失败不广播/不采集）；超过它（大段
+/// 粘贴 SQL/日志/脚本给慢消费程序：正忙 REPL、vim 重绘、嵌套 ssh）改为
+/// 入队后台泵线程写出，主线程只做 flume 无界 send（不阻塞）。阈值取
+/// N_TTY 行规程缓冲（4KiB）的一半：小块写入即便缓冲将满也大概率一次
+/// 落地，大段粘贴才是无界阻塞的来源（alacritty/wezterm 同款规避）。
+const STDIN_INLINE_MAX: usize = 2 * 1024;
+
+/// stdin 泵的双队列发送端：数据 FIFO 之外单列取消通道，泵每轮先排干取消
+/// 再写数据（取消序列必须越过待发粘贴，否则传输中止被粘贴洪流压住）。
+/// 两个发送端随视图释放，泵线程 recv 出错后自然退出。
+#[derive(Clone)]
+struct StdinPump {
+    /// 待写数据块（超限粘贴按 STDIN_INLINE_MAX 分块，或泵存活期的键入/
+    /// 广播——排同一队列保持与粘贴的先后序）
+    data: flume::Sender<Vec<u8>>,
+    /// 传输取消序列（trzsz=0x03 / ZMODEM=5×CAN），优先于一切待发数据
+    cancel: flume::Sender<TransferFlavor>,
+}
+
+/// 各协议的 stdin 取消序列（Esc 取消与浮条取消钮共用）。
+fn transfer_cancel_bytes(flavor: TransferFlavor) -> &'static [u8] {
+    match flavor {
+        TransferFlavor::Trzsz => b"\x03",
+        TransferFlavor::Zmodem => b"\x18\x18\x18\x18\x18", // 5×CAN
+    }
+}
 
 /// UNIX 毫秒时间戳（last_paint 停摆门控用）。系统时钟回拨的最坏后果是
 /// 闪烁多冻结一个周期，实时性不敏感场景可接受。
@@ -772,6 +822,17 @@ fn now_millis() -> u64 {
 /// blink 停摆判定（纯函数供单测）：启用闪烁且距上次渲染超过阈值 → 冻结。
 fn blink_frozen(enabled: bool, last_paint_ms: u64, now_ms: u64) -> bool {
     enabled && now_ms.saturating_sub(last_paint_ms) > BLINK_IDLE_GATE_MS
+}
+
+/// 绘制停摆判定（纯函数供单测）：距上次实际渲染超过 BLINK_IDLE_GATE_MS 即
+/// 视为视图当前不可见（后台页签 / zoom 合成单叶树后未挂载的非焦点窗格 /
+/// 最小化）。与 [`blink_frozen`] 同阈值、同原始判据，但**不受**
+/// `cursor_blink` 开关门控——PTY 泵只关心「本视图有没有在被渲染」，与闪烁
+/// 设置无关（关闭闪烁时 blink_frozen 永不冻结，泵侧却仍需门控）。可见视图
+/// 随所在窗口的每一帧刷新 last_paint（自持链条见 render 处注记），活跃期
+/// 永不误停。
+fn paint_idle(last_paint_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_paint_ms) > BLINK_IDLE_GATE_MS
 }
 
 /// 容器尺寸 → 网格行列：首帧 prepaint 与宿主预估
@@ -1074,23 +1135,71 @@ impl TerminalView {
                             // 合成器帧回调); 必须在窗口上下文里显式 window.refresh() 才能让
                             // 终端输出及时上屏 —— 否则出现「打开后只有左上角光标, 提示符
                             // 停留在网格里不上屏」的现象。
-                            let window_handle =
-                                this.update(cx, |view, _| view.window_handle).ok().flatten();
-                            let result = match window_handle {
-                                Some(handle) => cx.update_window(handle, |_root, window, app| {
-                                    this.update(app, |view, cx| {
-                                        view.ingest_output(&batch);
-                                        cx.notify();
-                                        window.refresh();
-                                    })
-                                }),
-                                None => Ok(this.update(
-                                    cx,
-                                    |view: &mut Self, cx: &mut Context<Self>| {
-                                        view.ingest_output(&batch);
-                                        cx.notify();
-                                    },
-                                )),
+                            //
+                            // 可见性统一门控（两条分支之前，判据 paint_idle = 复用 blink
+                            // 停摆的 last_paint——render 每帧刷新，视图一旦不被渲染
+                            // （后台页签 / zoom 合成单叶树后未挂载的非焦点窗格 / 最小化）
+                            // 即过期）：隐藏窗格只 ingest 推进数据版本，跳过全部
+                            // notify/refresh——vendored gpui 的 notify 经 app.rs Effect
+                            // 路径失效所在窗口，refresh 更会按 ~30fps 逼前台整窗全量
+                            // 重绘（见 paint_idle 处注记）。解析照做（认可的主线程残留
+                            // 代价）。回前台由既有两条兜底保证活性：切页签/切焦/退 zoom
+                            // 帧本视图回到元素树、render 直接重画当前网格；sync_task 每
+                            // 200ms 版本对账补 notify。无需 workspace 在切页签/zoom 处
+                            // 逐点置可见性标志。Exit 生命周期事件在下方 Err 分支，不经
+                            // 本门控（隐藏终端也必须能被父视图回收）。
+                            let probe = this.update(cx, |view, _| {
+                                (
+                                    view.window_handle,
+                                    paint_idle(view.last_paint, now_millis()),
+                                )
+                            });
+                            let (window_handle, hidden) = match probe {
+                                Ok(pair) => pair,
+                                // 视图已释放：与下方 result.is_err() 同口径退出
+                                Err(_) => break,
+                            };
+                            let result = if hidden {
+                                // 隐藏：只 ingest（数据 epoch 差值留给 sync_task 对账）。
+                                // 外层 Ok 对齐可见分支 update_window 的
+                                // Result<Result<_, _>, _> 形状；内层 Err 仅在视图已
+                                // 释放时出现，下一轮 probe 的 this.update 同样失败
+                                // 即 break。
+                                Ok(this.update(cx, |view, _cx| view.ingest_output(&batch)))
+                            } else {
+                                match window_handle {
+                                    Some(handle) => {
+                                        cx.update_window(handle, |_root, window, app| {
+                                            this.update(app, |view, cx| {
+                                                // ingest 无条件：VTE 解析 + 网格写入本身便宜（见
+                                                // PTY_BATCH_LIMIT 注记），旁路 UI 的输出观察回调
+                                                // （工作流 tap → 通道 → workspace 级
+                                                // pump_flow_events，不经泵通知）也挂在 ingest 里，
+                                                // 门控只裁「通知/重绘」，不裁数据摄取。
+                                                view.ingest_output(&batch);
+                                                cx.notify();
+                                                // 洪峰节流（见 PTY_REFRESH_MIN_INTERVAL 注记）：
+                                                // consume 全速 drain，refresh 钳到一帧间隔。
+                                                let now = std::time::Instant::now();
+                                                let due = view.last_refresh_at.is_none_or(|at| {
+                                                    now.duration_since(at)
+                                                        >= PTY_REFRESH_MIN_INTERVAL
+                                                });
+                                                if due {
+                                                    view.last_refresh_at = Some(now);
+                                                    window.refresh();
+                                                }
+                                            })
+                                        })
+                                    }
+                                    None => Ok(this.update(
+                                        cx,
+                                        |view: &mut Self, cx: &mut Context<Self>| {
+                                            view.ingest_output(&batch);
+                                            cx.notify();
+                                        },
+                                    )),
+                                }
                             };
                             if result.is_err() {
                                 // View was dropped, exit
@@ -1186,6 +1295,7 @@ impl TerminalView {
             font_trace_changed: false,
             focus_handle,
             stdin_writer,
+            stdin_pump: parking_lot::Mutex::new(None),
             event_rx,
             config,
             _reader_task: reader_task,
@@ -1194,6 +1304,7 @@ impl TerminalView {
             scroll_residual: 0.0,
             snapshot_cache: Arc::new(parking_lot::Mutex::new(None)),
             rendered_epoch: 0,
+            last_refresh_at: None,
             last_paint: 0,
             ui: fallback_ui_palette(),
             last_url_probe: None,
@@ -1241,7 +1352,7 @@ impl TerminalView {
             search_generation: 0,
             search_inflight: false,
             search_prev_after_write: None,
-            transfer_gate: parking_lot::Mutex::new(None),
+            transfer_gate: Arc::new(parking_lot::Mutex::new(None)),
             window_handle: None,
         }
     }
@@ -1747,22 +1858,110 @@ impl TerminalView {
     /// 命令、OSC 52 剪贴板回写、滚轮上报、应用查询应答（经 write_input）
     /// 都汇经此处，传输期写入会污染协议流导致解码失败。不弹提示防刷屏。
     /// 协议 worker 的应答写端不走本函数（wrap 时捕获的 SharedWriter 直写
-    /// PTY），不受 gate 影响。返回 true = 字节已真实写入。
+    /// 底层 fd），不受 gate 影响。
+    ///
+    /// 写出分两档（阈值见 STDIN_INLINE_MAX）：
+    /// * 缺省同步直写——小块载荷在调用线程 write_all+flush，错误同步可见
+    ///   （返回 false 时调用方不广播/不采集）；
+    /// * 超限载荷（大段粘贴给慢消费程序：正忙 REPL、vim 重绘、嵌套 ssh）
+    ///   按 STDIN_INLINE_MAX 分块入队后台泵线程，主线程只做无界 send。
+    ///   泵一旦拉起，后续小块（含键入）也入队排尾，与在途粘贴保持 FIFO
+    ///   （否则键入插进粘贴中段 = 输入流错乱）；此档错误异步上报（泵线程
+    ///   eprintln），返回 true = 已接受投递。
+    ///
+    /// 与协议 worker 直写的交错语义（wrap 后同享底层 fd）：两者本就各持
+    /// 各的锁并发写，序仅由单次 write 的原子性兜底——泵化不改变这一点；
+    /// gate 期间泵在泵出时刻丢数据块（见下），流上只剩 worker 应答与取消
+    /// 序列，与改前「gate 吞写 + worker 直写」一致。
     fn pty_write(&self, bytes: &[u8]) -> bool {
         if self.transfer_gate.lock().is_some() {
             return false;
         }
+        if bytes.len() > STDIN_INLINE_MAX {
+            // 大负载：懒启动泵并分块入队（块界 = 取消/gate 的裁决粒度），
+            // 主线程不做任何阻塞 write。
+            let pump = self.ensure_stdin_pump();
+            for chunk in bytes.chunks(STDIN_INLINE_MAX) {
+                if pump.data.send(chunk.to_vec()).is_err() {
+                    return false; // 泵线程已亡（视图释放中）：不再投递
+                }
+            }
+            return true;
+        }
+        if let Some(pump) = &*self.stdin_pump.lock() {
+            // 泵已存活：小块也排队尾，锁住与在途粘贴的先后序。
+            return pump.data.send(bytes.to_vec()).is_ok();
+        }
+        Self::blocking_stdin_write(&self.stdin_writer, bytes, "写入终端输入失败")
+    }
+
+    /// 锁内 write_all + flush 的同步直写（主线程缺省路径与测试替身共用）；
+    /// 失败打日志并返回 false。对慢消费 PTY 可能无限阻塞——只允许
+    /// STDIN_INLINE_MAX 内的小块走这里，大负载必须走泵。
+    fn blocking_stdin_write(
+        writer: &parking_lot::Mutex<Box<dyn Write + Send>>,
+        bytes: &[u8],
+        error_label: &str,
+    ) -> bool {
         let result = {
-            let mut writer = self.stdin_writer.lock();
+            let mut writer = writer.lock();
             writer.write_all(bytes).and_then(|_| writer.flush())
         };
         match result {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("写入终端输入失败: {error}");
+                eprintln!("{error_label}: {error}");
                 false
             }
         }
+    }
+
+    /// 懒启动 stdin 泵线程：单消费者按 FIFO 写出，主线程只入队。泵阻塞在
+    /// write_all 时只堵自己——UI/其他窗格/IME 全部照常（修复「本地窗格
+    /// 大段粘贴给慢消费程序冻结整个应用」）。泵每轮先排干取消队列再写
+    /// 数据：取消序列必须越过待发粘贴（否则传输中止被粘贴洪流压住，见
+    /// cancel_transfer 注记）；gate 在泵出时刻逐块复核——入队后才开启的
+    /// 传输不得被粘贴污染。数据队列 Disconnected（视图已亡）即退出。
+    fn ensure_stdin_pump(&self) -> StdinPump {
+        let mut pump = self.stdin_pump.lock();
+        if let Some(pump) = &*pump {
+            return pump.clone();
+        }
+        let (data_tx, data_rx) = flume::unbounded::<Vec<u8>>();
+        let (cancel_tx, cancel_rx) = flume::unbounded::<TransferFlavor>();
+        let writer = Arc::clone(&self.stdin_writer);
+        let gate = Arc::clone(&self.transfer_gate);
+        thread::spawn(move || {
+            loop {
+                // ② 取消优先：每轮先排干控制消息再写数据
+                while let Ok(flavor) = cancel_rx.try_recv() {
+                    Self::blocking_stdin_write(
+                        &writer,
+                        transfer_cancel_bytes(flavor),
+                        "写入传输取消序列失败",
+                    );
+                }
+                match data_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                    Ok(chunk) => {
+                        // ① 泵出时刻复核 gate：入队后才开启的传输，粘贴块丢弃
+                        if gate.lock().is_some() {
+                            continue;
+                        }
+                        Self::blocking_stdin_write(&writer, &chunk, "写入终端输入失败");
+                    }
+                    // 阻塞等待中收到取消：回轮首先排干取消队列
+                    Err(flume::RecvTimeoutError::Timeout) => {}
+                    // 视图已释放（发送端全 drop）：泵线程退出
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+        let handle = StdinPump {
+            data: data_tx,
+            cancel: cancel_tx,
+        };
+        *pump = Some(handle.clone());
+        handle
     }
 
     /// 键盘接管 gate 开关（宿主工作区在传输 Started/Finished/Failed 事件时
@@ -1772,20 +1971,30 @@ impl TerminalView {
         *self.transfer_gate.lock() = flavor;
     }
 
-    /// 取消进行中的传输（浮条取消钮与 Esc 共用）：绕过 gate 直写取消序列
+    /// 取消进行中的传输（浮条取消钮与 Esc 共用）：绕过 gate 写取消序列
     /// （trzsz=0x03、ZMODEM=5×CAN）并立即关闭 gate。传输结束事件（Failed）
     /// 仍由协议 worker 发出，浮条/通知由宿主事件泵收口——本方法只负责
     /// 「让远端停下来」。
+    ///
+    /// 写出路径二选一：泵未启动（常规传输，无粘贴洪流在途）走锁内同步
+    /// 直写（既有路径，语义与测试断言不变）；泵已启动则取序列必须走取消
+    /// 通道优先投递——若在这里拿 stdin 锁直写，泵正被慢消费 write_all 卡住
+    /// 时主线程会跟着冻住（正是本次要修的病），且取消会被待发粘贴压在
+    /// 后面。取消序列落到 fd 的时刻仍受 fd 背压约束（泵写完当前块才能
+    /// 轮到它），这与改前「取消等 write_all 让锁」一致，不再恶化。
     pub fn cancel_transfer(&self) {
         let Some(flavor) = self.transfer_gate.lock().take() else {
             return;
         };
-        let cancel: &[u8] = match flavor {
-            TransferFlavor::Trzsz => b"\x03",
-            TransferFlavor::Zmodem => b"\x18\x18\x18\x18\x18", // 5×CAN
-        };
+        if let Some(pump) = &*self.stdin_pump.lock() {
+            let _ = pump.cancel.send(flavor);
+            return;
+        }
         let mut writer = self.stdin_writer.lock();
-        if let Err(error) = writer.write_all(cancel).and_then(|_| writer.flush()) {
+        if let Err(error) = writer
+            .write_all(transfer_cancel_bytes(flavor))
+            .and_then(|_| writer.flush())
+        {
             eprintln!("写入传输取消序列失败: {error}");
         }
     }
@@ -4601,6 +4810,45 @@ mod tests {
         }
     }
 
+    /// 首写挂住的 stdin 替身：首次 write 先发 `first_in_flight` 标记（测试
+    /// 据此确认首块已进入泵线程的 write_all），再自旋等 `released` 放行；
+    /// 之后的 write 直接落地。用于把泵线程确定性钉在 write 里，观测「入队
+    /// →取消优先→gate 泵出复核」的交错顺序。
+    struct HangingWriter {
+        record: Arc<std::sync::Mutex<Vec<u8>>>,
+        first_in_flight: flume::Sender<()>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+    impl std::io::Write for HangingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let _ = self.first_in_flight.send(());
+                while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            self.record.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 轮询等待谓词成立（泵线程异步落地的字节），超时即 panic。
+    fn wait_for(timeout: std::time::Duration, predicate: impl FnMut() -> bool) {
+        let mut predicate = predicate;
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if predicate() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("等待 stdin 泵线程落地超时");
+    }
+
     /// 固定网格度量，并用真实 VTE 解析置位鼠标模式后清空字节缓冲。
     fn enable_mouse_reporting(
         view: &mut TerminalView,
@@ -5143,6 +5391,153 @@ mod tests {
         }
     }
 
+    /// 大段粘贴走后台泵（超 STDIN_INLINE_MAX 入队懒启动的泵线程）：挂写
+    /// 替身把泵钉在首块 write_all 里——paste_input 仍能立即返回并继续键入
+    /// （同步直写实现会在这里挂死测试），泵随后按序落地完整载荷；泵存活
+    /// 期间的小块键入排队尾——单消费者 FIFO，键入不得插进粘贴中段。
+    #[gpui::test]
+    fn oversized_paste_pumps_in_background_and_keeps_keystroke_ordering(cx: &mut TestAppContext) {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let recorded = buffer.clone();
+        let (in_flight_tx, in_flight_rx) = flume::unbounded::<()>();
+        let released = Arc::new(AtomicBool::new(false));
+        let release = released.clone();
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            let view = TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx);
+            *view.stdin_writer.lock() = Box::new(HangingWriter {
+                record: recorded,
+                first_in_flight: in_flight_tx,
+                released,
+                armed: std::sync::atomic::AtomicBool::new(true),
+            });
+            view
+        });
+        // 载荷跨多个泵块（8KiB = 4×2KiB）
+        let payload: Vec<u8> = (0..8 * 1024).map(|i| b'A' + (i % 26) as u8).collect();
+        terminal.update_in(cx, |view, _window, _cx| {
+            view.paste_input(&payload);
+            // 首块挂在泵线程的 write_all 里，主线程不被拖住：这里能继续
+            // 键入即「主线程只入队」的直接证明（同步直写会冻住本 update）
+            view.commit_input_bytes(b"B");
+        });
+        // paste_input 已返回而首块尚未落地 = 写出不在主线程
+        in_flight_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("首块应在泵线程进入 write 并挂住");
+        release.store(true, AtomicOrdering::SeqCst);
+        let mut expected = payload;
+        expected.push(b'B');
+        wait_for(std::time::Duration::from_secs(5), || {
+            buffer.lock().unwrap().len() >= expected.len()
+        });
+        assert_eq!(
+            *buffer.lock().unwrap(),
+            expected,
+            "粘贴与键入必须按序完整落地，键入不得插进粘贴中段"
+        );
+    }
+
+    /// gate 泵出复核（入队后才开启的传输）：首块已出队写入中允许落地，
+    /// 队列里剩余的粘贴块必须在泵出时刻被 gate 丢弃——已入队的粘贴不得
+    /// 污染传输协议流。
+    #[gpui::test]
+    fn paste_enqueued_before_transfer_never_pollutes_protocol_stream(cx: &mut TestAppContext) {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let recorded = buffer.clone();
+        let (in_flight_tx, in_flight_rx) = flume::unbounded::<()>();
+        let released = Arc::new(AtomicBool::new(false));
+        let release = released.clone();
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            let view = TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx);
+            *view.stdin_writer.lock() = Box::new(HangingWriter {
+                record: recorded,
+                first_in_flight: in_flight_tx,
+                released,
+                armed: std::sync::atomic::AtomicBool::new(true),
+            });
+            view
+        });
+        let payload: Vec<u8> = vec![b'P'; 8 * 1024];
+        terminal.update_in(cx, |view, _window, _cx| {
+            view.paste_input(&payload);
+        });
+        // 等首块真正进入泵线程的 write（挂住）：之后的操作与它在 fd 上的
+        // 先后序即确定
+        in_flight_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("首块应在泵线程进入 write 并挂住");
+        terminal.update_in(cx, |view, _window, _cx| {
+            view.set_transfer_active(Some(TransferFlavor::Trzsz));
+        });
+        release.store(true, AtomicOrdering::SeqCst);
+        wait_for(std::time::Duration::from_secs(5), || {
+            buffer.lock().unwrap().len() >= super::STDIN_INLINE_MAX
+        });
+        // 稳态窗口：剩余块若未被丢弃早已落地（替身写入瞬时完成）
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            *buffer.lock().unwrap(),
+            &payload[..super::STDIN_INLINE_MAX],
+            "仅入队时已在途的首块可落地，其余块必须在泵出时刻被 gate 丢弃"
+        );
+    }
+
+    /// 取消优先（泵被大粘贴占住时按 Esc）：取消序列走取消通道优先投递，
+    /// 落在首块之后、剩余粘贴块之前——不得被粘贴洪流压住。若取消误走
+    /// stdin 锁直写，本测试会死锁（泵挂写期间持有该锁）= 用例失败。
+    #[gpui::test]
+    fn cancel_sequence_jumps_ahead_of_queued_paste(cx: &mut TestAppContext) {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let recorded = buffer.clone();
+        let (in_flight_tx, in_flight_rx) = flume::unbounded::<()>();
+        let released = Arc::new(AtomicBool::new(false));
+        let release = released.clone();
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            let view = TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx);
+            *view.stdin_writer.lock() = Box::new(HangingWriter {
+                record: recorded,
+                first_in_flight: in_flight_tx,
+                released,
+                armed: std::sync::atomic::AtomicBool::new(true),
+            });
+            view
+        });
+        let payload: Vec<u8> = vec![b'Q'; 8 * 1024];
+        terminal.update_in(cx, |view, _window, _cx| {
+            view.paste_input(&payload);
+        });
+        in_flight_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("首块应在泵线程进入 write 并挂住");
+        terminal.update_in(cx, |view, _window, _cx| {
+            // 传输中（Started 已落地）按 Esc 取消：取序列优先投递并关 gate
+            view.set_transfer_active(Some(TransferFlavor::Trzsz));
+            view.commit_input_bytes(b"\x1b");
+        });
+        release.store(true, AtomicOrdering::SeqCst);
+        // 取消关掉 gate：剩余粘贴块（gate 已 None）照常按序落地
+        let mut expected = payload[..super::STDIN_INLINE_MAX].to_vec();
+        expected.push(0x03);
+        expected.extend_from_slice(&payload[super::STDIN_INLINE_MAX..]);
+        wait_for(std::time::Duration::from_secs(5), || {
+            buffer.lock().unwrap().len() >= expected.len()
+        });
+        assert_eq!(
+            *buffer.lock().unwrap(),
+            expected,
+            "取消序列必须插在首块与剩余粘贴块之间（优先于队列尾）"
+        );
+    }
+
     #[gpui::test]
     fn right_click_stays_local_menu_while_reporting(cx: &mut TestAppContext) {
         use super::TerminalMenuRequested;
@@ -5642,6 +6037,66 @@ mod tests {
         assert!(blink_frozen(true, 1_000, 1_000 + 1_501));
         assert!(blink_frozen(true, 0, 10_000));
         assert!(!blink_frozen(false, 0, 10_000), "关闭闪烁不受门控");
+    }
+
+    /// 绘制停摆判定（纯函数）：与 blink_frozen 同阈值、同原始判据
+    /// `now - last_paint > BLINK_IDLE_GATE_MS`，但不受 cursor_blink 开关
+    /// 门控——关闭闪烁的隐藏页签仍须被 PTY 泵跳过 notify/refresh。
+    #[test]
+    fn paint_idle_ignores_blink_switch() {
+        use super::paint_idle;
+        assert!(!paint_idle(1_000, 1_000 + 1_499));
+        assert!(!paint_idle(1_000, 1_000 + 1_500), "阈值边界不判停摆");
+        assert!(paint_idle(1_000, 1_000 + 1_501));
+        assert!(paint_idle(0, 10_000));
+        // 与 blink_frozen 的关键分叉：blink_frozen(false, 0, 10_000) == false
+        // （闪烁关闭永不冻结），paint_idle 同参数必须 == true（泵门控与闪烁
+        // 设置无关）。若有人把 paint_idle 改成复用 blink_frozen，此断言即挂。
+        assert!(paint_idle(0, 10_000));
+        assert!(!super::blink_frozen(false, 0, 10_000));
+    }
+
+    /// PTY 泵停摆门控回归：隐藏窗格（last_paint 长期未刷新 → paint_idle）
+    /// 下，ingest 必须照常驱动旁路 UI——输出观察回调（workspace 侧挂工作流
+    /// tap，事件经通道回 workspace 级 pump_flow_events 消费）在 ingest 内部
+    /// 同步下发，不经过泵自身的 notify/refresh；同时网格版本照常推进并与已
+    /// 渲染版本拉开差值，作为 sync_task 200ms 对账兜底 notify 的前置条件。
+    #[gpui::test]
+    fn ingest_under_paint_idle_still_drives_output_callback_and_epoch(cx: &mut TestAppContext) {
+        const HIDDEN_OUTPUT: &[u8] = b"hidden tab output\r\n";
+        let seen = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&seen);
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx)
+                .with_output_callback(move |bytes| {
+                    observed.fetch_add(bytes.len(), Ordering::Relaxed);
+                })
+        });
+        terminal.update_in(cx, |view, _window, _cx| {
+            // 模拟隐藏页签：从未渲染（last_paint 停在初值 0），停摆判定命中。
+            view.last_paint = 0;
+            assert!(
+                super::paint_idle(view.last_paint, super::now_millis()),
+                "前置条件：last_paint 过期应判绘制停摆"
+            );
+            let rendered_before = view.rendered_epoch;
+            view.ingest_output(HIDDEN_OUTPUT);
+            assert_eq!(
+                seen.load(Ordering::Relaxed),
+                HIDDEN_OUTPUT.len(),
+                "停摆期 ingest 仍须下发输出回调（旁路 UI 不受泵门控影响）"
+            );
+            assert_ne!(
+                view.state.data_epoch(),
+                rendered_before,
+                "停摆期网格版本仍须推进（ingest 无条件，见泵处注记）"
+            );
+            assert_ne!(
+                view.state.data_epoch(),
+                view.rendered_epoch,
+                "数据与已渲染版本应存在差值：sync_task 200ms 对账据此兜底补 notify"
+            );
+        });
     }
 
     /// 兜底色板钉值：与地基线 laterterm-ui `palette_tests::

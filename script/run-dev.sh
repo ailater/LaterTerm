@@ -9,9 +9,15 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo build
-
-BIN="$ROOT/target/debug/laterterm"
+# LATERTERM_BUILD=release 跑 release 构建（输出洪峰/大粘贴的流畅度对比用：
+# debug 无优化版 render 成本高数倍，性能问题须先在 release 排除构建因素）。
+if [[ "${LATERTERM_BUILD:-debug}" == "release" ]]; then
+  cargo build --release
+  BIN="$ROOT/target/release/laterterm"
+else
+  cargo build
+  BIN="$ROOT/target/debug/laterterm"
+fi
 [ -x "$BIN" ] || { echo "构建产物不存在: $BIN" >&2; exit 1; }
 
 # 用固定证书重签 dev 二进制：linker ad-hoc 签名每次重编译都变，TCC 按

@@ -19,7 +19,7 @@ use gpui::{
     Edges, Entity, ExternalPaths, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
     Pixels, Point, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, WeakEntity,
-    Window, anchored, canvas, deferred, div, prelude::FluentBuilder, px, relative, rgb, svg,
+    Window, anchored, canvas, deferred, div, img, prelude::FluentBuilder, px, relative, rgb, svg,
 };
 use laterterm_config::{
     Appearance, CommandTemplate, HistoryLog, HistorySource, ServerAuthKind, ServerEntry,
@@ -512,6 +512,14 @@ enum TotpDialog {
     Edit { original: Option<String> },
 }
 
+/// 条目二维码回显弹窗（扫码迁到手机）：条目名 + 生成好的 PNG（开窗时一次
+/// 生成挂住，弹窗存活期不重算）。
+#[derive(Clone)]
+struct TotpQrDialog {
+    name: String,
+    image: Arc<gpui::Image>,
+}
+
 /// 服务器编辑弹窗的单条隧道草稿：kind/enabled 按钮态 + 4 个输入框实体。
 /// 文本值保存时读回 `ServerTunnel`，合法性由 `validate()`（validate_tunnels）
 /// 严格把关，报错留在弹窗内。
@@ -629,6 +637,29 @@ impl RightPanelTab {
 }
 
 /// 服务器侧面板对话框。Connect 用于缺凭据时补输（可选择记住入密钥环）；
+/// 服务器弹窗的录入方式（顶部二选一）：粘贴 SSH 命令自动填充，或手动
+/// 填写主机/端口/用户名。字段实体两种模式都在（切换不丢值），仅渲染显隐。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerInputMode {
+    SshCommand,
+    Manual,
+}
+
+/// 「测试连接」按钮的行内状态：TCP 连通 + SSH 横幅探测的结果。
+#[derive(Clone, Debug)]
+pub(crate) enum ServerTestState {
+    Running,
+    /// 连通成功；detail = SSH 横幅（或 TCP 可达说明），ms = 耗时。
+    Ok {
+        detail: String,
+        ms: u128,
+    },
+    Failed {
+        reason: String,
+        ms: u128,
+    },
+}
+
 /// GroupRename 批量改组名（同名并入既有组，留空即解散）。
 #[derive(Clone, Debug)]
 enum ServerDialog {
@@ -1762,6 +1793,17 @@ pub struct WorkspaceView {
     /// 命令区的一次性提示（导入计数等），下次操作时清除。
     command_notice: Option<String>,
     totp_dialog: Option<TotpDialog>,
+    /// 条目二维码回显弹窗（Some = 展示中；见 TotpQrDialog）。
+    totp_qr_dialog: Option<TotpQrDialog>,
+    /// 「从剪贴板识别二维码」进行中（防重入 + 按钮忙碌态）。
+    totp_scan_running: bool,
+    /// 动态码弹窗字段订阅（密钥变化 → 自动回填名称，见 edit_totp）；
+    /// 析构即退订，随弹窗关闭/重建走。
+    totp_field_subscriptions: Vec<gpui::Subscription>,
+    /// 倒计时条子视图缓存（条目名 → (period, 实体)）：动画帧只 notify 子
+    /// 视图（见 TotpCountdownBar）；period 编辑变更即重建，条目删除随
+    /// render 期 retain 清出。
+    totp_bars: HashMap<String, (u64, Entity<TotpCountdownBar>)>,
     totp_fields: Vec<(String, Entity<CommandTextField>)>,
     totp_meta_draft: TotpEntry,
     /// 删除动态码确认弹窗（Some(条目名) = 待确认；点删除图标即弹窗，
@@ -1782,6 +1824,12 @@ pub struct WorkspaceView {
     server_field_subscriptions: Vec<gpui::Subscription>,
     /// 服务器弹窗「高级选项」折叠态（默认收起；随弹窗重开复位）。
     server_advanced_open: bool,
+    /// 服务器弹窗的录入方式（SSH 命令导入 / 手动填写，见 ServerInputMode）。
+    server_input_mode: ServerInputMode,
+    /// 「测试连接」行内状态（None=未测过；随弹窗开合重置）。
+    server_test_state: Option<ServerTestState>,
+    /// SSH 命令解析成功后的回填提示（如 root@1.2.3.4:22），仅 SSH 命令态显示。
+    server_ssh_parsed_hint: Option<String>,
     server_save: Option<Arc<AtomicBool>>,
     server_meta_draft: ServerEntry,
     /// 编辑弹窗隧道区草稿（Edit 弹窗随开随建，保存时读回 meta.tunnels；
@@ -2015,6 +2063,10 @@ impl WorkspaceView {
             command_error: None,
             command_notice: None,
             totp_dialog: None,
+            totp_qr_dialog: None,
+            totp_scan_running: false,
+            totp_field_subscriptions: Vec::new(),
+            totp_bars: HashMap::new(),
             trigger_dialog: None,
             trigger_fields: Vec::new(),
             trigger_field_subscriptions: Vec::new(),
@@ -2031,6 +2083,9 @@ impl WorkspaceView {
             server_fields: Vec::new(),
             server_field_subscriptions: Vec::new(),
             server_advanced_open: false,
+            server_input_mode: ServerInputMode::SshCommand,
+            server_test_state: None,
+            server_ssh_parsed_hint: None,
             server_save: None,
             server_meta_draft: ServerEntry::default(),
             server_delete_confirm: None,
@@ -2611,8 +2666,10 @@ impl WorkspaceView {
         };
         self.history = log;
         self.history_dirty = skipped > 0;
-        // 坏行被丢弃 → 面板视图与内存表可能不一致，置脏等页签可见时重建。
-        self.history_view_dirty = skipped > 0;
+        // 内存表被整表替换（含干净装载）→ 面板视图（构造时的空快照）已失真，
+        // 必须置脏等页签可见时重建；只看 skipped 会把干净装载的视图永远留在
+        // 空快照上——角标读内存表显示 N、列表却「没有匹配的命令」。
+        self.history_view_dirty = true;
     }
 
     /// 采集回调交回一条命令行：先过记录开关与提示符门控，再按来源窗格归入内存表。
@@ -4231,6 +4288,7 @@ impl WorkspaceView {
             || self.command_dialog.is_some()
             || self.trigger_dialog.is_some()
             || self.totp_dialog.is_some()
+            || self.totp_qr_dialog.is_some()
             || self.totp_delete_dialog.is_some()
             || self.command_delete_confirm.is_some()
             || self.server_delete_confirm.is_some()
@@ -4286,13 +4344,17 @@ impl WorkspaceView {
 
     /// 确认粘贴：编辑模式粘 textarea 现值（换行结构即用户所见，无需补尾），
     /// 只读模式粘快照原文——全程不重读剪贴板，防 TOCTOU。
-    fn confirm_paste(&mut self, cx: &mut Context<Self>) {
+    /// 写入后**必须归还焦点**：弹窗卸载时 textarea 的 focus_handle 一并消失，
+    /// 窗口焦点落空——后续所有按键无人接收（实测「粘贴后键盘不响应、回车
+    /// 几十秒才出来」，实为焦点丢了直到用户点回终端）。
+    fn confirm_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(state) = self.paste_confirm.take() {
             let text = match state.text_area {
                 Some(area) => area.read(cx).value().to_string(),
                 None => state.text,
             };
             self.paste_to_pane(state.pane, &text, cx);
+            self.focus_active(window, cx);
         }
     }
 
@@ -4306,9 +4368,10 @@ impl WorkspaceView {
         })
     }
 
-    /// 取消粘贴：仅清状态，不写任何字节。
-    fn cancel_paste(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// 取消粘贴：仅清状态，不写任何字节；焦点同样归还（textarea 已卸载）。
+    fn cancel_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.paste_confirm.take().is_some() {
+            self.focus_active(window, cx);
             cx.notify();
         }
     }
@@ -6621,11 +6684,15 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// 每秒唤醒一次渲染，让动态码剩余秒数可见；右面板关闭时空转，不产生重绘。
+    /// 每 500ms 唤醒一次渲染，让动态码剩余秒数与条分色跟上节拍（条宽本体
+    /// 由独立子视图逐帧驱动，见 TotpCountdownBar）；右面板不在「动态码」
+    /// 页签时空转，不产生重绘。
     fn start_totp_ticker(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
                 if this
                     .update(cx, |workspace, cx| {
                         // 倒计时只在「动态码」页签展示；其余页签不为此付费
@@ -6673,6 +6740,20 @@ impl WorkspaceView {
             cx,
         );
         self.totp_fields.push(("名称".into(), name_field));
+        // 密钥变化（用户粘贴/手输；set_value 不发事件、识别回填另行走
+        // autofill_totp_name）→ 是 otpauth 链接且名称框还空着时自动回填。
+        {
+            self.totp_field_subscriptions = vec![cx.subscribe(
+                &secret_field,
+                move |workspace,
+                      secret_field: Entity<CommandTextField>,
+                      _: &CommandTextChanged,
+                      cx| {
+                    let secret = secret_field.read(cx).value().to_string();
+                    workspace.autofill_totp_name(&secret, cx);
+                },
+            )];
+        }
         self.totp_fields.push(("密钥".into(), secret_field));
         self.totp_dialog = Some(TotpDialog::Edit {
             original: entry.map(|item| item.name.clone()),
@@ -6818,7 +6899,8 @@ impl WorkspaceView {
                             format!(
                                 "已复制 {} 的动态码（剩 {}s）",
                                 entry.name,
-                                code.valid_for.as_secs()
+                                // 亚秒精度后向上取整，避免最后 1 秒显示「剩 0s」
+                                code.valid_for.as_secs_f32().ceil() as u64
                             ),
                             cx,
                         );
@@ -6934,6 +7016,7 @@ impl WorkspaceView {
         self.totp_dialog = None;
         self.shortcut_editor = None;
         self.totp_error = None;
+        self.totp_field_subscriptions.clear();
         self.totp_fields.clear();
         self.totp_delete_dialog = None;
         self.focus_active(window, cx);
@@ -6944,6 +7027,144 @@ impl WorkspaceView {
     fn confirm_delete_totp_dialog(&mut self, name: &str, cx: &mut Context<Self>) {
         self.totp_error = None;
         self.totp_delete_dialog = Some(name.to_string());
+        cx.notify();
+    }
+
+    /// 密钥文本 → 名称自动回填：otpauth 链接取 label 段（totp_qr::
+    /// otpauth_label），且仅名称框为空时填——不覆盖用户已输入/编辑态的
+    /// 名称。识别回填、粘贴/手输订阅共用本口径。
+    fn autofill_totp_name(&mut self, secret_text: &str, cx: &mut Context<Self>) {
+        let Some(label) = crate::totp_qr::otpauth_label(secret_text) else {
+            return;
+        };
+        let Some((_, name_field)) = self.totp_fields.iter().find(|(label, _)| label == "名称")
+        else {
+            return;
+        };
+        let name_field = name_field.clone();
+        if name_field.read(cx).value().trim().is_empty() {
+            name_field.update(cx, |field, cx| field.set_value(&label, cx));
+        }
+    }
+
+    /// 「从剪贴板识别二维码」：见 run_totp_scan（读图在剪贴板服务，解码是
+    /// 纯 CPU，整体放后台）。
+    fn scan_totp_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.run_totp_scan(crate::totp_qr::clipboard_qr_texts, "剪贴板", cx);
+    }
+
+    /// 「扫屏幕二维码」（macOS）：截主屏解全部码取动态码载体。TCC 未授权时
+    /// 系统不报错、图里其它窗口被挖空——识别不到的文案带授权路径引导。
+    #[cfg(target_os = "macos")]
+    fn scan_totp_from_screen(&mut self, cx: &mut Context<Self>) {
+        self.run_totp_scan(crate::totp_qr::screen_qr_texts, "屏幕", cx);
+    }
+
+    /// 识别共用执行体：job 在后台跑（防阻塞主线程），回 UI 把文本填进
+    /// 「密钥」框——校验/试算/参数回填复用保存管线，识别结果用户可见可改。
+    /// 多码时 otpauth 链接优先；都不像动态码载体则走弹窗错误行（source
+    /// 用于区分「剪贴板里没有图片」与「屏幕上没有识别到 + 权限引导」）。
+    fn run_totp_scan(
+        &mut self,
+        job: impl FnOnce() -> anyhow::Result<Vec<String>> + Send + 'static,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.totp_scan_running {
+            return;
+        }
+        self.totp_scan_running = true;
+        self.totp_error = None;
+        cx.notify();
+        let source = source.to_string();
+        cx.spawn(async move |this, cx| {
+            let result: anyhow::Result<Vec<String>> =
+                cx.background_executor().spawn(async move { job() }).await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.totp_scan_running = false;
+                match result {
+                    Ok(texts) if !texts.is_empty() => {
+                        let picked = texts
+                            .iter()
+                            .find(|text| text.trim().starts_with("otpauth://"))
+                            .unwrap_or(&texts[0])
+                            .trim()
+                            .to_string();
+                        if let Some((_, field)) = workspace
+                            .totp_fields
+                            .iter()
+                            .find(|(label, _)| label == "密钥")
+                        {
+                            let field = field.clone();
+                            field.update(cx, |field, cx| field.set_value(&picked, cx));
+                        }
+                        // set_value 不发变化事件，名称回填在此显式走一步。
+                        workspace.autofill_totp_name(&picked, cx);
+                    }
+                    Ok(_) => {
+                        workspace.totp_error = Some(if source == "屏幕" {
+                            "屏幕上没有识别到动态码二维码；若二维码不在本屏，请先在 系统设置 → 隐私与安全性 → 屏幕录制 授权 LaterTerm"
+                                .into()
+                        } else {
+                            "图片里没有识别到动态码二维码（otpauth 链接或密钥）".into()
+                        });
+                    }
+                    Err(error) => workspace.totp_error = Some(format!("识别失败: {error:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 条目卡「二维码」钮：从密钥缓存生成 otpauth 链接与 PNG（毫秒级，UI
+    /// 线程直出），弹回显窗供手机验证器扫码迁移。缓存未就绪分别提示。
+    fn show_totp_qr(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .settings
+            .totp
+            .iter()
+            .find(|item| item.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        match self.totp_secrets.states.get(name) {
+            Some(TotpSecretState::Ready(secret)) => {
+                let uri = crate::totp_qr::otpauth_uri(
+                    name,
+                    secret,
+                    entry.algorithm,
+                    entry.digits,
+                    entry.period,
+                );
+                match crate::totp_qr::otpauth_png(&uri) {
+                    Ok(png) => {
+                        self.totp_qr_dialog = Some(TotpQrDialog {
+                            name: name.to_string(),
+                            image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)),
+                        });
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        self.show_server_error_toast(format!("生成二维码失败: {error:#}"), cx)
+                    }
+                }
+            }
+            Some(TotpSecretState::Loading) => {
+                self.show_server_error_toast("正在读取密钥环，请稍候再试", cx);
+            }
+            Some(TotpSecretState::Missing) | None => {
+                self.show_server_error_toast("密钥环中没有该条目的密钥", cx);
+            }
+            Some(TotpSecretState::Failed(error)) => self.show_server_error_toast(error.clone(), cx),
+        }
+    }
+
+    /// 关闭二维码回显窗（取消/Esc 共用），焦点归还终端。
+    fn dismiss_totp_qr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.totp_qr_dialog = None;
+        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -7004,6 +7225,15 @@ impl WorkspaceView {
         self.server_field_subscriptions.clear();
         // 高级选项默认收起：弹窗高度随开随收，主路径一眼可见
         self.server_advanced_open = false;
+        // 录入方式：新建默认引导粘贴 SSH 命令（最快路径）；编辑条目字段已
+        // 就绪，默认手动模式（命令框留空）。测试状态随弹窗重置。
+        self.server_input_mode = if entry.is_some() {
+            ServerInputMode::Manual
+        } else {
+            ServerInputMode::SshCommand
+        };
+        self.server_test_state = None;
+        self.server_ssh_parsed_hint = None;
         // 隧道编辑区草稿随弹窗重建（随开随建）：编辑条目按已存 tunnels 逐行
         // 回填；新建弹窗为空列表，用户经「添加」起步（bind 缺省 127.0.0.1）
         self.server_tunnel_drafts = self
@@ -7092,7 +7322,20 @@ impl WorkspaceView {
             original: entry.map(|item| item.name.clone()),
         });
         self.server_error = None;
-        focus_first_field(&self.server_fields, window, cx);
+        // 聚焦当前模式的第一个可见字段：Manual 模式下 SSH 命令框不渲染，
+        // 聚焦隐藏字段等于焦点落空（按键无响应）。
+        let first_visible = match self.server_input_mode {
+            ServerInputMode::SshCommand => "SSH 命令",
+            ServerInputMode::Manual => "名称",
+        };
+        if let Some((_, field)) = self
+            .server_fields
+            .iter()
+            .find(|(label, _)| label == first_visible)
+        {
+            let field = field.clone();
+            field.read(cx).focus_handle().focus(window);
+        }
         cx.notify();
     }
 
@@ -7100,6 +7343,56 @@ impl WorkspaceView {
     fn toggle_server_advanced(&mut self, cx: &mut Context<Self>) {
         self.server_advanced_open = !self.server_advanced_open;
         cx.notify();
+    }
+
+    /// 服务器弹窗顶部「二选一」切换：SSH 命令导入 / 手动填写。字段实体
+    /// 两种模式共享（切换不丢值），仅渲染显隐。
+    fn set_server_input_mode(&mut self, mode: ServerInputMode, cx: &mut Context<Self>) {
+        if self.server_input_mode != mode {
+            self.server_input_mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// 「测试连接」：用当前弹窗的主机/端口做一次 TCP 连通 + SSH 横幅探测
+    /// （直连、不带认证——认证正确性需真实凭据链，且避免触发账户锁定）。
+    /// 读字段在主线程、探测放后台线程（connect_timeout 最长阻塞 5 秒），
+    /// 结果回主线程行内显示。
+    fn test_server_connection(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.server_test_state, Some(ServerTestState::Running)) {
+            return;
+        }
+        let values = self
+            .server_fields
+            .iter()
+            .map(|(name, field)| (name.as_str(), field.read(cx).value().trim().to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let host = values.get("主机").cloned().unwrap_or_default();
+        if host.is_empty() {
+            self.server_test_state = Some(ServerTestState::Failed {
+                reason: "先填写主机地址".into(),
+                ms: 0,
+            });
+            cx.notify();
+            return;
+        }
+        let port: u16 = values
+            .get("端口")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(22);
+        self.server_test_state = Some(ServerTestState::Running);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { probe_server_tcp(&host, port) })
+                .await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.server_test_state = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 编辑弹窗隧道区：新增一行默认 L 隧道（bind 缺省 127.0.0.1）；条数
@@ -7172,6 +7465,12 @@ impl WorkspaceView {
         );
         let current_name = values.get("名称").map(String::as_str).unwrap_or_default();
         let current_host = values.get("主机").map(String::as_str).unwrap_or_default();
+        // 解析成功的回填提示（SSH 命令态行内显示）；用户名缺省省略前缀。
+        // 先借用来算好——下面 username/host 会被 move 进回填列表。
+        let parsed_hint = match &target.username {
+            Some(username) => format!("{username}@{}:{}", target.host, target.port),
+            None => format!("{}:{}", target.host, target.port),
+        };
         let mut updates = vec![
             ("主机", target.host.clone()),
             ("端口", target.port.to_string()),
@@ -7188,6 +7487,7 @@ impl WorkspaceView {
                 entity.update(cx, |field, cx| field.set_value(&value, cx));
             }
         }
+        self.server_ssh_parsed_hint = Some(parsed_hint);
         self.server_error = None;
         cx.notify();
     }
@@ -10276,6 +10576,7 @@ impl WorkspaceView {
         }
         if self.command_dialog.is_some()
             || self.totp_dialog.is_some()
+            || self.totp_qr_dialog.is_some()
             || self.totp_delete_dialog.is_some()
             || self.command_delete_confirm.is_some()
             || self.server_delete_confirm.is_some()
@@ -10299,6 +10600,8 @@ impl WorkspaceView {
                 }
                 if self.command_dialog.is_some() {
                     self.dismiss_command(window, cx);
+                } else if self.totp_qr_dialog.is_some() {
+                    self.dismiss_totp_qr(window, cx);
                 } else if self.totp_dialog.is_some() {
                     self.dismiss_totp(window, cx);
                 } else if self.server_dialog.is_some() {
@@ -13383,6 +13686,13 @@ fn render_active_dialog(
     if let Some(CommandDialog::Preview { template, preview }) = workspace.command_dialog.clone() {
         return Some(command_preview_modal(workspace, ui, template, preview, cx));
     }
+    if let Some(dialog) = workspace.totp_qr_dialog.clone() {
+        return Some(totp_qr_modal(
+            ui,
+            dialog,
+            dismiss_listener(cx, WorkspaceView::dismiss_totp_qr),
+        ));
+    }
     if let Some(TotpDialog::Edit { original }) = workspace.totp_dialog.clone() {
         return Some(totp_edit_modal(workspace, ui, original, cx));
     }
@@ -13635,7 +13945,7 @@ fn render_active_dialog(
                 ui,
                 "粘贴",
                 true,
-                cx.listener(|this, _, _, cx| this.confirm_paste(cx)),
+                cx.listener(|this, _, window, cx| this.confirm_paste(window, cx)),
             ),
             setting_button(
                 ui,
@@ -14047,6 +14357,33 @@ fn totp_edit_modal(
         .when_some(workspace.shortcut_editor.as_ref(), |body, editor| {
             body.child(shortcut_editor_row(ui, editor.recorder.clone()))
         })
+        // 二维码识别：剪贴板里的 otpauth/密钥截图 → 填「密钥」框，新建/编辑
+        // 皆可；识别结果落在输入框里用户可见可改再保存。屏幕扫描仅 macOS
+        // （CGDisplay 截屏 + TCC 权限），非 mac 不渲染按钮。
+        .child({
+            let row = div()
+                .pt_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(setting_button(
+                    ui,
+                    "从剪贴板识别二维码",
+                    false,
+                    cx.listener(|this, _event, _window, cx| this.scan_totp_from_clipboard(cx)),
+                ));
+            #[cfg(target_os = "macos")]
+            let row = row.child(setting_button(
+                ui,
+                "扫屏幕二维码",
+                false,
+                cx.listener(|this, _event, _window, cx| this.scan_totp_from_screen(cx)),
+            ));
+            row.when(workspace.totp_scan_running, |row| {
+                row.child(div().text_color(ui.text_secondary).child("识别中…"))
+            })
+        })
+        // 算法选择行（SHA1/SHA256/SHA512）
         .child(
             div()
                 .pt_2()
@@ -14115,6 +14452,46 @@ fn totp_edit_modal(
     )
 }
 
+/// 条目二维码回显弹窗：PNG 直出（200px 方图，白底衬托黑点），配迁移提示；
+/// 关闭即弃（下次开窗重生成——密钥可能已被改名/改参）。
+fn totp_qr_modal(
+    ui: &UiPalette,
+    dialog: TotpQrDialog,
+    cancel: impl Fn(&MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+) -> gpui::Div {
+    use gpui::{InteractiveElement, StyledImage};
+    let close = cancel.clone();
+    let body = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .p_4()
+        .child(
+            div()
+                .debug_selector(|| "totp-qr-image".into())
+                .size(px(200.0))
+                .rounded_md()
+                .bg(gpui::white())
+                .p_2()
+                .child(
+                    img(dialog.image)
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Contain),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(ui.text_secondary)
+                .child(format!("用手机验证器扫描即可导入「{}」", dialog.name)),
+        )
+        .child(dialog_footer(vec![setting_button(
+            ui, "关闭", false, close,
+        )]));
+    modal_dialog(ui, format!("动态码二维码 · {}", dialog.name), body, cancel)
+}
+
 fn server_edit_modal(
     workspace: &WorkspaceView,
     ui: &UiPalette,
@@ -14125,6 +14502,7 @@ fn server_edit_modal(
     let meta = workspace.server_meta_draft.clone();
     let error = workspace.server_error.clone();
     let advanced_open = workspace.server_advanced_open;
+    let ssh_mode = workspace.server_input_mode == ServerInputMode::SshCommand;
     let title = if original.is_some() {
         "编辑服务器"
     } else {
@@ -14144,21 +14522,106 @@ fn server_edit_modal(
         .flex_col()
         .p_4()
         .when_some(error, |body, error| body.child(dialog_error_line(ui, error)))
-        // 主路径：SSH 命令回填 + 连接必需字段（双列压缩高度）
-        .child(dialog_field_row(ui, "SSH 命令", field("SSH 命令")))
-        .child(dialog_field_row(ui, "名称", field("名称")))
-        .child(dialog_field_row_pair(
-            ui,
-            ("主机", field("主机")),
-            ("端口", field("端口")),
-            Some(px(110.0)),
-        ))
-        .child(dialog_field_row_pair(
-            ui,
-            ("用户名", field("用户名")),
-            ("凭据", field("凭据")),
-            None,
-        ))
+        // 录入方式二选一：字段实体两种模式共享（切换不丢已填内容），仅显隐。
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pb_1()
+                .child(setting_button(
+                    ui,
+                    "SSH 命令导入",
+                    ssh_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.set_server_input_mode(ServerInputMode::SshCommand, cx)
+                    }),
+                ))
+                .child(setting_button(
+                    ui,
+                    "手动填写",
+                    !ssh_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.set_server_input_mode(ServerInputMode::Manual, cx)
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_size(px(TEXT_BODY_SM))
+                        .text_color(ui.text_muted)
+                        .child(if ssh_mode {
+                            "粘贴 ssh 命令，主机/端口/用户名自动填充"
+                        } else {
+                            "逐项填写连接信息"
+                        }),
+                ),
+        )
+        .when(ssh_mode, |body| {
+            body.child(dialog_field_row(ui, "SSH 命令", field("SSH 命令")))
+                .when_some(
+                    workspace.server_ssh_parsed_hint.clone(),
+                    |body, hint| {
+                        body.child(
+                            div()
+                                .pl_1()
+                                .text_size(px(TEXT_BODY_SM))
+                                .text_color(ui.accent)
+                                .child(format!("已填充 → {hint}")),
+                        )
+                    },
+                )
+        })
+        .when(!ssh_mode, |body| {
+            body.child(dialog_field_row(ui, "名称", field("名称")))
+                .child(dialog_field_row_pair(
+                    ui,
+                    ("主机", field("主机")),
+                    ("端口", field("端口")),
+                    Some(px(110.0)),
+                ))
+                .child(dialog_field_row_pair(
+                    ui,
+                    ("用户名", field("用户名")),
+                    ("凭据", field("凭据")),
+                    None,
+                ))
+        })
+        // 测试连接：用当前主机/端口探测 TCP 连通与 SSH 横幅（直连、不带
+        // 认证）；结果行内显示，两态都可用（SSH 命令解析后字段同样有值）。
+        .child(
+            div()
+                .pt_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(setting_button(
+                    ui,
+                    "测试连接",
+                    false,
+                    cx.listener(|this, _, _, cx| this.test_server_connection(cx)),
+                ))
+                .children(match workspace.server_test_state.clone() {
+                    Some(ServerTestState::Running) => Some(
+                        div()
+                            .text_size(px(TEXT_BODY_SM))
+                            .text_color(ui.text_secondary)
+                            .child("测试中…"),
+                    ),
+                    Some(ServerTestState::Ok { detail, ms }) => Some(
+                        div()
+                            .text_size(px(TEXT_BODY_SM))
+                            .text_color(ui.accent)
+                            .child(format!("✓ {detail}（{ms}ms）")),
+                    ),
+                    Some(ServerTestState::Failed { reason, ms }) => Some(
+                        div()
+                            .text_size(px(TEXT_BODY_SM))
+                            .text_color(ui.danger)
+                            .child(format!("✗ {reason}（{ms}ms）")),
+                    ),
+                    None => None,
+                }),
+        )
         // 可选字段折叠：私钥/编码/分组/跳板/备注默认收起，弹窗不再一屏排满
         .child(
             div()
@@ -14674,6 +15137,61 @@ pub(crate) fn totp_countdown_color(ratio: f32, ui: &UiPalette) -> Hsla {
     }
 }
 
+/// 倒计时条宽曲线（纯函数，动画帧按钟直算）：**1s 一格、秒内 smoothstep
+/// 滑动**——灵动岛式「流水减少」：每秒起步缓、中段快、收尾再减速，而不是
+/// 匀速收缩或整秒硬跳。
+///
+/// smoothstep（3t²−2t³）是刻意的：t=1 终点值恰为下一格 t=0 起点值（(s−1)/p），
+/// **格间 C0 连续**——接缝处无速度突变的顿挫感；线性 t 也连续但观感就是普通
+/// 匀速；ease-in/out 二次曲线同样无缝，smoothstep 是同族里最平缓的一档。
+pub(crate) fn totp_bar_ratio(period_secs: u64, at: SystemTime) -> f32 {
+    let Ok(elapsed) = at.duration_since(std::time::UNIX_EPOCH) else {
+        return 0.0;
+    };
+    if period_secs == 0 {
+        return 0.0;
+    }
+    let total = elapsed.as_secs_f64();
+    let whole = total.floor() as u64;
+    let frac = (total - whole as f64) as f32;
+    // 剩余整秒数（1..=period，ceil 语义）；秒内进度 frac 0→1 期间，条从
+    // s/p 平滑滑向 (s−1)/p。周期边界 s 从 1 跳回 period = 回满，与码换代同步。
+    let remaining_whole = period_secs - whole % period_secs;
+    let eased = frac * frac * (3.0 - 2.0 * frac);
+    ((remaining_whole as f32 - eased) / period_secs as f32).clamp(0.0, 1.0)
+}
+
+/// 动态码倒计时条独立小视图：动画逐帧驱动只 notify 本视图。根因——gpui
+/// `request_animation_frame` notify 的是 current_view（vendored window.rs），
+/// with_animation 若挂在 WorkspaceView 树里，动画帧会把整个工作区拖进
+/// 满帧全量重渲染（所有窗格/侧栏/泵每帧重跑），实测键盘/回车响应被明显
+/// 拖慢；拆出后每帧只重渲染这根 4px 条。宽度/分色在 render 内按钟直算
+/// （render 只在本视图被 notify——即每个动画帧——时重跑，语义同逐帧）。
+pub(crate) struct TotpCountdownBar {
+    period_secs: u64,
+}
+
+impl Render for TotpCountdownBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::AnimationExt as _;
+        let ui = laterterm_ui::active_palette(cx);
+        let ratio = totp_bar_ratio(self.period_secs, SystemTime::now());
+        let color = totp_countdown_color(ratio, &ui);
+        div()
+            .w(relative(ratio))
+            .h_full()
+            .rounded_sm()
+            .bg(color)
+            // repeat 仅当「持续请求动画帧」的驱动；宽度无状态按钟重算，
+            // oneshot 重启闪动坑（tokens.rs 注记）对本形态免疫。
+            .with_animation(
+                "totp-bar-anim",
+                gpui::Animation::new(Duration::from_secs(1)).repeat(),
+                |bar, _delta| bar,
+            )
+    }
+}
+
 /// 右面板「动态码」区：条目卡片直显动态码（点击复制，倒计时条分色）；
 /// 密钥缓存按需后台加载，不整表克隆 totp。
 fn render_totp_section(
@@ -14706,6 +15224,11 @@ fn render_totp_section(
     // 条目先克隆：循环体内要可变借用 workspace（缓存 ensure_loading +
     // 后台加载派发），不能与 settings.totp 的迭代借用共存
     let entries = workspace.settings.totp.clone();
+    // 缓存对账：删掉的条目其倒计时条子视图一并清出（子视图含动画帧循环）。
+    let live_names: HashSet<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    workspace
+        .totp_bars
+        .retain(|name, _| live_names.contains(name.as_str()));
     panel.children(entries.iter().map(|entry| {
         let name = entry.name.clone();
         let pending_delete = delete_dialog.as_deref() == Some(entry.name.as_str());
@@ -14731,7 +15254,8 @@ fn render_totp_section(
                     SystemTime::now(),
                 ) {
                     Ok(code) => {
-                        let remaining = code.valid_for.as_secs() as f32;
+                        // 亚秒精度：倒计时条随真实余量线性收缩，不再一秒一跳
+                        let remaining = code.valid_for.as_secs_f32();
                         let ratio = (remaining / entry.period as f32).clamp(0.0, 1.0);
                         (format_totp_code(&code.code), ui.text, None, ratio)
                     }
@@ -14785,6 +15309,25 @@ fn render_totp_section(
                             .truncate()
                             .text_color(ui.text)
                             .child(entry.name.clone()),
+                    )
+                    .child(
+                        sidebar_icon_button(
+                            format!("totp-{name}-qr"),
+                            "icons/qr-code.svg",
+                            ui.accent,
+                            Some("totp-qr"),
+                            ui,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let name = name.clone();
+                                move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.show_totp_qr(&name, cx)
+                                }
+                            }),
+                        ),
                     )
                     .child(
                         sidebar_icon_button(
@@ -14899,8 +15442,25 @@ fn render_totp_section(
             })
             // 行3：倒计时条（Ready 才画；分色随剩余比例收窄变红）。
             // 与上方码行的间距用外距——padding 会吃掉 4px 容器的内容高度
-            // （border-box），内条 h_full 变 0，整条只剩底槽看不见
+            // （border-box），内条 h_full 变 0，整条只剩底槽看不见。
+            // 行3：倒计时条（Ready 才画）。条本体 = 独立子视图（见
+            // TotpCountdownBar）：动画逐帧驱动只 notify 子视图，不再把整个
+            // 工作区拖进满帧重渲染（键盘/回车卡顿根因）。实例按 (名称,
+            // period) 缓存复用——父 render 每帧跑，不得反复 cx.new。
             .when(hint.is_none(), |card| {
+                let period = entry.period;
+                let bar = match workspace.totp_bars.get(name.as_str()) {
+                    Some((cached_period, bar)) if *cached_period == period => bar.clone(),
+                    _ => {
+                        let bar = cx.new(|_| TotpCountdownBar {
+                            period_secs: period,
+                        });
+                        workspace
+                            .totp_bars
+                            .insert(name.clone(), (period, bar.clone()));
+                        bar
+                    }
+                };
                 card.child(
                     div()
                         .mt_1()
@@ -14909,7 +15469,7 @@ fn render_totp_section(
                         .rounded_sm()
                         .bg(ui.hover_bg)
                         .overflow_hidden()
-                        .child(div().h_full().rounded_sm().bg(countdown).w(relative(ratio))),
+                        .child(bar),
                 )
             })
             .when_some(entry.shortcut.clone(), |card, shortcut| {
@@ -16883,6 +17443,54 @@ fn unix_time_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// 服务器连通探测（「测试连接」按钮）：TCP connect_timeout 5 秒，成功后读
+/// SSH 横幅（read_timeout 2 秒）——横幅以 `SSH-` 开头即确认 SSH 服务；无
+/// 横幅但 TCP 通（非标端口上的其它服务）仍算可达。域名解析失败/连接失败
+/// 返回原因。直连、不带认证：认证正确性需真实凭据链，且探测不应有触发
+/// 账户锁定的副作用。放后台线程调用（最长阻塞约 7 秒）。
+pub(crate) fn probe_server_tcp(host: &str, port: u16) -> ServerTestState {
+    use std::io::Read as _;
+    use std::net::ToSocketAddrs;
+    let started = std::time::Instant::now();
+    let addresses = match (host, port).to_socket_addrs() {
+        Ok(addresses) => addresses.collect::<Vec<_>>(),
+        Err(error) => {
+            return ServerTestState::Failed {
+                reason: format!("域名解析失败: {error}"),
+                ms: started.elapsed().as_millis(),
+            };
+        }
+    };
+    let mut last_error = String::from("无可用地址");
+    for sock_addr in addresses {
+        match std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5)) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut banner = [0u8; 48];
+                let read = stream.read(&mut banner).unwrap_or(0);
+                let text = String::from_utf8_lossy(&banner[..read]).trim().to_string();
+                let ms = started.elapsed().as_millis();
+                if text.starts_with("SSH-") {
+                    let version = text.lines().next().unwrap_or("").trim().to_string();
+                    return ServerTestState::Ok {
+                        detail: format!("SSH 服务 {version}"),
+                        ms,
+                    };
+                }
+                return ServerTestState::Ok {
+                    detail: "TCP 可达（未见 SSH 横幅）".into(),
+                    ms,
+                };
+            }
+            Err(error) => last_error = format!("{error}"),
+        }
+    }
+    ServerTestState::Failed {
+        reason: last_error,
+        ms: started.elapsed().as_millis(),
+    }
+}
+
 /// 历史文件戳 (长度, mtime)：mtime 取不到记 None。文件不存在 = None。多实例靠
 /// 戳的变化判断「别的进程写过」——长度兜住粗粒度 mtime，mtime 兜住等长改写。
 fn history_file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
@@ -18145,7 +18753,7 @@ mod exit_regression_tests {
                 "Enter 应在光标处（文末）插入换行"
             );
         });
-        workspace.update_in(cx, |view, _, cx| view.confirm_paste(cx));
+        workspace.update_in(cx, |view, window, cx| view.confirm_paste(window, cx));
         workspace.read_with(cx, |view, _| {
             assert!(view.paste_confirm.is_none(), "「粘贴」按钮确认并关弹窗");
         });
@@ -18154,6 +18762,18 @@ mod exit_regression_tests {
             b"echo a\nrm -rf /tmp/x\n\n".to_vec(),
             "确认粘的是编辑后的 textarea 现值"
         );
+        // 焦点归还回归：确认后焦点必须回到终端窗格——弹窗卸载时 textarea
+        // 的 focus_handle 一并消失，不归还则后续按键全部落空（用户实测
+        // 「粘贴后键盘不响应、回车几十秒才出来」）。
+        workspace.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focused_terminal()
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window),
+                "确认粘贴后焦点必须归还终端窗格"
+            );
+        });
 
         workspace.update_in(cx, |view, window, cx| {
             // 尾回车单行命令（"rm -rf x\n"）：lines()==1 但含换行，是护栏核心场景
@@ -18226,7 +18846,7 @@ mod exit_regression_tests {
             area.update(cx, |area, cx| {
                 area.set_value("echo only-this\nrm -rf /tmp/x", cx)
             });
-            view.confirm_paste(cx);
+            view.confirm_paste(window, cx);
             assert_eq!(
                 *written.lock().unwrap(),
                 b"echo only-this\nrm -rf /tmp/x".to_vec(),
@@ -18236,7 +18856,7 @@ mod exit_regression_tests {
             // 有尾回车：不编辑时确认 = 原文逐字节（textarea 编辑保真，不丢结构）
             written.lock().unwrap().clear();
             view.begin_paste(pane, window, cx);
-            view.confirm_paste(cx);
+            view.confirm_paste(window, cx);
             assert_eq!(*written.lock().unwrap(), b"echo a\necho b\necho c".to_vec());
 
             // 用户手动删掉尾回车 → 尊重编辑结果，不补尾
@@ -18248,7 +18868,7 @@ mod exit_regression_tests {
                 .and_then(|state| state.text_area.as_ref())
                 .expect("编辑区应存在");
             area.update(cx, |area, cx| area.set_value("echo a\necho b", cx));
-            view.confirm_paste(cx);
+            view.confirm_paste(window, cx);
             assert_eq!(*written.lock().unwrap(), b"echo a\necho b".to_vec());
             view.cancel_paste(window, cx);
             for pane in &view.panes {
@@ -18275,7 +18895,7 @@ mod exit_regression_tests {
                     .is_none(),
                 "超上限应退回只读预览，不实例化多行编辑区"
             );
-            view.confirm_paste(cx);
+            view.confirm_paste(window, cx);
             assert_eq!(*written.lock().unwrap(), big.as_bytes().to_vec());
             for pane in &view.panes {
                 pane.session.close();
@@ -21870,13 +22490,308 @@ mod reconnect_tests {
 /// 命令历史接线测试：采集通道泵 → 提示符门控 → 内存表 → 防抖落盘；首帧加载、
 /// 读盘失败不写盘、多实例合并、墓碑、设置卡的开关与清空。
 ///
+/// 动态码二维码识别/回显的 UI 链路用例：识别回填走假 job（不碰真实剪贴板/
+/// 屏幕权限），回显弹窗走密钥缓存注入（不碰真实密钥环）。子模块特权访问
+/// totp_secrets.states / totp_fields 私有字段。
+#[cfg(test)]
+mod totp_qr_tests {
+    use super::{RightPanelTab, ToastKind, TotpSecretState, WorkspaceView};
+    use gpui::{ClipboardItem, Entity, TestAppContext, VisualTestContext};
+
+    /// 构造前注入默认 StartupSettings（口径同其它测试模块）。
+    fn inject(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(crate::Settings::default()));
+    }
+
+    /// 打开「新建动态码」弹窗（字段已建）。
+    fn open_totp_dialog(
+        cx: &mut TestAppContext,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        inject(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update_in(cx, |view, window, cx| {
+            view.edit_totp(None, window, cx);
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    /// 识别回填：假 job 返回 otpauth 链接 → 「密钥」框拿到原文（保存管线
+    /// 之后自己解析参数，此处只认链路）。
+    #[gpui::test]
+    fn scan_fills_secret_field_with_picked_text(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_totp_dialog(cx);
+        let uri = "otpauth://totp/box?secret=JBSWY3DPEHPK3PXP&issuer=box".to_string();
+        workspace.update_in(cx, |view, _window, cx| {
+            view.run_totp_scan(move || Ok(vec![uri.clone()]), "剪贴板", cx);
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |view, cx| {
+            assert!(!view.totp_scan_running, "识别结束复位忙碌态");
+            let field = &view
+                .totp_fields
+                .iter()
+                .find(|(label, _)| label == "密钥")
+                .expect("弹窗必有密钥字段")
+                .1;
+            assert_eq!(
+                field.read(cx).value(),
+                "otpauth://totp/box?secret=JBSWY3DPEHPK3PXP&issuer=box"
+            );
+            assert!(view.totp_error.is_none());
+            close_sessions(view);
+        });
+    }
+
+    /// 识别无候选：弹窗错误行给口径提示，字段保持空。
+    #[gpui::test]
+    fn scan_without_carriers_sets_error_line(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_totp_dialog(cx);
+        workspace.update_in(cx, |view, _window, cx| {
+            view.run_totp_scan(|| Ok(vec![]), "剪贴板", cx);
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |view, cx| {
+            let error = view.totp_error.clone().unwrap_or_default();
+            assert!(error.contains("没有识别到"), "got {error}");
+            let field = &view
+                .totp_fields
+                .iter()
+                .find(|(l, _)| l == "密钥")
+                .unwrap()
+                .1;
+            assert_eq!(field.read(cx).value(), "");
+            close_sessions(view);
+        });
+    }
+
+    /// 回显弹窗：密钥缓存 Ready → 生成 PNG 打开弹窗；关闭（Esc 同款）归位。
+    #[gpui::test]
+    fn qr_dialog_opens_from_ready_secret_and_dismisses(cx: &mut TestAppContext) {
+        inject(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _| {
+            view.settings.totp.push(laterterm_config::TotpEntry {
+                name: "jump-server".into(),
+                ..laterterm_config::TotpEntry::default()
+            });
+            view.totp_secrets.states.insert(
+                "jump-server".into(),
+                TotpSecretState::Ready("JBSWY3DPEHPK3PXP".into()),
+            );
+        });
+        workspace.update_in(cx, |view, _window, cx| {
+            view.show_totp_qr("jump-server", cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.totp_qr_dialog.is_some(), "Ready 密钥应打开回显弹窗");
+        });
+        assert!(
+            cx.debug_bounds("totp-qr-image").is_some(),
+            "二维码图必须渲染"
+        );
+        workspace.update_in(cx, |view, window, cx| {
+            view.dismiss_totp_qr(window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.totp_qr_dialog.is_none(), "关闭后归位");
+            close_sessions(view);
+        });
+    }
+
+    /// 回显前置：缓存 Missing → toast 且不开窗（Loading/Failed 同口径）。
+    #[gpui::test]
+    fn qr_dialog_requires_ready_secret(cx: &mut TestAppContext) {
+        inject(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _| {
+            view.settings.totp.push(laterterm_config::TotpEntry {
+                name: "no-secret".into(),
+                ..laterterm_config::TotpEntry::default()
+            });
+            view.totp_secrets
+                .states
+                .insert("no-secret".into(), TotpSecretState::Missing);
+        });
+        workspace.update_in(cx, |view, _window, cx| {
+            view.show_totp_qr("no-secret", cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.totp_qr_dialog.is_none(), "Missing 不得开窗");
+            assert!(
+                view.notice_toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.kind == ToastKind::Danger),
+                "应有错误 toast"
+            );
+            close_sessions(view);
+        });
+    }
+
+    fn close_sessions(view: &WorkspaceView) {
+        for pane in &view.panes {
+            pane.session.close();
+        }
+    }
+
+    /// 倒计时条 = 独立缓存子视图（TotpCountdownBar）：页签可见即建、跨帧
+    /// 同一实体句柄。回归「with_animation 挂在 WorkspaceView 树 → 动画帧
+    /// notify 整个工作区、满帧全量重渲染拖慢键盘/回车」的卡顿根因。
+    #[gpui::test]
+    fn countdown_bar_uses_cached_child_view(cx: &mut TestAppContext) {
+        inject(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, cx| {
+            view.right_panel = true;
+            view.right_panel_tab = RightPanelTab::Totp;
+            view.settings.totp.push(laterterm_config::TotpEntry {
+                name: "jump-server".into(),
+                ..laterterm_config::TotpEntry::default()
+            });
+            view.totp_secrets.states.insert(
+                "jump-server".into(),
+                TotpSecretState::Ready("JBSWY3DPEHPK3PXP".into()),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let first_id = workspace.read_with(cx, |view, _| {
+            let (period, bar) = view
+                .totp_bars
+                .get("jump-server")
+                .expect("页签可见应已建条子视图");
+            assert_eq!(*period, 30);
+            bar.entity_id()
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            let (_, bar) = view.totp_bars.get("jump-server").unwrap();
+            assert_eq!(
+                bar.entity_id(),
+                first_id,
+                "父 render 每帧重跑也不得重建条实体"
+            );
+        });
+    }
+
+    /// 识别回填 → otpauth 链接的 label 自动填进名称框（截图场景：jump-server）；
+    /// 名称已有值时不覆盖。
+    #[gpui::test]
+    fn scan_autofills_name_from_otpauth_label(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_totp_dialog(cx);
+        let uri = "otpauth://totp/jump-server?secret=2VH4L5KVHOSBBWLZNJTLV7A".to_string();
+        workspace.update_in(cx, |view, _window, cx| {
+            view.run_totp_scan(move || Ok(vec![uri.clone()]), "剪贴板", cx);
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |view, cx| {
+            let field = |label: &str| {
+                view.totp_fields
+                    .iter()
+                    .find(|(name, _)| name == label)
+                    .expect("弹窗字段齐备")
+                    .1
+                    .clone()
+            };
+            assert_eq!(
+                field("名称").read(cx).value(),
+                "jump-server",
+                "label 自动填名称"
+            );
+            assert_eq!(
+                field("密钥").read(cx).value(),
+                "otpauth://totp/jump-server?secret=2VH4L5KVHOSBBWLZNJTLV7A"
+            );
+        });
+        // 名称已有值：再识别不覆盖用户输入。
+        workspace.update(cx, |view, cx| {
+            let field = |label: &str| {
+                view.totp_fields
+                    .iter()
+                    .find(|(name, _)| name == label)
+                    .unwrap()
+                    .1
+                    .clone()
+            };
+            field("名称").update(cx, |field, cx| field.set_value("我的名字", cx));
+            view.run_totp_scan(
+                || Ok(vec!["otpauth://totp/another?secret=ABCDEF".to_string()]),
+                "剪贴板",
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |view, cx| {
+            let field = &view
+                .totp_fields
+                .iter()
+                .find(|(name, _)| name == "名称")
+                .unwrap()
+                .1;
+            assert_eq!(field.read(cx).value(), "我的名字", "已填名称不得覆盖");
+            close_sessions(view);
+        });
+    }
+
+    /// 手动粘贴 otpauth 链接（走 CommandTextChanged 订阅）同样自动填名称；
+    /// 粘贴裸密钥不触发。
+    #[gpui::test]
+    fn pasting_otpauth_secret_autofills_name(cx: &mut TestAppContext) {
+        let (workspace, cx) = open_totp_dialog(cx);
+        let secret_field = workspace.read_with(cx, |view, _| {
+            view.totp_fields
+                .iter()
+                .find(|(label, _)| label == "密钥")
+                .unwrap()
+                .1
+                .clone()
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            secret_field.read(cx).focus_handle().focus(window);
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "otpauth://totp/prod-box?secret=JBSWY3DPEHPK3PXP".into(),
+        ));
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+        workspace.update(cx, |view, cx| {
+            let name = &view
+                .totp_fields
+                .iter()
+                .find(|(label, _)| label == "名称")
+                .unwrap()
+                .1;
+            assert_eq!(name.read(cx).value(), "prod-box", "粘贴链接应自动填名称");
+        });
+        // 裸密钥：名称不动（上一步已填，也不该被清）。
+        cx.write_to_clipboard(ClipboardItem::new_string("JBSWY3DPEHPK3PXP".into()));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        cx.run_until_parked();
+        workspace.update(cx, |view, cx| {
+            let name = &view
+                .totp_fields
+                .iter()
+                .find(|(label, _)| label == "名称")
+                .unwrap()
+                .1;
+            assert_eq!(name.read(cx).value(), "prod-box");
+            close_sessions(view);
+        });
+    }
+}
+
 /// 历史文件只落在各自的临时目录（cfg(test) 下未注入 history_path 即不读不写），
 /// 绝不触碰用户真实状态目录。首帧渲染发生在 `add_window_view` 内部，所以「启动
 /// 加载」类用例统一经 [`open_workspace`] 在构造之后、首帧之前注入路径。
 #[cfg(test)]
 mod history_tests {
     use super::{
-        PaneId, ServerEntry, SettingsSection, SshLink, ToastKind, WorkspaceView, unix_time_secs,
+        PaneId, RightPanelTab, ServerEntry, SettingsSection, SshLink, ToastKind, WorkspaceView,
+        unix_time_secs,
     };
     use gpui::{Entity, Modifiers, MouseDownEvent, TestAppContext, VisualTestContext, px};
     use laterterm_config::history::HISTORY_FILE_NAME;
@@ -22012,6 +22927,47 @@ mod history_tests {
             assert!(
                 view.history_file().is_none(),
                 "未注入路径：history_file() 为 None，不读不写"
+            );
+            close_sessions(view);
+        });
+    }
+
+    /// (1.5) 启动装载 N 条后打开历史页签：面板视图必须重建出同数行。
+    /// 回归：ensure_history_loaded 曾只在意「丢坏行」——干净装载把
+    /// history_view_dirty 清回 false，视图停在构造时的空快照上，角标读内存表
+    /// 显示 N、列表却永远「没有匹配的命令」。
+    #[gpui::test]
+    fn startup_load_rebuilds_panel_view(cx: &mut TestAppContext) {
+        let dir = TempDir::new("startup-load-view");
+        std::fs::write(
+            dir.history_path(),
+            format!(
+                "{}\n{}\n{}\n",
+                entry_line("ls -la", 1),
+                entry_line("uptime", 2),
+                entry_line("df -h", 3)
+            ),
+        )
+        .unwrap();
+        let (workspace, cx) = open_workspace(cx, dir.path());
+        workspace.update_in(cx, |view, _window, cx| {
+            view.right_panel = true;
+            view.right_panel_tab = RightPanelTab::History;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(view.history.len(), 3, "内存表已从磁盘装载");
+            assert!(!view.history_view_dirty, "页签可见即已在渲染期消费脏标记");
+            let view_texts: Vec<&str> = view
+                .history_view
+                .iter()
+                .map(|row| row.text.as_ref())
+                .collect();
+            assert_eq!(
+                view_texts,
+                ["df -h", "uptime", "ls -la"],
+                "视图 = 最新在前全表"
             );
             close_sessions(view);
         });

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/laterterm-app", "crates/laterterm-config", "crates/laterterm-core", "crates/laterterm-deepin", "crates/laterterm-local", "crates/laterterm-secrets", "crates/laterterm-ssh", "crates/laterterm-termview", "crates/laterterm-transfer", "crates/laterterm-ui", "crates/laterterm-xshell"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["crazykun <jilikun@gmail.com>"]
@@ -43,6 +43,11 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 # 回滚搜索正则模式：lock 已含 regex 1.13.1（bindgen/env_filter/gpui_util 等
 # 反向依赖引入），直接依赖零新增 crate。正则不自造轮子（同 VT 仿真口径）。
 regex = "1"
+# TOTP 二维码：rqrr 解码（剪贴板/截图里的二维码），qrcodegen 生成（条目回显）。
+# image 0.25 已在 lock（gpui 传递依赖），直接声明不引入第二份。
+rqrr = "0.11"
+qrcodegen = "1.8"
+image = { version = "0.25", default-features = false, features = ["png"] }
 laterterm-core = { path = "crates/laterterm-core" }
 laterterm-local = { path = "crates/laterterm-local" }
 laterterm-secrets = { path = "crates/laterterm-secrets" }

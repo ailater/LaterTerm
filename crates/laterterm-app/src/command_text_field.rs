@@ -2,7 +2,7 @@ use gpui::{
     Bounds, Context, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Render, Styled, UTF16Selection, Window, anchored, canvas,
-    deferred, div, prelude::FluentBuilder, px,
+    deferred, div, prelude::FluentBuilder, px, svg,
 };
 use laterterm_ui::tokens::{H_CTRL, TEXT_BODY_SM};
 use laterterm_ui::{UiPalette, active_palette, menu_item, overlay_shadow, tint_hsla};
@@ -30,6 +30,8 @@ pub(crate) struct CommandTextField {
     placeholder: String,
     /// 掩码模式（密码/密钥输入）：显示圆点，占位提示保持明文。
     masked: bool,
+    /// 掩码字段的明文可见态（眼睛钮切换）；仅 masked 时有意义。
+    reveal: bool,
     /// 字段在窗口中的几何（paint 期由 canvas 回写）；点击定位与右键菜单换算用。
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// 右键菜单原点（相对字段左上角）；None = 关闭。
@@ -68,6 +70,7 @@ impl CommandTextField {
             marked_range: None,
             placeholder: placeholder.into(),
             masked: false,
+            reveal: false,
             bounds: Rc::new(Cell::new(None)),
             context_menu: None,
             focused: false,
@@ -230,9 +233,10 @@ impl CommandTextField {
         start..end
     }
 
-    /// 渲染用文本（掩码模式返回等量圆点；字符数与原文一致）。
+    /// 渲染用文本（掩码模式且未点眼睛时返回等量圆点；字符数与原文一致，
+    /// 鼠标定位换算依赖该性质）。
     fn display_text(&self) -> String {
-        if self.masked {
+        if self.masked && !self.reveal {
             "\u{2022}".repeat(self.text.chars().count())
         } else {
             self.text.clone()
@@ -584,7 +588,9 @@ impl Render for CommandTextField {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .child(item(cx, "粘贴", |field, cx| field.paste_clipboard(cx)))
-                            .when(!self.masked, |menu| {
+                            // 明文可见（非掩码或已点眼睛）时开放复制/剪切；
+                            // 打码态禁复制防密钥经剪贴板泄漏。
+                            .when(!self.masked || self.reveal, |menu| {
                                 menu.child(item(cx, "复制", |field, cx| field.copy_selection(cx)))
                                     .child(item(cx, "剪切", |field, cx| field.cut_selection(cx)))
                             })
@@ -600,13 +606,57 @@ impl Render for CommandTextField {
             );
         }
 
+        // 掩码字段右侧的明文可见切换（眼睛钮）：stop_propagation 防触发
+        // 字段的光标定位；图标随态切换（eye=当前打码，eye-off=当前明文）。
+        let reveal_toggle = self.masked.then(|| {
+            div()
+                .id("field-reveal")
+                .debug_selector(|| "field-reveal".into())
+                .flex_shrink_0()
+                .size(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(ui.hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.reveal = !this.reveal;
+                        this.caret_on = true;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    svg()
+                        .path(if self.reveal {
+                            "icons/eye-off.svg"
+                        } else {
+                            "icons/eye.svg"
+                        })
+                        .size(px(12.0))
+                        .text_color(ui.text_secondary),
+                )
+        });
+        // 文本内容统一收进可收缩内层（flex_1 + min_w(0) + overflow_hidden）：
+        // flex 子项默认 min-width:auto，长内容会撑破输入框（掩码长密钥实测
+        // 溢出弹窗）；内层裁剪后光标/选区随内容一起被裁，宽度恒守框内。
         if self.text.is_empty() {
+            let mut inner = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .overflow_hidden();
             if show_caret {
-                field = field.child(caret_bar(&ui));
+                inner = inner.child(caret_bar(&ui));
             }
-            field = field
+            inner = inner
                 .text_color(ui.text_muted)
                 .child(self.placeholder.clone());
+            field = field.child(inner).children(reveal_toggle);
             return self.with_error_hint(field, &ui);
         }
 
@@ -614,31 +664,40 @@ impl Render for CommandTextField {
         let collapsed = sel_start == sel_end;
         let start_byte = self.byte_offset(sel_start);
         let end_byte = self.byte_offset(sel_end);
+        // 掩码且未点眼睛时打点；reveal 态显示明文（display_text 同步换算）。
+        let hide = self.masked && !self.reveal;
         let mask = |segment: &str| "\u{2022}".repeat(segment.chars().count());
-        let head = if self.masked {
+        let head = if hide {
             mask(&self.text[..start_byte])
         } else {
             self.text[..start_byte].to_string()
         };
-        let mid = if self.masked {
+        let mid = if hide {
             mask(&self.text[start_byte..end_byte])
         } else {
             self.text[start_byte..end_byte].to_string()
         };
-        let tail = if self.masked {
+        let tail = if hide {
             mask(&self.text[end_byte..])
         } else {
             self.text[end_byte..].to_string()
         };
         let caret_leading = self.reversed || collapsed;
-        field = field.text_color(ui.text).child(head);
+        let mut inner = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .text_color(ui.text)
+            .child(head);
         if show_caret && caret_leading {
-            field = field.child(caret_bar(&ui));
+            inner = inner.child(caret_bar(&ui));
         }
         if !collapsed {
             // 选区：accent 低透明底 + 主文字（原 0x3B4661/0xE0E6F5 固定色的
             // 主题化等值迁移）。
-            field = field.child(
+            inner = inner.child(
                 div()
                     .bg(tint_hsla(ui.accent, 0x3A))
                     .text_color(ui.text)
@@ -646,9 +705,10 @@ impl Render for CommandTextField {
             );
         }
         if show_caret && !caret_leading {
-            field = field.child(caret_bar(&ui));
+            inner = inner.child(caret_bar(&ui));
         }
-        field = field.child(tail);
+        inner = inner.child(tail);
+        field = field.child(inner).children(reveal_toggle);
         self.with_error_hint(field, &ui)
     }
 }
@@ -835,6 +895,42 @@ mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string("平台粘贴".into()));
         cx.simulate_keystrokes("secondary-a secondary-v");
         field.read_with(cx, |field, _| assert_eq!(field.value(), "平台粘贴"));
+    }
+
+    /// 掩码字段：默认打码；点眼睛切明文、再点回打码；钮上点击被
+    /// stop_propagation 拦住，不得触发字段的光标定位（selection 不动）。
+    #[gpui::test]
+    fn masked_field_eye_toggle_switches_reveal(cx: &mut TestAppContext) {
+        let (field, cx) = cx.add_window_view(|_, cx| CommandTextField::new("s3cret-value", "", cx));
+        field.update(cx, |field, _| field.masked = true);
+        cx.update(|window, cx| {
+            field.read(cx).focus_handle().focus(window);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        let dots = "\u{2022}".repeat(12);
+        field.read_with(cx, |field, _| {
+            assert!(!field.reveal);
+            assert_eq!(field.display_text(), dots, "默认打码");
+        });
+        let before = field.read_with(cx, |field, _| field.selection.clone());
+        let bounds = cx
+            .debug_bounds("field-reveal")
+            .expect("掩码字段必须渲染眼睛钮");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        field.read_with(cx, |field, _| {
+            assert!(field.reveal);
+            assert_eq!(field.display_text(), "s3cret-value", "明文可见");
+            assert_eq!(field.selection, before, "钮上点击不得移动光标");
+        });
+        let bounds = cx.debug_bounds("field-reveal").expect("再点时钮仍在");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        field.read_with(cx, |field, _| {
+            assert!(!field.reveal);
+            assert_eq!(field.display_text(), dots, "回到打码");
+        });
     }
 
     /// 鼠标按住拖拽必须能全选文本（回归「只能 Ctrl+A 全选，鼠标拖不出选区」）。
