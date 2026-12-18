@@ -4090,19 +4090,26 @@ impl WorkspaceView {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
-        let Some(target) = (if up {
-            index.checked_sub(1)
-        } else {
-            Some(index + 1).filter(|target| *target < self.tabs.len())
-        }) else {
+        let len = self.tabs.len();
+        if len < 2 {
             return;
+        }
+        // 环绕移动：首行上移跳末行、末行下移回首行——会话行的上下箭头恒在，
+        // 末行不再「缺一个按钮」造成误读（用户实测反馈）
+        let target = if up {
+            (index + len - 1) % len
+        } else {
+            (index + 1) % len
         };
-        // 让位邻居：上移时上邻下移一格（视觉起使偏移为正），下移对称
+        // 让位邻居：上移时上邻下移一格（视觉起使偏移为正），下移对称；
+        // 环绕跳转（target 与 index 不相邻）没有相邻邻居可让位，跳过动画
+        let adjacent = target + 1 == index || index + 1 == target;
         let neighbor = self.tabs[target].id;
         let sign = if up { 1.0 } else { -1.0 };
         if Self::reorder_tabs(&mut self.tabs, tab_id, target) {
             self.bump_layout_epoch();
-            if let Some(shift) = Self::dragged_slot_shift(TabDragAxis::Vertical, tab_id) {
+            if adjacent && let Some(shift) = Self::dragged_slot_shift(TabDragAxis::Vertical, tab_id)
+            {
                 *self.tab_slide_offsets.entry(neighbor).or_insert(0.0) += sign * shift;
                 self.ensure_tab_slide_anim(cx);
             }
@@ -13090,66 +13097,61 @@ fn left_sidebar(
                                         .bg(ui.danger),
                                 )
                             })
-                            // 上移/下移箭头：hover 显示，点击沿列表移一格
-                            // （首行无上箭头、末行无下箭头；拦截冒泡防触发
-                            // 行激活与拖拽起点）
+                            // 上移/下移箭头：hover 显示，点击沿列表移动一格
+                            // 并环绕（首行上移跳末行、末行下移回首行），因此
+                            // 两箭头恒渲染（拦截冒泡防触发行激活与拖拽起点）
                             // 上移/下移：Unicode 字形 → arrow-up/down 线性图标
                             // （A5）；容器自带唯一 group 做 hover 提亮
-                            .when(index > 0, |row| {
-                                row.child(
-                                    div()
-                                        .group(format!("sb-up-{}", id.0))
-                                        .px_1()
-                                        .opacity(0.0)
-                                        .group_hover("session-row", |style| style.opacity(1.0))
-                                        .cursor_pointer()
-                                        .hover(|style| style.opacity(1.0))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.move_tab_vertical(id, true, cx);
+                            .child(
+                                div()
+                                    .group(format!("sb-up-{}", id.0))
+                                    .px_1()
+                                    .opacity(0.0)
+                                    .group_hover("session-row", |style| style.opacity(1.0))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(1.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.move_tab_vertical(id, true, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path("icons/arrow-up.svg")
+                                            .size(px(ICON_SM))
+                                            .text_color(ui.text_secondary)
+                                            .group_hover(format!("sb-up-{}", id.0), |style| {
+                                                style.text_color(ui.text)
                                             }),
-                                        )
-                                        .child(
-                                            svg()
-                                                .path("icons/arrow-up.svg")
-                                                .size(px(ICON_SM))
-                                                .text_color(ui.text_secondary)
-                                                .group_hover(format!("sb-up-{}", id.0), |style| {
-                                                    style.text_color(ui.text)
-                                                }),
-                                        ),
-                                )
-                            })
-                            .when(index + 1 < tab_labels.len(), |row| {
-                                row.child(
-                                    div()
-                                        .group(format!("sb-down-{}", id.0))
-                                        .px_1()
-                                        .opacity(0.0)
-                                        .group_hover("session-row", |style| style.opacity(1.0))
-                                        .cursor_pointer()
-                                        .hover(|style| style.opacity(1.0))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.move_tab_vertical(id, false, cx);
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .group(format!("sb-down-{}", id.0))
+                                    .px_1()
+                                    .opacity(0.0)
+                                    .group_hover("session-row", |style| style.opacity(1.0))
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(1.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.move_tab_vertical(id, false, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path("icons/arrow-down.svg")
+                                            .size(px(ICON_SM))
+                                            .text_color(ui.text_secondary)
+                                            .group_hover(format!("sb-down-{}", id.0), |style| {
+                                                style.text_color(ui.text)
                                             }),
-                                        )
-                                        .child(
-                                            svg()
-                                                .path("icons/arrow-down.svg")
-                                                .size(px(ICON_SM))
-                                                .text_color(ui.text_secondary)
-                                                .group_hover(
-                                                    format!("sb-down-{}", id.0),
-                                                    |style| style.text_color(ui.text),
-                                                ),
-                                        ),
-                                )
-                            })
+                                    ),
+                            )
                             // 关闭钮统一图标钮（原文本「×」，A5）：随行悬停显现
                             .child(icon_button(
                                 format!("sb-close-{}", id.0),
@@ -20569,9 +20571,10 @@ mod tab_drag_tests {
         assert!(steps >= 8, "收敛不应一帧完成（否则没有滑动观感）");
     }
 
-    /// 侧栏箭头：上移/下移各交换一格并在边界钳制；顺序变更落盘快照。
+    /// 侧栏箭头：上移/下移各交换一格并在列表边界环绕（首尾相接）；
+    /// 顺序变更落盘快照。
     #[gpui::test]
-    fn move_tab_vertical_swaps_with_boundary_clamp(cx: &mut TestAppContext) {
+    fn move_tab_vertical_wraps_around_boundaries(cx: &mut TestAppContext) {
         inject_default_startup_settings(cx);
         let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
         workspace.update_in(cx, |view, window, cx| {
@@ -20580,12 +20583,20 @@ mod tab_drag_tests {
             let ids: Vec<TabId> = view.tabs.iter().map(|t| t.id).collect();
             let (a, b, c) = (ids[0], ids[1], ids[2]);
 
-            // 首行上移：钳制不重排
+            // 首行上移：环绕跳末行（箭头恒在，边界不再钳制）
             view.move_tab_vertical(a, true, cx);
             assert_eq!(
                 view.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![b, c, a],
+                "首行上移应环绕到末行"
+            );
+
+            // a（现末行）下移：环绕回首行 → [a, b, c]
+            view.move_tab_vertical(a, false, cx);
+            assert_eq!(
+                view.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
                 vec![a, b, c],
-                "首行上移应被钳制"
+                "末行下移应环绕回首行"
             );
 
             // a 下移一格 → [b, a, c]
@@ -20596,15 +20607,22 @@ mod tab_drag_tests {
                 "下移应与后一行交换"
             );
 
-            // 末行（c）下移：钳制不重排
+            // 末行（c）下移：环绕回首行 → [c, b, a]
             view.move_tab_vertical(c, false, cx);
             assert_eq!(
                 view.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
-                vec![b, a, c],
-                "末行下移应被钳制"
+                vec![c, b, a],
+                "末行下移应环绕回首行"
             );
 
-            // a 再上移一格回原位 → [a, b, c]
+            // c 再上移一格回末位 → [b, a, c]
+            view.move_tab_vertical(c, true, cx);
+            assert_eq!(
+                view.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                vec![b, a, c]
+            );
+
+            // a 上移一格回原位 → [a, b, c]
             view.move_tab_vertical(a, true, cx);
             assert_eq!(
                 view.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
