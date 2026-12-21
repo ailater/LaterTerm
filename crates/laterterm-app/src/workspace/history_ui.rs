@@ -307,13 +307,44 @@ pub(super) fn history_section(
         .flex_col()
         .px_2()
         .pb_3()
-        // 搜索框（懒建于上方；debug_selector 供测试取界）
+        // 搜索框（懒建于上方；debug_selector 供测试取界）+ 右侧 ✕ 清空钮：
+        // 有搜索词才显示，一键还原全量列表。set_value 不发 CommandTextChanged
+        // （不伪造编辑事件），故订阅之外直接复位 history_query 并置脏重建；
+        // 清空后焦点归还输入框（继续输入是高频后续动作）。
         .child(
             div()
                 .debug_selector(|| "history-search".into())
                 .pb_1()
+                .flex()
+                .items_center()
+                .gap_1()
                 .when_some(workspace.history_search.clone(), |bar, field| {
-                    bar.child(field)
+                    bar.child(div().flex_1().min_w(px(0.0)).child(field))
+                })
+                .when(!workspace.history_query.is_empty(), |bar| {
+                    bar.child(
+                        sidebar_icon_button(
+                            "history-search-clear",
+                            "icons/close.svg",
+                            ui.accent,
+                            None,
+                            &ui,
+                            "清空搜索",
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(field) = this.history_search.clone() {
+                                    field.update(cx, |field, cx| field.set_value("", cx));
+                                    field.read(cx).focus_handle().focus(window);
+                                }
+                                this.history_query.clear();
+                                this.history_view_dirty = true;
+                                cx.notify();
+                            }),
+                        ),
+                    )
                 }),
         )
         // 工具行
@@ -352,6 +383,7 @@ pub(super) fn history_section(
                         ui.accent,
                         Some("history-fill"),
                         &ui,
+                        "填入（不执行）",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -365,6 +397,7 @@ pub(super) fn history_section(
                         ui.accent,
                         Some("history-run"),
                         &ui,
+                        "执行",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -378,6 +411,7 @@ pub(super) fn history_section(
                         ui.accent,
                         Some("history-copy"),
                         &ui,
+                        "复制",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -391,6 +425,7 @@ pub(super) fn history_section(
                         ui.danger,
                         Some("history-delete"),
                         &ui,
+                        "删除",
                     )
                     .on_mouse_down(
                         MouseButton::Left,

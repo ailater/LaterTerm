@@ -888,7 +888,7 @@ impl BuiltinAction {
         (Self::SplitVertical, "ctrl+k", "上下分屏"),
         (Self::PanePrevious, "ctrl+shift+[", "上一个窗格"),
         (Self::PaneNext, "ctrl+shift+]", "下一个窗格"),
-        (Self::Search, "ctrl+shift+f", "回滚搜索"),
+        (Self::Search, "ctrl+shift+f", "搜索"),
         (Self::Broadcast, "ctrl+shift+b", "广播输入"),
         (Self::LeftPanel, "ctrl+b", "切换左侧导航"),
     ];
@@ -4565,7 +4565,7 @@ impl WorkspaceView {
         items.push(item(
             &ui,
             cx,
-            "搜索回滚内容",
+            "搜索",
             true,
             Box::new(move |this, _, cx| {
                 if let Some(pane) = this.pane(menu_pane) {
@@ -10659,13 +10659,29 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        // 粘贴确认弹窗：Esc 取消（textarea 未拦 Esc，冒泡到此）；焦点在
-        // 多行编辑区时其余按键全部放行给 textarea（Enter 换行、输入/选区/
-        // 剪贴板），无焦点则吞掉（模态语义）。确认走「粘贴」按钮——Enter
-        // 在 textarea 里是换行，不再绑定确认。
+        // 粘贴确认弹窗：Esc 取消（textarea 未拦 Esc，冒泡到此）。回车双形态
+        // 随 paste_enter_confirm——发送态（默认）：Enter 直接确认（编辑/只读
+        // 皆可）、Ctrl/⌘+Enter 放行给 textarea 换行；换行态相反。其余按键：
+        // 焦点在多行编辑区时放行（输入/选区/剪贴板），无焦点则吞掉（模态
+        // 语义）。本处理器挂捕获阶段（capture_key_down），先于 textarea 的
+        // 元素监听，确认键在此消费后 textarea 收不到。
         if self.paste_confirm.is_some() {
+            let is_enter = matches!(event.keystroke.key.as_str(), "enter" | "return");
+            let plain_enter = is_enter && event.keystroke.modifiers == gpui::Modifiers::default();
+            // Ctrl（Linux/Windows）与 ⌘（macOS）都算加速键；Shift/Alt 组合
+            // 不算——放行给 textarea 走换行路径。
+            let accel_enter = is_enter
+                && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.shift;
             if plain_escape {
                 self.cancel_paste(window, cx);
+            } else if (plain_enter && self.settings.appearance.paste_enter_confirm)
+                || (accel_enter && !self.settings.appearance.paste_enter_confirm)
+            {
+                self.confirm_paste(window, cx);
+                cx.stop_propagation();
+                return;
             } else if self.paste_field_focused(window, cx) {
                 return;
             }
@@ -10916,11 +10932,12 @@ impl WorkspaceView {
             event,
             &self.effective_builtin_shortcut(BuiltinAction::Search),
         ) {
-            // 回滚搜索打开已从 termview 硬编码提升到此（capture 先于终端
-            // 键盘分发）：唯一入口，改绑即生效，旧默认键随覆盖失效
+            // 搜索开关已从 termview 硬编码提升到此（capture 先于终端键盘
+            // 分发）：唯一入口，改绑即生效，旧默认键随覆盖失效。二段语义：
+            // 二次按下关闭（查询词存档，重开回填），Esc/✕ 仍可单独关
             if !event.is_held {
                 self.focused_terminal()
-                    .update(cx, |view, cx| view.open_search(cx));
+                    .update(cx, |view, cx| view.toggle_search(cx));
             }
             cx.stop_propagation();
         }
@@ -11615,6 +11632,7 @@ impl Render for WorkspaceView {
                                     reveal_on_group: None,
                                     danger_hover: false,
                                     disabled: false,
+                                    tooltip: Some("切换侧边栏".into()),
                                 },
                                 cx.listener(Self::toggle_left_panel),
                             ))
@@ -11808,6 +11826,7 @@ impl Render for WorkspaceView {
                                                     reveal_on_group: Some("tab".into()),
                                                     danger_hover: true,
                                                     disabled: false,
+                                                    tooltip: Some("关闭标签页".into()),
                                                 },
                                                 cx.listener(move |this, _, window, cx| {
                                                     this.request_close_tab(id, window, cx)
@@ -11838,6 +11857,7 @@ impl Render for WorkspaceView {
                                     reveal_on_group: None,
                                     danger_hover: false,
                                     disabled: false,
+                                    tooltip: Some("新建标签页".into()),
                                 },
                                 cx.listener(Self::new_tab),
                             ))
@@ -11859,6 +11879,7 @@ impl Render for WorkspaceView {
                             reveal_on_group: None,
                             danger_hover: false,
                             disabled: false,
+                            tooltip: Some("水平分屏".into()),
                         },
                         cx.listener(|this, _event, window, cx| {
                             cx.stop_propagation();
@@ -11874,6 +11895,7 @@ impl Render for WorkspaceView {
                             reveal_on_group: None,
                             danger_hover: false,
                             disabled: false,
+                            tooltip: Some("垂直分屏".into()),
                         },
                         cx.listener(|this, _event, window, cx| {
                             cx.stop_propagation();
@@ -11889,6 +11911,7 @@ impl Render for WorkspaceView {
                             reveal_on_group: None,
                             danger_hover: false,
                             disabled: false,
+                            tooltip: Some("切换工具面板".into()),
                         },
                         cx.listener(Self::toggle_right_panel),
                     ))
@@ -11901,6 +11924,7 @@ impl Render for WorkspaceView {
                             reveal_on_group: None,
                             danger_hover: false,
                             disabled: false,
+                            tooltip: Some("设置".into()),
                         },
                         cx.listener(|this, _, window, cx| this.toggle_settings(Some(window), cx)),
                     ))
@@ -11915,6 +11939,7 @@ impl Render for WorkspaceView {
                                     reveal_on_group: None,
                                     danger_hover: false,
                                     disabled: false,
+                                    tooltip: Some("最小化".into()),
                                 },
                                 cx.listener(Self::minimize),
                             ))
@@ -11927,6 +11952,7 @@ impl Render for WorkspaceView {
                                     reveal_on_group: None,
                                     danger_hover: false,
                                     disabled: false,
+                                    tooltip: Some("最大化/还原".into()),
                                 },
                                 cx.listener(Self::zoom),
                             ))
@@ -11939,6 +11965,7 @@ impl Render for WorkspaceView {
                                     reveal_on_group: None,
                                     danger_hover: false,
                                     disabled: false,
+                                    tooltip: Some("关闭窗口".into()),
                                 },
                                 cx.listener(Self::close_window),
                             ))
@@ -12430,7 +12457,7 @@ impl WorkspaceView {
                                         "窗格切换",
                                         "Ctrl+Shift+[ / ]",
                                     ))
-                                    .child(welcome_shortcut(&ui, &mono, "搜索回滚", "Ctrl+Shift+F"))
+                                    .child(welcome_shortcut(&ui, &mono, "搜索", "Ctrl+Shift+F"))
                                     .child(welcome_shortcut(
                                         &ui,
                                         &mono,
@@ -12713,6 +12740,7 @@ fn render_layout(
                         reveal_on_group: Some("pane".into()),
                         danger_hover: true,
                         disabled: false,
+                        tooltip: Some("关闭窗格".into()),
                     },
                     cx.listener(move |this, _event, window, cx| {
                         this.request_close_pane(close_id, false, window, cx)
@@ -12948,6 +12976,7 @@ fn left_sidebar(
                         reveal_on_group: None,
                         danger_hover: false,
                         disabled: false,
+                        tooltip: Some("新建标签页".into()),
                     },
                     cx.listener(WorkspaceView::new_tab),
                 )),
@@ -13104,12 +13133,14 @@ fn left_sidebar(
                             // （A5）；容器自带唯一 group 做 hover 提亮
                             .child(
                                 div()
+                                    .id(gpui::SharedString::from(format!("sb-up-{}", id.0)))
                                     .group(format!("sb-up-{}", id.0))
                                     .px_1()
                                     .opacity(0.0)
                                     .group_hover("session-row", |style| style.opacity(1.0))
                                     .cursor_pointer()
                                     .hover(|style| style.opacity(1.0))
+                                    .tooltip(|_, cx| laterterm_ui::label_tooltip("上移", cx))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -13129,12 +13160,14 @@ fn left_sidebar(
                             )
                             .child(
                                 div()
+                                    .id(gpui::SharedString::from(format!("sb-down-{}", id.0)))
                                     .group(format!("sb-down-{}", id.0))
                                     .px_1()
                                     .opacity(0.0)
                                     .group_hover("session-row", |style| style.opacity(1.0))
                                     .cursor_pointer()
                                     .hover(|style| style.opacity(1.0))
+                                    .tooltip(|_, cx| laterterm_ui::label_tooltip("下移", cx))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -13162,6 +13195,7 @@ fn left_sidebar(
                                     reveal_on_group: Some("session-row".into()),
                                     danger_hover: true,
                                     disabled: false,
+                                    tooltip: Some("关闭标签页".into()),
                                 },
                                 cx.listener(move |this, _, window, cx| {
                                     this.request_close_tab(id, window, cx)
@@ -13291,6 +13325,7 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                                     ui.accent,
                                     None,
                                     &ui,
+                                    "编辑",
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -13318,6 +13353,7 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                                     ui.danger,
                                     None,
                                     &ui,
+                                    "删除",
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -13886,7 +13922,8 @@ fn render_active_dialog(
     }
     // 粘贴确认弹窗（链尾）：text 是弹窗打开时的剪贴板快照，确认粘快照或
     // 其编辑结果，全程不重读剪贴板。行数 ≤ PASTE_EDITABLE_LINE_CAP 时用
-    // 单个 textarea 编辑（Enter 换行，确认走「粘贴」按钮）；超出只读预览。
+    // 单个 textarea 编辑（回车语义随 paste_enter_confirm 双形态，见
+    // on_key_down 粘贴分支）；超出只读预览。
     if let Some(state) = workspace.paste_confirm.clone() {
         let total_lines = state.text.lines().count().max(1);
         // 说明行显式主文字色：不设色会继承到近 muted 的暗灰，tokyo-night
@@ -13896,6 +13933,14 @@ fn render_active_dialog(
             total_lines
         ));
         if let Some(area) = state.text_area.clone() {
+            // 回车语义随 paste_enter_confirm 双形态：发送态 Enter 确认、
+            // Ctrl/⌘+Enter 换行；换行态相反。提示文案跟着形态走，别让
+            // 用户按错键。
+            let enter_hint = if workspace.settings.appearance.paste_enter_confirm {
+                "内容可直接修改，Enter 确认粘贴，Ctrl/⌘+Enter 换行；Esc 取消"
+            } else {
+                "内容可直接修改，Enter 换行，Ctrl/⌘+Enter 确认粘贴；Esc 取消"
+            };
             body = body
                 .child(
                     div()
@@ -13912,7 +13957,7 @@ fn render_active_dialog(
                         // 次要说明用 text_secondary：text_muted 在 tokyo-night
                         // 卡底上对比度过低，几乎不可见（用户反馈）
                         .text_color(ui.text_secondary)
-                        .child("内容可直接修改，Enter 换行；点「粘贴」确认，Esc 取消"),
+                        .child(enter_hint),
                 );
         } else {
             let mut preview = String::new();
@@ -14028,6 +14073,7 @@ fn modal_dialog(
                                 reveal_on_group: None,
                                 danger_hover: true,
                                 disabled: false,
+                                tooltip: Some("关闭".into()),
                             },
                             cancel,
                         )),
@@ -15319,6 +15365,7 @@ fn render_totp_section(
                             ui.accent,
                             Some("totp-qr"),
                             ui,
+                            "二维码",
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -15338,6 +15385,7 @@ fn render_totp_section(
                             ui.accent,
                             Some("totp-edit"),
                             ui,
+                            "编辑",
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -15364,6 +15412,7 @@ fn render_totp_section(
                             if pending_delete { ui.danger } else { ui.accent },
                             Some("totp-delete"),
                             ui,
+                            "删除",
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -15383,6 +15432,7 @@ fn render_totp_section(
                             ui.accent,
                             Some("totp-send"),
                             ui,
+                            "发送到终端",
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -15402,6 +15452,7 @@ fn render_totp_section(
                             ui.accent,
                             Some("totp-copy"),
                             ui,
+                            "复制",
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -15618,6 +15669,7 @@ fn workflow_entry_row(
                         ui.accent,
                         Some("workflow-run"),
                         ui,
+                        "执行",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -15634,6 +15686,7 @@ fn workflow_entry_row(
                         ui.text_secondary,
                         Some("workflow-edit"),
                         ui,
+                        "编辑",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -15660,6 +15713,7 @@ fn workflow_entry_row(
                         if pending_delete { ui.danger } else { ui.accent },
                         Some("workflow-delete"),
                         ui,
+                        "删除",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -16302,6 +16356,7 @@ fn server_entry_row(
                         ui.accent,
                         Some("server-connect"),
                         ui,
+                        "连接",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -16318,6 +16373,7 @@ fn server_entry_row(
                         ui.accent,
                         Some("server-split"),
                         ui,
+                        "分屏打开",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -16336,6 +16392,7 @@ fn server_entry_row(
                         ui.accent,
                         Some("server-sftp"),
                         ui,
+                        "文件传输",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -16352,6 +16409,7 @@ fn server_entry_row(
                         ui.accent,
                         Some("server-edit"),
                         ui,
+                        "编辑",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -16380,6 +16438,7 @@ fn server_entry_row(
                         ui.danger,
                         Some("server-delete"),
                         ui,
+                        "删除",
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -16498,9 +16557,15 @@ fn sidebar_icon_button(
     hover_color: gpui::Hsla,
     selector: Option<&'static str>,
     ui: &UiPalette,
-) -> gpui::Div {
+    tooltip: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
+    let tooltip_text: gpui::SharedString = tooltip.into();
+    // .id() 使元素 Stateful：tooltip 只挂 Stateful 交互元素（悬停约 0.5s
+    // 浮现，gpui 内建调度）；group 名与元素 id 同值不冲突（前者是窗口级
+    // hover 命中盒，后者是元素键）。
     let button = div()
+        .id(id.clone())
         .group(id.clone())
         .h(px(22.0))
         .w(px(22.0))
@@ -16509,6 +16574,7 @@ fn sidebar_icon_button(
         .justify_center()
         .rounded_sm()
         .hover(move |style| style.bg(ui.hover_bg))
+        .tooltip(move |_, cx| laterterm_ui::label_tooltip(tooltip_text.clone(), cx))
         .child(
             svg()
                 .path(icon)
@@ -16593,6 +16659,14 @@ fn sidebar_header(
                 reveal_on_group: None,
                 danger_hover: false,
                 disabled: false,
+                tooltip: Some(
+                    if pinned {
+                        "切换为悬浮"
+                    } else {
+                        "固定面板"
+                    }
+                    .into(),
+                ),
             },
             on_toggle_pin,
         ))
@@ -18736,33 +18810,17 @@ mod exit_regression_tests {
             pane
         });
         let written = written_slot.expect("闭包内已挂载 spy 缓冲");
-        // Enter（textarea 语义）：编辑区持有焦点，按键经真实焦点链到达
-        // textarea 插换行，弹窗不关；确认走「粘贴」按钮（confirm_paste）
+        // 发送态（paste_enter_confirm 默认 true）：编辑区持有焦点，Enter 经
+        // 真实焦点链先到 workspace 捕获处理器（capture_key_down），直接确认
+        // 关弹窗——确认键 stop_propagation，textarea 收不到。
         cx.simulate_keystrokes("enter");
-        workspace.read_with(cx, |view, cx| {
-            assert!(
-                view.paste_confirm.is_some(),
-                "Enter 在编辑区是换行，不关弹窗"
-            );
-            let area = view
-                .paste_confirm
-                .as_ref()
-                .and_then(|state| state.text_area.as_ref())
-                .expect("编辑区应存在");
-            assert_eq!(
-                area.read(cx).value(),
-                "echo a\nrm -rf /tmp/x\n\n",
-                "Enter 应在光标处（文末）插入换行"
-            );
-        });
-        workspace.update_in(cx, |view, window, cx| view.confirm_paste(window, cx));
         workspace.read_with(cx, |view, _| {
-            assert!(view.paste_confirm.is_none(), "「粘贴」按钮确认并关弹窗");
+            assert!(view.paste_confirm.is_none(), "发送态 Enter 直接确认");
         });
         assert_eq!(
             *written.lock().unwrap(),
-            b"echo a\nrm -rf /tmp/x\n\n".to_vec(),
-            "确认粘的是编辑后的 textarea 现值"
+            b"echo a\nrm -rf /tmp/x\n".to_vec(),
+            "确认粘的是 textarea 现值（未编辑即原文快照）"
         );
         // 焦点归还回归：确认后焦点必须回到终端窗格——弹窗卸载时 textarea
         // 的 focus_handle 一并消失，不归还则后续按键全部落空（用户实测
@@ -18777,6 +18835,40 @@ mod exit_regression_tests {
             );
         });
 
+        // Ctrl+Enter：发送态下是换行——放行给 textarea 插换行，弹窗不关；
+        // 随后再按 Enter 确认，粘的是含新换行的编辑结果。
+        written.lock().unwrap().clear();
+        workspace.update_in(cx, |view, window, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "echo a\nrm -rf /tmp/x\n".into(),
+            ));
+            view.begin_paste(pane, window, cx);
+            assert!(view.paste_confirm.is_some());
+        });
+        cx.simulate_keystrokes("ctrl-enter");
+        workspace.read_with(cx, |view, cx| {
+            assert!(view.paste_confirm.is_some(), "Ctrl+Enter 是换行，不关弹窗");
+            let area = view
+                .paste_confirm
+                .as_ref()
+                .and_then(|state| state.text_area.as_ref())
+                .expect("编辑区应存在");
+            assert_eq!(
+                area.read(cx).value(),
+                "echo a\nrm -rf /tmp/x\n\n",
+                "Ctrl+Enter 应在光标处（文末）插入换行"
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |view, _| {
+            assert!(view.paste_confirm.is_none(), "回弹窗后 Enter 确认");
+        });
+        assert_eq!(
+            *written.lock().unwrap(),
+            b"echo a\nrm -rf /tmp/x\n\n".to_vec(),
+            "确认粘的是编辑后的 textarea 现值"
+        );
+
         workspace.update_in(cx, |view, window, cx| {
             // 尾回车单行命令（"rm -rf x\n"）：lines()==1 但含换行，是护栏核心场景
             cx.write_to_clipboard(gpui::ClipboardItem::new_string("rm -rf x\n".into()));
@@ -18786,6 +18878,55 @@ mod exit_regression_tests {
                 "单行命令+尾回车粘贴即执行，必须弹确认"
             );
             view.cancel_paste(window, cx);
+            for pane in &view.panes {
+                pane.session.close();
+            }
+        });
+    }
+
+    /// 换行态（paste_enter_confirm=false）：回车双形态互换——Enter 放行给
+    /// textarea 插换行（不关弹窗不写 PTY），Ctrl+Enter 确认。
+    #[gpui::test]
+    fn paste_guard_newline_mode_swaps_enter_roles(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let mut written_slot: Option<Arc<std::sync::Mutex<Vec<u8>>>> = None;
+        workspace.update_in(cx, |view, window, cx| {
+            let (pane, written) = attach_paste_spy(view, window, cx);
+            written_slot = Some(Arc::clone(&written));
+            view.settings.appearance.paste_enter_confirm = false;
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("echo a\n".into()));
+            view.begin_paste(pane, window, cx);
+            assert!(view.paste_confirm.is_some());
+        });
+        let written = written_slot.expect("闭包内已挂载 spy 缓冲");
+        // Enter：放行给 textarea 插换行，弹窗不关、PTY 零写入
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |view, cx| {
+            assert!(view.paste_confirm.is_some(), "换行态 Enter 不确认");
+            let area = view
+                .paste_confirm
+                .as_ref()
+                .and_then(|state| state.text_area.as_ref())
+                .expect("编辑区应存在");
+            assert_eq!(
+                area.read(cx).value(),
+                "echo a\n\n",
+                "换行态 Enter 在 textarea 插换行"
+            );
+        });
+        assert!(written.lock().unwrap().is_empty(), "换行态 Enter 不写 PTY");
+        // Ctrl+Enter：换行态下确认，粘 textarea 现值（含插入的换行）
+        cx.simulate_keystrokes("ctrl-enter");
+        workspace.read_with(cx, |view, _| {
+            assert!(view.paste_confirm.is_none(), "换行态 Ctrl+Enter 确认");
+        });
+        assert_eq!(
+            *written.lock().unwrap(),
+            b"echo a\n\n".to_vec(),
+            "确认粘 textarea 现值"
+        );
+        workspace.update_in(cx, |view, _, _| {
             for pane in &view.panes {
                 pane.session.close();
             }
@@ -18884,9 +19025,12 @@ mod exit_regression_tests {
     fn paste_dialog_over_cap_falls_back_to_readonly(cx: &mut TestAppContext) {
         inject_default_startup_settings(cx);
         let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
-        workspace.update_in(cx, |view, window, cx| {
+        let big: String = (0..150).map(|index| format!("echo {index}\n")).collect();
+        // spy 写入缓冲提升到闭包外，供「Enter 直达确认」阶段断言共享。
+        let mut written_slot: Option<Arc<std::sync::Mutex<Vec<u8>>>> = None;
+        let pane = workspace.update_in(cx, |view, window, cx| {
             let (pane, written) = attach_paste_spy(view, window, cx);
-            let big: String = (0..150).map(|index| format!("echo {index}\n")).collect();
+            written_slot = Some(Arc::clone(&written));
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(big.clone()));
             view.begin_paste(pane, window, cx);
             assert!(
@@ -18899,6 +19043,23 @@ mod exit_regression_tests {
             );
             view.confirm_paste(window, cx);
             assert_eq!(*written.lock().unwrap(), big.as_bytes().to_vec());
+            pane
+        });
+        let written = written_slot.expect("闭包内已挂载 spy 缓冲");
+        // 发送态（默认）下 Enter 直达确认：只读预览无编辑区、焦点仍在
+        // 终端，走 on_key_down 模态分支的 plain_enter 确认。
+        written.lock().unwrap().clear();
+        workspace.update_in(cx, |view, window, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(big.clone()));
+            view.begin_paste(pane, window, cx);
+            assert!(view.paste_confirm.is_some());
+        });
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |view, _| {
+            assert!(view.paste_confirm.is_none(), "只读预览 Enter 也应确认");
+        });
+        assert_eq!(*written.lock().unwrap(), big.as_bytes().to_vec());
+        workspace.update_in(cx, |view, _, _| {
             for pane in &view.panes {
                 pane.session.close();
             }

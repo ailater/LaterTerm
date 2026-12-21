@@ -48,6 +48,9 @@ pub struct IconButtonSpec {
     pub danger_hover: bool,
     /// 禁用态：置灰、无 hover/按压/指针，不挂点击监听。
     pub disabled: bool,
+    /// 悬停提示（动作名）：Some 时悬停约 0.5s 浮现（gpui 内建延迟），
+    /// 见 [`crate::tooltip`]。图标钮无文字，纯图标必须给。
+    pub tooltip: Option<SharedString>,
 }
 
 /// 统一按钮工厂：按语义给出底色/边框/文字/hover，集中管控风格。
@@ -129,15 +132,17 @@ pub fn ui_button(
 /// 静止透明底、hover 浮现底色并提亮图标，指针光标内置。
 ///
 /// `id` 须窗口内唯一：用作 group 名（hover 时容器与 SVG 联动变色，
-/// GroupHitboxes 按名全局解析，同名会互相覆盖）；列表循环内必须带条目键
+/// GroupHitboxes 按名全局解析，同名会互相覆盖）与 Stateful 元素键
+/// （tooltip 依赖）；列表循环内必须带条目键
 /// （如 `format!("server-edit-{name}")`）。
+/// `spec.tooltip` 为动作名时悬停约 0.5s 浮现提示（gpui 内建调度）。
 pub fn icon_button(
     id: impl Into<SharedString>,
     icon: &'static str,
     ui: &UiPalette,
     spec: IconButtonSpec,
     listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     let id = id.into();
     let (icon_rest, icon_hover) = if spec.disabled {
         (ui.text_disabled, ui.text_disabled)
@@ -146,7 +151,10 @@ pub fn icon_button(
     } else {
         (ui.text_secondary, ui.text)
     };
+    // .id() 使元素 Stateful——tooltip 只挂在 Stateful 交互元素上；group
+    // 名与元素 id 同值不冲突（group 是窗口级 hover 命中盒，id 是元素键）。
     let mut button = div()
+        .id(id.clone())
         .group(id.clone())
         .size(px(spec.size))
         .flex()
@@ -160,8 +168,11 @@ pub fn icon_button(
                 .text_color(icon_rest)
                 .group_hover(id, move |style| style.text_color(icon_hover)),
         );
+    if let Some(text) = spec.tooltip {
+        button = button.tooltip(move |_, cx| crate::tooltip::label_tooltip(text.clone(), cx));
+    }
     if spec.disabled {
-        // 禁用：无 hover/按压/指针，不挂监听。
+        // 禁用：无 hover/按压/指针，不挂监听（tooltip 保留——悬停仍可知动作）。
         return button;
     }
     button = button

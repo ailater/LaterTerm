@@ -308,6 +308,7 @@ pub(crate) fn settings_overlay(
                                 reveal_on_group: None,
                                 danger_hover: true,
                                 disabled: false,
+                                tooltip: Some("关闭设置".into()),
                             },
                             close_listener,
                         )),
@@ -535,6 +536,7 @@ fn settings_appearance_body(
                 ui,
                 cx,
                 "font-size",
+                "字号",
                 |s: &mut Appearance| s.font_size = (s.font_size - 1.0).max(8.0),
                 |s: &mut Appearance| s.font_size = (s.font_size + 1.0).min(32.0),
             ),
@@ -547,6 +549,7 @@ fn settings_appearance_body(
                 ui,
                 cx,
                 "line-height",
+                "行高",
                 |s: &mut Appearance| {
                     s.line_height = ((s.line_height - 0.1) * 10.0).round() / 10.0;
                     s.line_height = s.line_height.clamp(0.8, 2.0);
@@ -565,6 +568,7 @@ fn settings_appearance_body(
                 ui,
                 cx,
                 "padding",
+                "内边距",
                 |s: &mut Appearance| s.padding = (s.padding - 1.0).max(0.0),
                 |s: &mut Appearance| s.padding = (s.padding + 1.0).min(24.0),
             ),
@@ -581,6 +585,7 @@ fn settings_appearance_body(
                 ui,
                 cx,
                 "background-opacity",
+                "背景不透明度",
                 |s: &mut Appearance| {
                     s.background_opacity = ((s.background_opacity - 0.05) * 100.0).round() / 100.0;
                     s.background_opacity = s.background_opacity.clamp(0.15, 1.0);
@@ -750,6 +755,22 @@ fn settings_font_body(
                     ("关", false),
                     appearance.confirm_multiline_paste,
                     |s: &mut Appearance, value| s.confirm_multiline_paste = value,
+                ),
+            ))
+            .child(setting_row(
+                // 确认弹窗内回车键语义：发送=Enter 直接粘贴（Ctrl/⌘+Enter
+                // 换行）；换行=Enter 换行（Ctrl/⌘+Enter 粘贴）。Esc 恒取消。
+                ui,
+                "粘贴弹窗回车键",
+                div(),
+                toggle_controls(
+                    ui,
+                    cx,
+                    "粘贴弹窗回车键",
+                    ("发送", true),
+                    ("换行", false),
+                    appearance.paste_enter_confirm,
+                    |s: &mut Appearance, value| s.paste_enter_confirm = value,
                 ),
             ))
             .child(setting_row(
@@ -1512,6 +1533,7 @@ fn reconnect_stepper_controls(
                 reveal_on_group: None,
                 danger_hover: false,
                 disabled: false,
+                tooltip: Some("重连次数 −1".into()),
             },
             cx.listener(|this, event, window, cx| {
                 this.change_reconnect_setting(event, window, cx, |s| {
@@ -1528,6 +1550,7 @@ fn reconnect_stepper_controls(
                 reveal_on_group: None,
                 danger_hover: false,
                 disabled: false,
+                tooltip: Some("重连次数 +1".into()),
             },
             cx.listener(|this, event, window, cx| {
                 this.change_reconnect_setting(event, window, cx, |s| {
@@ -2420,11 +2443,13 @@ fn settings_shortcuts_body(
 
 /// 步进控件（−/+）：SVG 线性图标钮，与标题栏同规格（icon_button）。
 /// `group` 为实例前缀：三个步进行（字号/行高/内边距）各自唯一，
-/// group 名窗口级解析，同名会互相覆盖 hover。
+/// group 名窗口级解析，同名会互相覆盖 hover。`label` 是中文名词
+/// （字号/行高/…），供悬停提示拼「减小/增大{label}」。
 fn stepper_controls(
     ui: &UiPalette,
     cx: &mut Context<WorkspaceView>,
     group: &'static str,
+    label: &'static str,
     decrease: impl Fn(&mut Appearance) + Clone + 'static,
     increase: impl Fn(&mut Appearance) + Clone + 'static,
 ) -> Div {
@@ -2440,6 +2465,7 @@ fn stepper_controls(
                 reveal_on_group: None,
                 danger_hover: false,
                 disabled: false,
+                tooltip: Some(format!("减小{label}").into()),
             },
             cx.listener(move |this, event, window, cx| {
                 this.change_setting(event, window, cx, decrease.clone());
@@ -2454,6 +2480,7 @@ fn stepper_controls(
                 reveal_on_group: None,
                 danger_hover: false,
                 disabled: false,
+                tooltip: Some(format!("增大{label}").into()),
             },
             cx.listener(move |this, event, window, cx| {
                 this.change_setting(event, window, cx, increase.clone());

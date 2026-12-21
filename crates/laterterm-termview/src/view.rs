@@ -688,6 +688,10 @@ pub struct TerminalView {
     /// 回滚搜索状态；打开时终端按键被拦截为搜索输入，不再写入 PTY。
     search: Option<SearchState>,
 
+    /// 上次搜索的查询词（close_search 存档）：重开搜索时回填并立即扫描，
+    /// 免去重复敲词。跨开关/✕/Esc 全部关闭路径保留，视图销毁即失。
+    search_last_query: String,
+
     /// 回滚搜索世代号：每次真正发起后台扫描自增；扫描完成仅世代相等才
     /// 写回（过期结果丢弃——空查询清空与关开搜索靠 bump 作废在飞扫描）。
     search_generation: u64,
@@ -886,7 +890,7 @@ fn fallback_ui_palette() -> UiPalette {
     }
 }
 
-/// 搜索栏 24px 方钮工厂（Aa / .* / W / ▲ / ▼）。
+/// 搜索栏 24px 方钮工厂（Aa / .* / W / ▲ / ▼ / ✕）。
 ///
 /// termview 本地实现：laterterm-ui 控件工厂的 ui_button / icon_button 是
 /// 30px 大档，与本搜索栏的紧凑档不符，且按钮需接入 `Context<TerminalView>`
@@ -1349,6 +1353,7 @@ impl TerminalView {
             last_motion_report: None,
             marked_text: String::new(),
             search: None,
+            search_last_query: String::new(),
             search_generation: 0,
             search_inflight: false,
             search_prev_after_write: None,
@@ -2101,7 +2106,7 @@ impl TerminalView {
 
     /// Handle mouse down events.
     ///
-    /// 左键负责 URL 打开与文本选区（单击字符 / 双击词 / 三击行），
+    /// 左键负责 URL 打开（Ctrl/⌘+左键）与文本选区（单击字符 / 双击词 / 三击行），
     /// 右键交给 [`Self::on_right_click`]。
     fn on_mouse_down(
         &mut self,
@@ -2142,24 +2147,16 @@ impl TerminalView {
         }
         // 网格点不可得（首帧渲染前）：回落本地路径。
 
-        // URL 点击：仅 Ctrl+左键才用系统浏览器打开（悬停仅下划线 + 小手光标，
-        // 不直接跳，避免误触跳转）。Ctrl+点击命中 URL 时不建立选区。
-        if event.modifiers.control
-            && let Some(origin) = self.last_content_origin
+        // URL 点击：Ctrl（Linux/Windows 惯例）或 ⌘（macOS 惯例）+左键才用
+        // 系统浏览器打开（悬停仅下划线 + 小手光标，不直接跳，避免误触跳转）。
+        // 命中 URL 时不建立选区。注意 macOS 的 Ctrl+左键被 AppKit 合成右键
+        // 事件（走 [`Self::on_right_click`]），此分支实际接的是 Linux/Windows
+        // 的 Ctrl 与 macOS 的 ⌘。
+        if (event.modifiers.control || event.modifiers.platform)
+            && let Some(url) = self.url_at_pixel(event.position)
         {
-            let cell = crate::mouse::pixel_to_cell(
-                event.position,
-                origin,
-                self.renderer.cell_width,
-                self.renderer.cell_height,
-            );
-            let row = cell.line.0.max(0) as usize;
-            let col = cell.column.0;
-            // OSC 8 显式超链接优先，回落 URL 文本自动检测
-            if let Some(url) = self.resolve_url_at(row, col) {
-                open_url(&url);
-                return;
-            }
+            open_url(&url);
+            return;
         }
 
         // 文本选区：单击字符、双击词（semantic）、三击整行。
@@ -2300,7 +2297,7 @@ impl TerminalView {
     }
 
     /// 当前格的 URL 解析统一口径：OSC 8 显式超链接优先（应用声明语义，
-    /// 展示文本可以不是 URL 形态），回落 URL 文本自动检测。Ctrl+点击 /
+    /// 展示文本可以不是 URL 形态），回落 URL 文本自动检测。Ctrl/⌘+点击 /
     /// 悬停 / 右键三条入口共用，保证跳转、下划线与右键菜单同一目标。
     ///
     /// 有意不做：超链接段非悬停时常显下划线——需要 layout_row 按超链接
@@ -2309,6 +2306,20 @@ impl TerminalView {
         self.state
             .hyperlink_span_at(row, col)
             .or_else(|| self.state.extract_url_at(row, col))
+    }
+
+    /// 点击像素落点的 URL 解析：内容原点换格后走 [`Self::resolve_url_at`]。
+    /// 左键（Ctrl/⌘+点击打开）与右键（菜单「打开链接」项）共用同一口径。
+    fn url_at_pixel(&self, position: Point<Pixels>) -> Option<String> {
+        let origin = self.last_content_origin?;
+        let cell = crate::mouse::pixel_to_cell(
+            position,
+            origin,
+            self.renderer.cell_width,
+            self.renderer.cell_height,
+        );
+        let row = cell.line.0.max(0) as usize;
+        self.resolve_url_at(row, cell.column.0)
     }
 
     /// 同 [`Self::resolve_url_at`] 但附带段列范围（悬停下划线绘制用）。
@@ -2368,17 +2379,17 @@ impl TerminalView {
     ) {
         cx.stop_propagation();
         window.focus(&self.focus_handle);
-        let url = self.last_content_origin.and_then(|origin| {
-            let cell = crate::mouse::pixel_to_cell(
-                event.position,
-                origin,
-                self.renderer.cell_width,
-                self.renderer.cell_height,
-            );
-            let row = cell.line.0.max(0) as usize;
-            // OSC 8 显式超链接优先，回落 URL 文本自动检测
-            self.resolve_url_at(row, cell.column.0)
-        });
+        let url = self.url_at_pixel(event.position);
+        // macOS 把 Ctrl+左键合成右键事件路由到这里（AppKit 惯例：NSView 收到
+        // rightMouseDown:，gpui 按 buttonNumber 报 MouseButton::Right）。终端
+        // 惯例的 Ctrl+点击打开链接必须在此拦截：按住 Ctrl 视作「打开 URL」
+        // 意图，命中直开不弹菜单；未命中（物理右键 / 空白处）回落右键菜单。
+        if event.modifiers.control
+            && let Some(url) = &url
+        {
+            open_url(url);
+            return;
+        }
         cx.emit(TerminalMenuRequested {
             position: event.position,
             url,
@@ -2738,11 +2749,14 @@ impl TerminalView {
         self.pty_write(text.as_bytes());
     }
 
-    /// 打开回滚搜索（Ctrl+Shift+F），终端保持焦点但按键转为搜索输入。
+    /// 打开搜索（Ctrl+Shift+F / 右键菜单），终端保持焦点但按键转为搜索输入。
+    /// 查询词沿用上次搜索（close_search 存档，见 [`Self::search_last_query`]），
+    /// 非空时立即发起一次扫描——重开即见上次命中，不必重新敲词。
     pub fn open_search(&mut self, cx: &mut Context<Self>) {
         if self.search.is_none() {
+            let restore = self.search_last_query.clone();
             self.search = Some(SearchState {
-                query: String::new(),
+                query: restore.clone(),
                 matches: Vec::new(),
                 current: 0,
                 case_sensitive: false,
@@ -2751,18 +2765,41 @@ impl TerminalView {
                 regex_error: None,
                 search_pending: false,
             });
+            if !restore.is_empty() {
+                // 与 Enter 提交同口径：预置挂起凭证后直接发起，跳过防抖
+                //（重开是单次动作，150ms 合并窗口无意义）
+                if let Some(search) = self.search.as_mut() {
+                    search.search_pending = true;
+                }
+                self.run_pending_search(cx);
+            }
             cx.notify();
         }
     }
 
     /// 关闭搜索并恢复终端输入。
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        // 查询词先存档再摘状态：下次 open_search 回填（开关/Esc/✕ 三条
+        // 关闭路径都汇聚于此，存档无遗漏）
+        if let Some(search) = self.search.as_ref() {
+            self.search_last_query = search.query.clone();
+        }
         if self.search.take().is_some() {
             // bump 世代：作废在飞扫描——防其完成后把旧会话的命中写进
             // 重新打开的新搜索态（同步实现无此窗口，后台化特有竞态）
             self.search_generation += 1;
             self.marked_text.clear();
             cx.notify();
+        }
+    }
+
+    /// 搜索开关（Ctrl+Shift+F 二段语义）：开着即关闭（查询词存档供重开
+    /// 回填），关着即打开。宿主工作区快捷键唯一入口。
+    pub fn toggle_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            self.close_search(cx);
+        } else {
+            self.open_search(cx);
         }
     }
 
@@ -3583,6 +3620,18 @@ impl Render for TerminalView {
                                     false,
                                     |this, cx| this.search_select_next(cx),
                                 ))
+                                .child(div().w(px(6.0)))
+                                // ✕ 关闭搜索栏（同 Esc 语义）：键盘之外的
+                                // 可见出口，点掉后焦点/选区由 close_search 收尾
+                                .child(search_bar_button(
+                                    cx,
+                                    &ui,
+                                    disabled_text,
+                                    "✕",
+                                    false,
+                                    false,
+                                    |this, cx| this.close_search(cx),
+                                ))
                                 .child(
                                     div()
                                         .ml_auto()
@@ -3592,9 +3641,9 @@ impl Render for TerminalView {
                                 ),
                         ),
                 )
-            // Aa / .* / W 三开关钮 + ▲▼ 跳转钮（24px 方钮，见
+            // Aa / .* / W 三开关钮 + ▲▼ 跳转钮 + ✕ 关闭钮（24px 方钮，见
             // search_bar_button：点击 stop_propagation 不建选区；
-            // ▲▼/Aa/.*/W 保留文本字形——SVG 图标经 AssetSource 挂
+            // ▲▼/Aa/.*/W/✕ 保留文本字形——SVG 图标经 AssetSource 挂
             // app 层，termview 无资产源可解析）
         });
 
@@ -5569,11 +5618,25 @@ mod tests {
                 first_mouse: false,
             };
             view.on_right_click(&right_down, window, cx);
+
+            // Ctrl+右键 = macOS 合成右键（Ctrl+左键被 AppKit 路由成
+            // rightMouseDown:）。未命中 URL 的空白格：回落本地菜单，不直开。
+            let ctrl_right_down = MouseDownEvent {
+                button: MouseButton::Right,
+                position: gpui::point(gpui::px(5.0), gpui::px(10.0)),
+                modifiers: Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                click_count: 1,
+                first_mouse: false,
+            };
+            view.on_right_click(&ctrl_right_down, window, cx);
         });
         // GPUI 事件经 effect flush 送达订阅者，先跑空任务队列再断言
         cx.run_until_parked();
         terminal.read_with(cx, |view, _| {
-            assert_eq!(menus.load(Ordering::SeqCst), 1, "右键仍发本地菜单请求");
+            assert_eq!(menus.load(Ordering::SeqCst), 2, "两次右键都发本地菜单请求");
             assert!(!view.has_selection(), "右键不建选区");
         });
         assert!(
@@ -6012,10 +6075,13 @@ mod tests {
             press_key(terminal, "enter", window, cx);
             assert!(terminal.search_inflight, "扫描在飞");
         });
-        // 在飞期间关闭搜索（bump 世代作废）再重新打开
+        // 在飞期间关闭搜索（bump 世代作废）再重新打开。重开本会回填上次
+        // 查询词并重扫（reopen_search_restores_last_query_and_rescans 专测），
+        // 此处显式清空存档，专测「旧会话在飞结果不写进新态」的世代门禁。
         terminal.update_in(cx, |terminal, window, cx| {
             press_key(terminal, "escape", window, cx);
             assert!(terminal.search.is_none());
+            terminal.search_last_query.clear();
             terminal.open_search(cx);
             assert_eq!(terminal.search.as_ref().unwrap().query, "");
         });
@@ -6024,6 +6090,44 @@ mod tests {
             let search = terminal.search.as_ref().unwrap();
             assert!(search.matches.is_empty(), "旧会话扫描结果不得写进新搜索态");
             assert!(!terminal.search_inflight, "在飞标记已释放");
+        });
+    }
+
+    /// 重开搜索回填上次查询词并立即扫描：toggle 二次按下关闭（查询词经
+    /// close_search 存档），再次按下重开即见上次命中，无需重敲。
+    #[gpui::test]
+    fn reopen_search_restores_last_query_and_rescans(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(Arc::new(FinishedSession), TerminalConfig::default(), cx)
+        });
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.state.process_bytes(b"ab ab\n");
+            terminal.open_search(cx);
+            terminal.replace_text_in_range(None, "ab", window, cx);
+            // Enter 消费挂起并发起扫描
+            press_key(terminal, "enter", window, cx);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(terminal.search.as_ref().unwrap().matches.len(), 2);
+        });
+        // 二次按下关闭 → 三次按下重开：查询词回填且重开即扫描
+        terminal.update(cx, |terminal, cx| {
+            terminal.toggle_search(cx);
+            assert!(terminal.search.is_none(), "二次按下关闭搜索");
+            terminal.toggle_search(cx);
+            assert_eq!(
+                terminal.search.as_ref().unwrap().query,
+                "ab",
+                "重开回填上次查询词"
+            );
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| {
+            let search = terminal.search.as_ref().unwrap();
+            assert_eq!(search.matches.len(), 2, "重开即见上次命中");
         });
     }
 

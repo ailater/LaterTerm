@@ -2,7 +2,8 @@
 //!
 //! 与 [`crate::command_text_field::CommandTextField`] 同一套 UTF-16 编辑模型
 //! （兼容 GPUI 输入法协议），三点不同：文本保留换行（粘贴/输入都不折叠）、
-//! 按行渲染选区与光标、Enter 插入换行而非提交（确认走弹窗「粘贴」按钮）。
+//! 按行渲染选区与光标、Enter 插入换行而非提交（确认键由 workspace 模态
+//! 分支按 paste_enter_confirm 双形态先行消费，「粘贴」按钮恒可用）。
 //! 无右键菜单与掩码模式——粘贴编辑用不上，减面积。
 
 use crate::command_text_field::previous_char_start;
@@ -350,9 +351,12 @@ impl PasteTextArea {
             self.paste_clipboard(cx);
             return;
         }
-        // textarea 语义：Enter 插入换行（确认走弹窗「粘贴」按钮，Esc 冒泡取消）。
-        // 必须 stop_propagation：否则 dispatch_keystroke 会把 key_char("\r")
-        // 再自动插一次（ElementInputHandler 路径），光标处多出空行。
+        // textarea 的 Enter 语义：插入换行。确认键由 workspace 捕获处理器
+        // （capture_key_down）按 paste_enter_confirm 双形态先行消费——发送态
+        // 是 plain Enter、换行态是 Ctrl/⌘+Enter，能到这里的 enter 都该插换行
+        // （Esc 冒泡取消）。必须 stop_propagation：否则 dispatch_keystroke 会
+        // 把 key_char("\r") 再自动插一次（ElementInputHandler 路径），光标处
+        // 多出空行。
         if k == "enter" {
             self.replace_selection("\n");
             cx.stop_propagation();

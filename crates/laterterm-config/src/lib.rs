@@ -169,7 +169,7 @@ pub struct PanelShortcuts {
     pub pane_previous: Option<String>,
     /// 下一个窗格；`None` = 默认 `ctrl+shift+]`。
     pub pane_next: Option<String>,
-    /// 回滚搜索；`None` = 默认 `ctrl+shift+f`。
+    /// 搜索；`None` = 默认 `ctrl+shift+f`。
     pub search: Option<String>,
     /// 广播输入开关；`None` = 默认 `ctrl+shift+b`。
     pub broadcast: Option<String>,
@@ -190,7 +190,7 @@ impl PanelShortcuts {
             ("上下分屏", &self.split_vertical),
             ("上一个窗格", &self.pane_previous),
             ("下一个窗格", &self.pane_next),
-            ("回滚搜索", &self.search),
+            ("搜索", &self.search),
             ("广播输入", &self.broadcast),
             ("左侧导航", &self.left_panel),
         ] {
@@ -266,6 +266,12 @@ pub struct Appearance {
     /// 防误粘贴即执行。默认开启；旧配置缺字段自动为 true。
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
+
+    /// 粘贴确认弹窗回车键双形态：true（默认）= Enter 直接确认粘贴、
+    /// Ctrl/⌘+Enter 换行；false = Enter 换行、Ctrl/⌘+Enter 确认。
+    /// Esc 恒为取消，与形态无关；旧配置缺字段自动为 true。
+    #[serde(default = "default_true")]
+    pub paste_enter_confirm: bool,
 
     /// 复制提示 toast：选区复制成功后窗口右下角短暂显示「已复制 N 字符」。
     /// 默认开启；旧配置缺字段自动为 true。
@@ -400,6 +406,7 @@ impl Default for Appearance {
             smooth_scrolling: true,
             copy_on_select: true,
             confirm_multiline_paste: true,
+            paste_enter_confirm: true,
             copy_toast: true,
             confirm_close_running: true,
             bell_notification: false,
@@ -1216,20 +1223,24 @@ shortcut = "  legacy shortcut  "
 
     #[test]
     fn paste_and_toast_flags_default_true_and_false_roundtrip() {
-        // 旧 settings.toml 缺 confirm_multiline_paste/copy_toast 字段 → serde 补默认 true
+        // 旧 settings.toml 缺 confirm_multiline_paste/copy_toast/paste_enter_confirm
+        // 字段 → serde 补默认 true
         let legacy: Settings = toml::from_str("[appearance]\nfont_size = 14.0\n").unwrap();
         assert!(legacy.appearance.confirm_multiline_paste);
         assert!(legacy.appearance.copy_toast);
+        assert!(legacy.appearance.paste_enter_confirm);
 
         // 显式关闭后 roundtrip 保持 false（不会被默认值覆盖）
         let path = temp_settings_path("paste-toast-flags");
         let mut settings = Settings::default();
         settings.appearance.confirm_multiline_paste = false;
         settings.appearance.copy_toast = false;
+        settings.appearance.paste_enter_confirm = false;
         settings.save_to(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert!(!loaded.appearance.confirm_multiline_paste);
         assert!(!loaded.appearance.copy_toast);
+        assert!(!loaded.appearance.paste_enter_confirm);
         std::fs::remove_file(&path).unwrap();
     }
 

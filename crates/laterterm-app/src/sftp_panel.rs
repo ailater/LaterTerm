@@ -1164,6 +1164,7 @@ pub(crate) fn sftp_overlay(
                         reveal_on_group: None,
                         danger_hover: true,
                         disabled: false,
+                        tooltip: Some("关闭 SFTP 面板".into()),
                     },
                     {
                         let dismiss = dismiss.clone();

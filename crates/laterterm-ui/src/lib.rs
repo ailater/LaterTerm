@@ -14,13 +14,16 @@
 //! - [`palette`]：语义色板 [`UiPalette`](palette::UiPalette) 与 `tint`/
 //!   `tint_hsla` 助手，基础 13 字段公式与主程序 `workspace.rs` 的
 //!   `UiColors::from_theme` 完全一致，扩展字段同族公式派生；
-//! - [`controls`]：统一按钮/图标钮/菜单项/浮层阴影工厂，集中管控风格。
+//! - [`controls`]：统一按钮/图标钮/菜单项/浮层阴影工厂，集中管控风格；
+//! - [`tooltip`]：悬停提示视图（gpui 500ms 延迟调度，本模块只出浮层本体）。
 
 pub mod controls;
 pub mod palette;
 pub mod tokens;
+pub mod tooltip;
 
 pub use controls::{
     ButtonKind, IconButtonSpec, icon_button, menu_item, overlay_shadow, setting_switch, ui_button,
 };
 pub use palette::{ActivePalette, UiPalette, active_palette, tint, tint_hsla};
+pub use tooltip::label_tooltip;
