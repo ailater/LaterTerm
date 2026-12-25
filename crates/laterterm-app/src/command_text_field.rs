@@ -6,7 +6,7 @@ use gpui::{
 };
 use laterterm_ui::tokens::{H_CTRL, TEXT_BODY_SM};
 use laterterm_ui::{UiPalette, active_palette, menu_item, overlay_shadow, tint_hsla};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -34,6 +34,10 @@ pub(crate) struct CommandTextField {
     reveal: bool,
     /// 字段在窗口中的几何（paint 期由 canvas 回写）；点击定位与右键菜单换算用。
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// paint 期实际文本样式（字体+已解析字号，canvas 回写）。点击定位必须
+    /// 用它 shape：事件期的 window.text_style() 是根样式，与字段实际渲染
+    /// 字号不一致（弹窗容器常设更小字号），用根样式换算会成字符级偏移。
+    text_metrics: Rc<RefCell<Option<(gpui::Font, Pixels)>>>,
     /// 右键菜单原点（相对字段左上角）；None = 关闭。
     context_menu: Option<gpui::Point<Pixels>>,
     /// 焦点态缓存：render 时与 `focus_handle.is_focused(window)` 对账。
@@ -72,6 +76,7 @@ impl CommandTextField {
             masked: false,
             reveal: false,
             bounds: Rc::new(Cell::new(None)),
+            text_metrics: Rc::new(RefCell::new(None)),
             context_menu: None,
             focused: false,
             caret_on: true,
@@ -170,18 +175,26 @@ impl CommandTextField {
         cx.notify();
     }
 
-    /// 根据屏幕坐标计算最近的 UTF-16 字符边界。
+    /// 根据屏幕坐标计算最近的 UTF-16 字符边界。shape 用 paint 期捕获的
+    /// 字段实际样式（见 `text_metrics`），事件期的根样式字号对不上会产
+    /// 生字符级偏差。
     fn caret_offset_at(&self, position: gpui::Point<Pixels>, window: &mut Window) -> Option<usize> {
         let bounds = self.bounds.get()?;
         let style = window.text_style();
-        let font_size = match style.font_size {
-            gpui::AbsoluteLength::Pixels(size) => size,
-            gpui::AbsoluteLength::Rems(rems) => window.rem_size() * rems.0,
+        let (font, font_size) = match self.text_metrics.borrow().clone() {
+            Some((font, size)) => (font, size),
+            None => {
+                let font_size = match style.font_size {
+                    gpui::AbsoluteLength::Pixels(size) => size,
+                    gpui::AbsoluteLength::Rems(rems) => window.rem_size() * rems.0,
+                };
+                (style.font(), font_size)
+            }
         };
         let display = self.display_text();
         let run = gpui::TextRun {
             len: display.len(),
-            font: style.font(),
+            font,
             color: style.color,
             background_color: None,
             underline: None,
@@ -517,6 +530,7 @@ impl Render for CommandTextField {
             (ui.card_bg, ui.border_strong)
         };
         let bounds_cell = self.bounds.clone();
+        let metrics_cell = self.text_metrics.clone();
         let mut field = div()
             .track_focus(&focus)
             .relative()
@@ -535,6 +549,14 @@ impl Render for CommandTextField {
                         move |bounds, _window, _cx| bounds,
                         move |bounds, _, window, cx| {
                             bounds_cell.set(Some(bounds));
+                            // paint 期样式栈正是字段渲染所用样式，在这里
+                            // 捕获字体+字号供点击定位 shape（见 text_metrics）
+                            let style = window.text_style();
+                            let font_size = match style.font_size {
+                                gpui::AbsoluteLength::Pixels(size) => size,
+                                gpui::AbsoluteLength::Rems(rems) => window.rem_size() * rems.0,
+                            };
+                            metrics_cell.replace(Some((style.font(), font_size)));
                             window.handle_input(
                                 &focus,
                                 ElementInputHandler::new(bounds, entity.clone()),
@@ -650,9 +672,8 @@ impl Render for CommandTextField {
                 .flex()
                 .items_center()
                 .overflow_hidden();
-            if show_caret {
-                inner = inner.child(caret_bar(&ui));
-            }
+            // 光标条恒占位（灭时透明），占位文案不随闪烁左右移动
+            inner = inner.child(caret_bar(&ui, show_caret));
             inner = inner
                 .text_color(ui.text_muted)
                 .child(self.placeholder.clone());
@@ -691,8 +712,10 @@ impl Render for CommandTextField {
             .overflow_hidden()
             .text_color(ui.text)
             .child(head);
-        if show_caret && caret_leading {
-            inner = inner.child(caret_bar(&ui));
+        // 光标条恒占位（位置条件不再叠 show_caret，闪烁只切透明度）——
+        // 否则后面文字随光标闪灭左右移动（布局抖动，所有输入框通病）。
+        if caret_leading {
+            inner = inner.child(caret_bar(&ui, show_caret));
         }
         if !collapsed {
             // 选区：accent 低透明底 + 主文字（原 0x3B4661/0xE0E6F5 固定色的
@@ -704,8 +727,8 @@ impl Render for CommandTextField {
                     .child(mid),
             );
         }
-        if show_caret && !caret_leading {
-            inner = inner.child(caret_bar(&ui));
+        if !caret_leading {
+            inner = inner.child(caret_bar(&ui, show_caret));
         }
         inner = inner.child(tail);
         field = field.child(inner).children(reveal_toggle);
@@ -729,9 +752,21 @@ impl CommandTextField {
     }
 }
 
-/// 光标条：细竖线，闪烁由外层控制是否渲染（accent 随主题，原 0x7DCFFF）。
-fn caret_bar(ui: &UiPalette) -> gpui::Div {
-    div().w(px(2.0)).h(px(16.0)).bg(ui.accent)
+/// 光标条：细竖线（accent 随主题，原 0x7DCFFF）。**零宽骑缝**：负外距
+/// 左右各收 1px，净占位为 0——光标骑在字符边界上（主流编辑器同款），
+/// 既不随闪烁抖动，也不把后面的文字顶开。灭时透明。
+fn caret_bar(ui: &UiPalette, visible: bool) -> gpui::Div {
+    div()
+        .w(px(2.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .ml(px(-1.0))
+        .mr(px(-1.0))
+        .bg(if visible {
+            ui.accent
+        } else {
+            gpui::transparent_black()
+        })
 }
 
 impl EntityInputHandler for CommandTextField {

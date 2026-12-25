@@ -28,7 +28,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder, px, rgb,
 };
 use laterterm_config::theme::ThemeColors;
-use laterterm_config::{Appearance, ReconnectSettings, TriggerRule};
+use laterterm_config::{AiConfig, AiProvider, Appearance, ReconnectSettings, TriggerRule};
 use laterterm_ui::tokens::{H_CTRL, H_NAV};
 use laterterm_ui::{
     ButtonKind, IconButtonSpec, UiPalette, icon_button, setting_switch, tint_hsla, ui_button,
@@ -73,6 +73,8 @@ pub(crate) enum SettingsSection {
     Terminal,
     /// 服务器。
     Servers,
+    /// AI 助手（多提供商配置条目；Key 只进密钥环，见 workspace save_ai 链路）。
+    Ai,
     /// 配置同步（WebDAV 手动备份/合并，见 webdav_sync.rs）。
     ConfigSync,
     /// macOS 权限（辅助功能/监听事件/完全磁盘访问；仅 macOS 进导航，见
@@ -92,13 +94,14 @@ impl SettingsSection {
     /// 权限节仅 macOS 进导航（非 macOS 无需授权，Linux CI 断言也按 ALL 长度
     /// 动态对位）。
     #[cfg(target_os = "macos")]
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Appearance,
         Self::Font,
         Self::Scrolling,
         Self::Shortcuts,
         Self::Terminal,
         Self::Servers,
+        Self::Ai,
         Self::ConfigSync,
         Self::Permissions,
         Self::About,
@@ -107,13 +110,14 @@ impl SettingsSection {
 
     /// 非 macOS 的导航列表：无权限节。
     #[cfg(not(target_os = "macos"))]
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Font,
         Self::Scrolling,
         Self::Shortcuts,
         Self::Terminal,
         Self::Servers,
+        Self::Ai,
         Self::ConfigSync,
         Self::About,
         Self::UpdateCheck,
@@ -128,6 +132,7 @@ impl SettingsSection {
             Self::Shortcuts => "快捷键",
             Self::Terminal => "终端",
             Self::Servers => "服务器",
+            Self::Ai => "AI",
             Self::ConfigSync => "同步",
             Self::Permissions => "权限",
             Self::About => "关于",
@@ -144,6 +149,7 @@ impl SettingsSection {
             Self::Shortcuts => "快捷键",
             Self::Terminal => "终端",
             Self::Servers => "服务器",
+            Self::Ai => "AI 助手",
             Self::ConfigSync => "配置同步",
             Self::Permissions => "macOS 权限",
             Self::About => "关于",
@@ -160,6 +166,7 @@ impl SettingsSection {
             Self::Shortcuts => "shortcuts",
             Self::Terminal => "terminal",
             Self::Servers => "servers",
+            Self::Ai => "ai",
             Self::ConfigSync => "config-sync",
             Self::Permissions => "permissions",
             Self::About => "about",
@@ -462,6 +469,10 @@ pub(crate) fn settings_content(
                     .map(IntoElement::into_any_element)
                     .collect()
             }
+            SettingsSection::Ai => settings_ai_body(workspace, ui, cx)
+                .into_iter()
+                .map(IntoElement::into_any_element)
+                .collect(),
             SettingsSection::ConfigSync => settings_config_sync_body(workspace, ui, cx)
                 .into_iter()
                 .map(IntoElement::into_any_element)
@@ -1431,6 +1442,185 @@ fn trigger_row(
         })
 }
 
+/// 「AI 助手」节：多提供商配置卡（照 trigger_card 链路）。
+fn settings_ai_body(
+    workspace: &WorkspaceView,
+    ui: &UiPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> Vec<Div> {
+    vec![ai_card(workspace, ui, cx)]
+}
+
+/// AI 配置卡：配置行（名称/提供商与模型摘要/启用开关/编辑/删除，点名称进
+/// 编辑）+「新增配置」弹窗入口 + 空态 + 卡级错误行。保存/启停/删除即时落盘；
+/// API Key 只进密钥环（`ai/{名称}`），弹窗保存链路见 workspace save_ai。
+fn ai_card(workspace: &WorkspaceView, ui: &UiPalette, cx: &mut Context<WorkspaceView>) -> Div {
+    let mut card = setting_card(ui).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .py_1()
+            .child(div().text_color(ui.text_secondary).child("AI 助手"))
+            .child(setting_button(
+                ui,
+                "新增配置",
+                false,
+                cx.listener(|this, _event, window, cx| {
+                    this.begin_ai_edit(None, window, cx);
+                }),
+            )),
+    );
+    for config in &workspace.settings.ai {
+        card = card.child(ai_row(workspace, config, ui, cx));
+    }
+    // 自动附带终端开关（[ai_tools].auto_read_terminal，默认开）：读取无
+    // 副作用（只回读屏幕可见区，不进 PTY、不执行命令），与写类命令的
+    // 逐条确认/黑名单无关——描述行把口径写清，发送路径不做首次提示。
+    card = card
+        .child(setting_row(
+            ui,
+            "自动附带终端",
+            value_chip(ui, "默认开"),
+            ai_tools_toggle_controls(
+                ui,
+                cx,
+                "ai-auto-read-terminal",
+                workspace.settings.ai_tools.auto_read_terminal,
+                |s: &mut laterterm_config::AiToolsSettings, value| s.auto_read_terminal = value,
+            )
+            .debug_selector(|| "ai-auto-read-terminal-switch".into()),
+        ))
+        .child(div().text_size(px(11.0)).text_color(ui.text_muted).child(
+            "发送时自动附带当前终端可见区给 AI（只读，不影响命令确认）；关：仅手动「+ 终端」附加",
+        ));
+    if workspace.settings.ai.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(ui.text_muted)
+                .child("暂无配置：填提供商端点与模型，即可在右面板「AI 助手」页签问答（命令仅建议，执行逐条确认）"),
+        );
+    }
+    card = card.child(div().text_size(px(11.0)).text_color(ui.text_muted).child(
+        "API Key 只写入本机密钥环（0600 secrets.json），不进 settings.toml、不随 WebDAV 同步",
+    ));
+    // 卡级错误行：启停/删除失败的落盘错误（弹窗打开时错误在弹窗内显示，
+    // 不在此重复）；trigger_card 同款就地可见口径
+    card.when(workspace.ai_dialog.is_none(), |card| {
+        card.when_some(workspace.ai_error.clone(), |card, error| {
+            card.child(dialog_error_line(ui, error))
+        })
+    })
+}
+
+/// 一条 AI 配置行：名称（点击进编辑弹窗）/ 提供商与模型摘要 / 启用开关 /
+/// 编辑钮 / 删除钮（两段确认）。行内钮一律 [`setting_button_keyed`] 传行
+/// 唯一 id，防按压态跨行串扰（A6，trigger_row 同口径）。
+fn ai_row(
+    workspace: &WorkspaceView,
+    config: &AiConfig,
+    ui: &UiPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let name = config.name.clone();
+    let draft = config.clone(); // 监听器要求 'static：带原配置克隆进编辑弹窗
+    let summary = if config.provider == AiProvider::Unknown {
+        "未知提供商（可删除，不可启用）".to_string()
+    } else {
+        let model = config.model.trim();
+        let model = if model.is_empty() {
+            "未填模型"
+        } else {
+            model
+        };
+        format!("{} · {model}", config.provider.label())
+    };
+    let confirming = workspace.ai_delete_confirm.as_deref() == Some(config.name.as_str());
+    // 名称点击与「编辑」钮两个入口各带一份原配置克隆（监听器要求 'static）
+    let draft_for_name = draft.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .py_1()
+        // 名称：点击编辑（begin_ai_edit 带原配置进弹窗）
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(96.0))
+                .overflow_hidden()
+                .text_color(ui.text)
+                .cursor_pointer()
+                .hover(|style| style.text_color(ui.accent))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, window, cx| {
+                        this.begin_ai_edit(Some(&draft_for_name), window, cx);
+                    }),
+                )
+                .child(name.clone()),
+        )
+        // 摘要：提供商 + 模型（截断防撑爆行）
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_size(px(11.0))
+                .text_color(ui.text_secondary)
+                .child(summary),
+        )
+        // 启用开关：启停即落盘（change_ai_setting）。未知提供商兜底条目
+        // 「可删除不可启用」（坏值降级），不渲染死开关改显说明
+        .child(if config.provider == AiProvider::Unknown {
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(ui.text_muted)
+                .child("不可启用")
+        } else {
+            let name = name.clone();
+            div().child(setting_switch(
+                format!("ai-{name}-switch"),
+                ui,
+                config.enabled,
+                cx.listener(move |this, event, window, cx| {
+                    this.change_ai_setting(event, window, cx, &name, |config| {
+                        config.enabled = !config.enabled;
+                    });
+                }),
+            ))
+        })
+        // 编辑：同点名称，键面入口
+        .child({
+            let name = name.clone();
+            setting_button_keyed(
+                ui,
+                format!("ai-{name}-edit"),
+                "编辑",
+                false,
+                cx.listener(move |this, _event, window, cx| {
+                    this.begin_ai_edit(Some(&draft), window, cx);
+                }),
+            )
+        })
+        // 删除：两段确认（trigger_row 同款，首击变「确认删除」），确认后
+        // 联动删密钥（delete_ai 后台执行）
+        .child({
+            let name = name.clone();
+            setting_button_keyed(
+                ui,
+                format!("ai-{name}-delete"),
+                if confirming { "确认删除" } else { "删除" },
+                false,
+                cx.listener(move |this, _event, _window, cx| {
+                    this.delete_ai(&name, cx);
+                }),
+            )
+        })
+}
+
 /// 「服务器」节：SSH 自动重连卡（开关 + 次数 stepper）+ 只读信息卡
 /// （语义不变，随单页平移）。
 fn settings_servers_body(
@@ -2263,6 +2453,12 @@ fn settings_shortcuts_body(
             "未设置（默认 Ctrl+Shift+Z）",
             BindingOwner::PaneZoom,
         ),
+        (
+            "AI 助手面板",
+            workspace.settings.shortcuts.ai_panel.as_deref(),
+            "未设置",
+            BindingOwner::AiPanel,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -2623,6 +2819,29 @@ fn quake_toggle_controls(
         current,
         cx.listener(move |this, event, window, cx| {
             this.change_quake_setting(event, window, cx, |s| apply(s, next));
+        }),
+    ))
+}
+
+/// AI 工具设置的二值开关控件：与 `toggle_controls` 同形，但落点是
+/// `[ai_tools]` 节（change_ai_tools_setting 落盘）。`key` = 行键，同
+/// toggle_controls（开关 id 以行键拼唯一，防按压态跨行串扰）。
+fn ai_tools_toggle_controls(
+    ui: &UiPalette,
+    cx: &mut Context<WorkspaceView>,
+    key: &'static str,
+    current: bool,
+    apply: impl Fn(&mut laterterm_config::AiToolsSettings, bool) + Clone + 'static,
+) -> Div {
+    // 滑动开关，口径同 toggle_controls；文字参数自新函数起就不收——
+    // 无人依赖旧签名，不留废弃包袱。
+    let next = !current;
+    div().child(setting_switch(
+        format!("{key}-switch"),
+        ui,
+        current,
+        cx.listener(move |this, event, window, cx| {
+            this.change_ai_tools_setting(event, window, cx, |s| apply(s, next));
         }),
     ))
 }

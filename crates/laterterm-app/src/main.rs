@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! LaterTerm — 跨平台 GPU 终端。
 
+mod ai_chat_input;
 mod audit;
 mod branding;
 mod command_text_field;

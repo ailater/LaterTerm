@@ -1,6 +1,6 @@
 //! laterterm-secrets — 系统密钥环封装。
 //!
-//! 密钥（TOTP 种子、未来的 SSH 凭据）只存系统密钥环，绝不写进 settings.toml。
+//! 密钥（TOTP 种子、SSH 凭据、AI API Key）只存密钥环封装，绝不写进 settings.toml。
 //! Linux 经 keyring v4 默认层走 Secret Service（gnome-keyring/kwallet）。
 //!
 //! 抽象出 [`SecretStore`] trait 是为了测试与未来可能的兜底实现（如加密文件）；
@@ -92,6 +92,14 @@ pub fn ssh_passphrase_account(name: &str) -> Result<String> {
 /// 元数据（settings.toml [sync] 段），密码本体只存密钥环，绝不落盘。
 pub fn webdav_account() -> Result<String> {
     namespaced_account("webdav", "password")
+}
+
+/// AI 助手 API Key 在密钥环中的账户名（`ai/{配置名}`，按 [[ai]] 条目名派生）。
+/// settings.toml 的 [[ai]] 只存无凭据元数据；Key 不进 settings.toml/WebDAV
+/// 同步。生产后端为本机 0600 secrets.json 文件（明文落盘权衡见 FileStore 文档），
+/// 与 TOTP/SSH 密钥同一存储路径。
+pub fn ai_account(name: &str) -> Result<String> {
+    namespaced_account("ai", name)
 }
 
 fn namespaced_account(namespace: &str, name: &str) -> Result<String> {
@@ -374,6 +382,25 @@ mod tests {
         assert!(totp_account("").is_err());
         assert!(totp_account("a/b").is_err());
         assert!(totp_account("a\nb").is_err());
+    }
+
+    #[test]
+    fn ai_account_validates_name_and_keeps_namespace_isolated() {
+        assert_eq!(ai_account("主力").unwrap(), "ai/主力");
+        assert_eq!(ai_account("  a  ").unwrap(), "ai/a");
+        assert!(ai_account("").is_err());
+        assert!(ai_account("a/b").is_err());
+        assert!(ai_account("a\nb").is_err());
+        // 独立命名空间：与 totp/ssh/webdav 同名条目互不覆盖、互不误删
+        assert_ne!(
+            ai_account("password").unwrap(),
+            totp_account("password").unwrap()
+        );
+        assert_ne!(
+            ai_account("password").unwrap(),
+            ssh_account("password").unwrap()
+        );
+        assert_ne!(ai_account("password").unwrap(), webdav_account().unwrap());
     }
 
     #[test]

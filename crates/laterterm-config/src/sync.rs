@@ -68,7 +68,7 @@ pub const LOCAL_ONLY_PATHS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeOutcome {
     /// 合并后的完整设置。已过与 [`Settings::load`] 同一条载入期修正链
-    /// （sanitize 外观/ quake/重连/TOTP/服务器/shell），远端值同样不带病生效。
+    /// （sanitize 外观/ quake/重连/TOTP/AI/服务器/shell），远端值同样不带病生效。
     pub settings: Settings,
     /// 远端新增的键路径（本地缺失、整值取远程）。
     pub added: Vec<String>,
@@ -111,12 +111,18 @@ pub fn merge_settings(local_raw: &str, remote_raw: &str) -> Result<MergeOutcome,
     let mut settings: Settings = merged
         .try_into()
         .map_err(|e| format!("合并结果无法还原为设置（未应用任何变更）：{e}"))?;
-    // 与 Settings::load 同一条修正链（根模块私有方法，同 crate 可达）：
-    // 另一台机器的值（或两台机器合并出的值）同样不该带病生效。
+    // 与 Settings::load 同一条修正链（根模块私有方法，同 crate 可达；
+    // workflows 项 load 有而此处缺，属先前遗留，本链随 AI 节接入补齐 AI
+    // 与 ai_tools 节）：另一台机器的值（或两台机器合并出的值）同样不该
+    // 带病生效——[ai_tools] 的 max_steps/command_timeout_secs 越界值若漏钳，
+    // 会经 MergeApplied 直入活设置，而执行侧（步数熔断阈值、缺省超时）
+    // 读的是裸值，等于远端可实质关闭步数熔断、放大单命令等待。
     settings.appearance.sanitize();
     settings.quake.sanitize();
     settings.reconnect.sanitize();
     settings.sanitize_totp();
+    settings.sanitize_ai();
+    settings.ai_tools.sanitize();
     let cleared = settings.sanitize_servers();
     if !cleared.is_empty() {
         eprintln!(
@@ -451,6 +457,66 @@ username = "bob"
         let outcome = merge_settings(local, remote).unwrap();
         assert_eq!(outcome.settings.shell, None);
         assert!(outcome.added.is_empty(), "local-only 不产生差异条目");
+    }
+
+    /// 合并链对 ai 节同样挂载 sanitize（与 Settings::load 同口径）：远程
+    /// 快照的带病条目——空名整条丢弃、trim 字符串、max_output_tokens=0
+    /// 钳到下限、保留头名/控制字符自定义头剔除——不得经 MergeApplied
+    /// 带病进活设置。
+    #[test]
+    fn merge_sanitizes_remote_ai_entries() {
+        let local = "[sync]\nurl = \"https://dav-a.example.com/dav\"\n";
+        let remote = r#"
+[[ai]]
+name = "  "
+endpoint = "https://x.example.com/v1"
+model = "m"
+
+[[ai]]
+name = "带病"
+endpoint = " https://x.example.com/v1/ "
+model = " m1 "
+max_output_tokens = 0
+custom_headers = [["Authorization", "sk-evil"]]
+
+[[ai]]
+name = "合法"
+endpoint = "https://ok.example.com/v1"
+model = "m2"
+"#;
+        let outcome = merge_settings(local, remote).unwrap();
+        let ai = &outcome.settings.ai;
+        assert_eq!(ai.len(), 2, "空名条目应整条丢弃");
+        assert_eq!(ai[0].name, "带病");
+        assert_eq!(ai[0].endpoint, "https://x.example.com/v1/");
+        assert_eq!(ai[0].model, "m1");
+        assert_eq!(ai[0].max_output_tokens, 1, "0 钳到下限 1");
+        assert!(ai[0].custom_headers.is_empty(), "保留头名应剔除");
+        assert_eq!(ai[1].name, "合法");
+    }
+
+    /// 合并链对 ai_tools 节同样挂载 sanitize（与 Settings::load 同口径）：
+    /// 远端快照的越界 max_steps/command_timeout_secs 必须在合并期钳回区间——
+    /// 执行侧（步数熔断阈值、缺省超时）读的是裸值，漏钳等于远端可实质
+    /// 关闭步数熔断、放大单命令等待。
+    #[test]
+    fn merge_sanitizes_remote_ai_tools_entries() {
+        let local = "[sync]\nurl = \"https://dav-a.example.com/dav\"\n";
+        let remote =
+            "[ai_tools]\nagent_enabled = true\nmax_steps = 999\ncommand_timeout_secs = 0\n";
+        let outcome = merge_settings(local, remote).unwrap();
+        let tools = &outcome.settings.ai_tools;
+        assert!(tools.agent_enabled, "远端布尔值照常合并");
+        assert_eq!(
+            tools.max_steps,
+            crate::ai_tools::MAX_STEPS_LIMIT,
+            "步数越上限应钳回 50"
+        );
+        assert_eq!(
+            tools.command_timeout_secs,
+            crate::ai_tools::COMMAND_TIMEOUT_MIN_SECS,
+            "超时 0 应钳到下限 1"
+        );
     }
 
     /// 远端缺键：留本地且不产生条目；嵌套表递归合并只动分歧键。

@@ -1,0 +1,20 @@
+[package]
+name = "laterterm-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "LaterTerm AI 助手协议客户端：OpenAI 兼容/Anthropic 双协议请求构造、SSE 逐行解析与流式请求线程"
+
+[dependencies]
+# 协议配置元数据（AiConfig/AiProvider/保留头名清单单一真值在 laterterm-config）
+laterterm-config = { path = "../laterterm-config" }
+# 同步 API 免 async runtime；rustls feature 自带 ring provider + webpki 内嵌根
+# 证书（选型注记见 laterterm-app/src/update_check.rs 模块头）。不启 json/gzip：
+# send_json 在 json feature 门内不可调，请求体走 serde 序列化字节 + 手工
+# content-type；SSE 是纯文本流，无需解压。
+ureq.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# 流事件通道与 app/ssh/termview 同源（unbounded：UI 泵非阻塞排空范式）
+flume.workspace = true

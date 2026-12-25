@@ -24,6 +24,9 @@ laterterm-core.workspace = true
 laterterm-local.workspace = true
 laterterm-secrets.workspace = true
 laterterm-ssh = { path = "../laterterm-ssh" }
+# AI 助手协议客户端（双协议 SSE）：设置页「AI」分区的「测试连接」最小请求
+# 与后续聊天页签共用。workspace 成员（配置层同链），零新增第三方 crate。
+laterterm-ai = { path = "../laterterm-ai" }
 anyhow.workspace = true
 parking_lot.workspace = true
 flume.workspace = true
@@ -34,6 +37,8 @@ regex.workspace = true
 laterterm-xshell.workspace = true
 shellexpand = "3.1.2"
 laterterm-transfer.workspace = true
+serde.workspace = true
+# 会话存档序列化（ai_sessions/*.json）
 serde_json.workspace = true
 ureq.workspace = true
 # WebDAV Basic 授权头（base64("user:pass")）：workspace 已声明（lock 与 ureq 同源
@@ -50,6 +55,9 @@ arboard.workspace = true
 rqrr.workspace = true
 qrcodegen.workspace = true
 image.workspace = true
+# AI 附加文件编码链（UTF-8 → BOM UTF-16 → GB18030）：lock 已有 0.8.44（传递
+# 依赖同源），此处引用零新增 crate。
+encoding_rs = "0.8"
 
 # Quake 全局热键（portal worker）仅 Linux：ashpd feature 并集由 workspace 声明补齐
 # （default-features=false + async-std，与 gpui 一致），async-io 供独立线程 block_on。

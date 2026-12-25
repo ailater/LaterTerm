@@ -10,6 +10,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod ai;
+pub mod ai_tools;
 pub mod commands;
 pub mod history;
 pub mod importers;
@@ -21,6 +23,8 @@ pub mod totp;
 pub mod triggers;
 pub mod workflows;
 
+pub use ai::{AiConfig, AiProvider};
+pub use ai_tools::AiToolsSettings;
 pub use commands::{CommandTemplate, normalize_shortcut, shortcut_conflicts};
 pub use history::{HistoryEntry, HistoryLog, HistorySource, HistorySourceKind, history_path};
 pub use importers::{
@@ -70,6 +74,17 @@ pub struct Settings {
     /// 本 crate 保持零 regex 依赖（见 triggers.rs 模块头注记）。
     #[serde(default)]
     pub triggers: Vec<triggers::TriggerRule>,
+    /// AI 助手配置元数据（多提供商条目）。本列表全是无凭据元数据：API Key
+    /// 只写密钥环封装（laterterm-secrets `ai/{名称}`；生产后端为本机 0600
+    /// secrets.json），绝不进 settings.toml / WebDAV 同步，故随整体同步天然
+    /// 无凭据；代理地址按各机网络环境自改，不做同步特判（见 ai.rs 模块头）。
+    #[serde(default)]
+    pub ai: Vec<ai::AiConfig>,
+    /// AI 代理模式（工具调用回路）配置。默认关（关 = 聊天请求不带 tools，
+    /// 与一期行为逐字节一致）；黑名单内置清单恒生效不可关，deny_patterns
+    /// 只能追加。见 ai_tools.rs 模块头。
+    #[serde(default)]
+    pub ai_tools: ai_tools::AiToolsSettings,
     /// Quake 下拉模式设置；热键本体由桌面端 portal 存储与改绑，
     /// 应用侧不持有键位文本，避免与桌面端真实绑定漂移。
     #[serde(default)]
@@ -175,6 +190,9 @@ pub struct PanelShortcuts {
     pub broadcast: Option<String>,
     /// 左侧导航开关；`None` = 默认 `ctrl+b`。
     pub left_panel: Option<String>,
+    /// AI 助手面板开关；`None` = 未绑定（与命令/服务器面板不同，AI 页签
+    /// 不占默认键，避免挤压终端侧 Ctrl 系约定，需要时再在设置页改绑）。
+    pub ai_panel: Option<String>,
 }
 
 impl PanelShortcuts {
@@ -193,6 +211,7 @@ impl PanelShortcuts {
             ("搜索", &self.search),
             ("广播输入", &self.broadcast),
             ("左侧导航", &self.left_panel),
+            ("AI 助手面板", &self.ai_panel),
         ] {
             if let Some(shortcut) = shortcut {
                 normalize_shortcut(shortcut).with_context(|| format!("{panel}快捷键格式不合法"))?;
@@ -496,6 +515,24 @@ impl Settings {
         before != self.triggers.len()
     }
 
+    /// 新增或按名称替换 AI 配置（upsert_trigger 同款）；API Key 不入本结构，
+    /// 由调用方写密钥环（laterterm-secrets `ai/{名称}`）。
+    pub fn upsert_ai(&mut self, config: ai::AiConfig) -> Result<()> {
+        config.validate()?;
+        if let Some(existing) = self.ai.iter_mut().find(|item| item.name == config.name) {
+            *existing = config;
+        } else {
+            self.ai.push(config);
+        }
+        Ok(())
+    }
+
+    pub fn remove_ai(&mut self, name: &str) -> bool {
+        let before = self.ai.len();
+        self.ai.retain(|config| config.name != name);
+        before != self.ai.len()
+    }
+
     pub fn command_shortcut_conflicts(&self) -> Vec<String> {
         commands::shortcut_conflicts(self.commands.iter().filter_map(|command| {
             command
@@ -539,6 +576,12 @@ impl Settings {
     /// 见 workflows::sanitize_workflow。
     fn sanitize_workflows(&mut self) {
         self.workflows.retain_mut(workflows::sanitize_workflow);
+    }
+
+    /// AI 配置载入期归一化（trim/钳制 token 上限/丢空名条目与非法自定义头），
+    /// 见 ai::sanitize_config。
+    fn sanitize_ai(&mut self) {
+        self.ai.retain_mut(ai::sanitize_config);
     }
 
     /// 新增或按名称替换工作流条目。
@@ -657,6 +700,8 @@ impl Settings {
         settings.reconnect.sanitize();
         settings.sanitize_totp();
         settings.sanitize_workflows();
+        settings.sanitize_ai();
+        settings.ai_tools.sanitize();
         let cleared_jumps = settings.sanitize_servers();
         // 载入期可见回报：措辞与导入侧（workspace「无效跳板引用已清除 N（…）」）
         // 一致。启动早于 UI、无通知通道，沿用 eprintln 先例（解析失败告警、
@@ -982,6 +1027,29 @@ mod tests {
             normalize_shortcut("  Ctrl + Shift + Z  ").unwrap(),
             "ctrl+shift+z"
         );
+    }
+
+    // AI 助手面板（ai_panel）：默认 None（不占默认键）+ 改绑往返 + 校验
+    // 走统一归一化器（非法绑定保存期即拒）。
+    #[test]
+    fn ai_panel_defaults_unbound_and_roundtrips_override() {
+        for raw in ["", "[appearance]\nfont_size = 15.0\n", "[shortcuts]\n"] {
+            let settings: Settings = toml::from_str(raw).unwrap();
+            assert_eq!(settings.shortcuts.ai_panel, None, "旧配置缺字段 = 未绑定");
+        }
+        let settings: Settings =
+            toml::from_str("[shortcuts]\nai_panel = 'Ctrl + Alt + A'\n").unwrap();
+        assert_eq!(
+            settings.shortcuts.ai_panel.as_deref(),
+            Some("Ctrl + Alt + A")
+        );
+        settings.shortcuts.validate().unwrap();
+        // 保存往返：override 原文（含空格大小写）不清洗不丢失
+        let saved = toml::to_string_pretty(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), settings);
+        // 非法绑定：validate 拒绝且不清洗原文
+        let invalid: Settings = toml::from_str("[shortcuts]\nai_panel = 'ctrl'\n").unwrap();
+        assert!(invalid.shortcuts.validate().is_err());
     }
 
     /// shell_integration：旧配置缺字段自动得 true（serde default），显式
@@ -1347,6 +1415,103 @@ shortcut = "  legacy shortcut  "
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.triggers, settings.triggers);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ai_crud_upsert_remove_and_toml_roundtrip() {
+        // 旧 settings.toml 缺 [[ai]] 段 → 空表（不缺字段报错）
+        let legacy: Settings = toml::from_str("[appearance]\nfont_size = 14.0\n").unwrap();
+        assert!(legacy.ai.is_empty());
+
+        // upsert 按名替换 + remove 删除（triggers 同款语义）
+        let mut settings = Settings::default();
+        settings
+            .upsert_ai(ai::AiConfig {
+                name: "主力".into(),
+                model: "gpt-4o-mini".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        settings
+            .upsert_ai(ai::AiConfig {
+                name: "主力".into(),
+                provider: ai::AiProvider::Anthropic,
+                model: "claude-sonnet".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(settings.ai.len(), 1);
+        assert_eq!(settings.ai[0].provider, ai::AiProvider::Anthropic);
+        assert!(settings.remove_ai("主力"));
+        assert!(!settings.remove_ai("主力"));
+        // 空名 Default 条目在 upsert 即拒绝（TriggerRule 同款）
+        assert!(settings.upsert_ai(ai::AiConfig::default()).is_err());
+
+        // TOML roundtrip：provider 字符串、自定义头二元组数组、无任何密钥字段
+        let path = temp_settings_path("ai");
+        settings
+            .upsert_ai(ai::AiConfig {
+                name: "主力".into(),
+                provider: ai::AiProvider::Anthropic,
+                endpoint: "https://relay.example.com".into(),
+                model: "claude-sonnet".into(),
+                context_window: 200_000,
+                max_output_tokens: 8192,
+                proxy: "http://127.0.0.1:7890".into(),
+                custom_headers: vec![("X-Team-Route".into(), "cn-north".into())],
+                enabled: true,
+            })
+            .unwrap();
+        settings.save_to(&path).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("[[ai]]"), "{body}");
+        assert!(body.contains("provider = \"anthropic\""), "{body}");
+        assert!(
+            !body.contains("api_key") && !body.contains("key ="),
+            "密钥不允许进 TOML: {body}"
+        );
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.ai, settings.ai);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ai_load_falls_back_unknown_provider_and_sanitizes_entries() {
+        // 手改坏文件：未知 provider 兜底 Unknown；坏条目（空名）整条丢弃；
+        // 存活条目 trim + token 钳制 + 保留头/控制字符头剔除
+        let path = temp_settings_path("ai-sanitize");
+        std::fs::write(
+            &path,
+            r#"
+[[ai]]
+name = "  正常  "
+provider = "gemini"
+model = "  m  "
+context_window = 99999999
+max_output_tokens = 0
+custom_headers = [[" authorization ", "hijack"], ["  ", "empty"], ["X-Ok", "bad\r\n"], ["  X-Trim  ", "kept"]]
+
+[[ai]]
+name = "   "
+
+[[ai]]
+name = "备胎"
+provider = "anthropic"
+model = "claude"
+"#,
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(settings.ai.len(), 2, "空名条目应整条丢弃");
+        let first = &settings.ai[0];
+        assert_eq!(first.provider, ai::AiProvider::Unknown, "坏 provider 兜底");
+        assert_eq!(first.name, "正常");
+        assert_eq!(first.model, "m");
+        assert_eq!(first.context_window, ai::MAX_TOKEN_LIMIT, "上限钳制");
+        assert_eq!(first.max_output_tokens, 1, "0 钳到 1（非合法语义）");
+        assert_eq!(first.custom_headers, vec![("X-Trim".into(), "kept".into())]);
+        assert_eq!(settings.ai[1].provider, ai::AiProvider::Anthropic);
     }
 
     #[test]

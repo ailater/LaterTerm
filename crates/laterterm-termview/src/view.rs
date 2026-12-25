@@ -2955,6 +2955,53 @@ impl TerminalView {
         Some(text)
     }
 
+    /// 终端可见区文本快照（AI 上下文附加用，AI 设计 §5.3）：只取当前
+    /// viewport，不含 scrollback——防超长内容打爆模型 context_window；
+    /// 备用屏（vim/htop 等）无「可见区即上下文」语义，返回 None
+    /// （current_prompt_line_text 同判先例）。
+    ///
+    /// 实现与 [`TerminalState::snapshot_for_search`] 同口径：`with_term`
+    /// 锁内纯复制；视口行经 `Line(row - display_offset)` 换算（回滚时视口
+    /// 映进历史区，extract_url_span_at 同款换算与越界护栏）；跳过宽字符
+    /// 占位列、NUL 规范化为空格（渲染/搜索同口径）。行尾填充空格与视口
+    /// 底部整片空行裁掉——喂给下游的是「所见文本」而非网格等宽画布
+    /// （内部空行保留，段落结构不丢）。
+    pub fn visible_text(&self) -> Option<String> {
+        self.state.with_term(|term| {
+            if term.mode().contains(TermMode::ALT_SCREEN) {
+                return None;
+            }
+            let grid = term.grid();
+            let screen_lines = grid.screen_lines();
+            let columns = grid.columns();
+            let display_offset = grid.display_offset() as i32;
+            let mut text = String::with_capacity(screen_lines * (columns + 1));
+            for row in 0..screen_lines {
+                let line = Line(row as i32 - display_offset);
+                // 越界防御：display_offset ≤ history 的不变量在先，仍按
+                // extract_url_span_at 的护栏口径显式检查——绝不在 grid[Line]
+                // 的 debug_assert（storage.rs compute_index）上 panic。
+                if line < grid.topmost_line() || line > grid.bottommost_line() {
+                    continue;
+                }
+                let grid_line = &grid[line];
+                for column in 0..columns {
+                    let cell = &grid_line[Column(column)];
+                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        continue;
+                    }
+                    // NUL 规范化：空 cell 填充 '\0' 按渲染与搜索口径记为空格
+                    text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                }
+                while text.ends_with(' ') {
+                    text.pop();
+                }
+                text.push('\n');
+            }
+            Some(text.trim_end().to_string())
+        })
+    }
+
     /// 最近一次 OSC 9;4 进度上报（ConEmu；state=0 移除后为 None）。
     /// v1 仅暴露数据——进度 UI 暂不呈现（设计阶段随 osc133 角标统一决定）。
     pub fn progress(&self) -> Option<crate::osc::ProgressState> {
@@ -7097,6 +7144,94 @@ mod tests {
             assert!(
                 probe.row_above(depth + 1).is_none(),
                 "越过历史顶返回 None 而不是触发 debug_assert"
+            );
+        });
+    }
+
+    /// visible_text 读视口口径（AI 上下文附加，AI 设计 §5.3）：宽字符以其
+    /// 起始列出现（占位列不产生伪影）、空 cell 归一空格、行尾填充与尾部
+    /// 空行裁除。
+    #[gpui::test]
+    fn visible_text_reads_viewport_with_wide_chars(cx: &mut TestAppContext) {
+        let config = TerminalConfig {
+            cols: 10,
+            rows: 4,
+            ..TerminalConfig::default()
+        };
+        let (terminal, cx) =
+            cx.add_window_view(|_, cx| TerminalView::new(Arc::new(FinishedSession), config, cx));
+        terminal.update_in(cx, |view, _window, _cx| {
+            // 首帧布局已把网格量成窗口尺寸：显式恢复 10×4
+            view.resize(10, 4);
+            // 「你」占两列（WIDE_CHAR + 占位列），「a」在第三列；行内其余
+            // cell 是 NUL 填充
+            view.state.process_bytes("你a\r\n".as_bytes());
+            assert_eq!(
+                view.visible_text().as_deref(),
+                Some("你a"),
+                "宽字符不产生伪影，行尾填充裁除"
+            );
+        });
+    }
+
+    /// visible_text 只取视口且随回滚偏移走（所见即所发口径）：底部读到最新
+    /// 三行 + 尾部空行裁除；上滚后视口移进历史区，读到滚上去的内容。
+    #[gpui::test]
+    fn visible_text_follows_display_offset(cx: &mut TestAppContext) {
+        let config = TerminalConfig {
+            cols: 10,
+            rows: 4,
+            scrollback: 8,
+            ..TerminalConfig::default()
+        };
+        let (terminal, cx) =
+            cx.add_window_view(|_, cx| TerminalView::new(Arc::new(FinishedSession), config, cx));
+        terminal.update_in(cx, |view, _window, _cx| {
+            view.resize(10, 4);
+            for i in 0..10 {
+                view.state.process_bytes(format!("line {i}\r\n").as_bytes());
+            }
+            // 10 行灌入 4 行视口：屏上 line 7/8/9 + 一行空白
+            assert_eq!(
+                view.visible_text().as_deref(),
+                Some("line 7\nline 8\nline 9"),
+                "视口底部内容，尾部空行裁除"
+            );
+            // 上滚 3 行：视口整体移进历史区（可见首行 = Line(-3) = line 4）
+            view.state.with_term_mut(|term| {
+                term.scroll_display(alacritty_terminal::grid::Scroll::Delta(3));
+            });
+            assert_eq!(
+                view.visible_text().as_deref(),
+                Some("line 4\nline 5\nline 6\nline 7"),
+                "回滚后读到的是滚上去的历史区内容"
+            );
+        });
+    }
+
+    /// 备用屏（vim/htop 等）无可附加内容：进入返回 None，退出恢复主屏内容
+    /// （current_prompt_line_text 同判先例）。
+    #[gpui::test]
+    fn visible_text_is_none_on_alt_screen(cx: &mut TestAppContext) {
+        let config = TerminalConfig {
+            cols: 10,
+            rows: 4,
+            ..TerminalConfig::default()
+        };
+        let (terminal, cx) =
+            cx.add_window_view(|_, cx| TerminalView::new(Arc::new(FinishedSession), config, cx));
+        terminal.update_in(cx, |view, _window, _cx| {
+            view.resize(10, 4);
+            view.state.process_bytes(b"primary content");
+            assert!(view.visible_text().is_some(), "主屏可读");
+            view.state.process_bytes(b"\x1b[?1049h");
+            assert_eq!(view.visible_text(), None, "备用屏返回 None");
+            view.state.process_bytes(b"\x1b[?1049l");
+            assert_eq!(
+                view.visible_text().as_deref(),
+                // 15 字符在 10 列网格软折行为两行（网格真实口径）
+                Some("primary co\nntent"),
+                "退出备用屏恢复主屏内容"
             );
         });
     }

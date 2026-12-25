@@ -14,7 +14,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use laterterm_ui::{UiPalette, active_palette, tint_hsla};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -37,6 +37,10 @@ pub(crate) struct PasteTextArea {
     font_family: Option<String>,
     /// 字段在窗口中的几何（paint 期由 canvas 回写）；点击定位换算用。
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// paint 期实际文本样式（字体+已解析字号，canvas 回写）。点击定位必须
+    /// 用它 shape：事件期的根样式与编辑区实际渲染字号不一致（此处固定
+    /// 12px），换算会成字符级偏差。
+    text_metrics: Rc<RefCell<Option<(gpui::Font, Pixels)>>>,
     focused: bool,
     caret_on: bool,
     blink_scheduled: bool,
@@ -58,6 +62,7 @@ impl PasteTextArea {
             marked_range: None,
             font_family: None,
             bounds: Rc::new(Cell::new(None)),
+            text_metrics: Rc::new(RefCell::new(None)),
             focused: false,
             caret_on: true,
             blink_scheduled: false,
@@ -212,17 +217,24 @@ impl PasteTextArea {
             .floor()
             .clamp(0.0, lines.len() as f32 - 1.0)) as usize;
         let style = window.text_style();
-        let font_size = match style.font_size {
-            gpui::AbsoluteLength::Pixels(size) => size,
-            gpui::AbsoluteLength::Rems(rems) => window.rem_size() * rems.0,
-        };
-        let font = style.font();
-        let font = match &self.font_family {
-            Some(family) => gpui::Font {
-                family: family.clone().into(),
-                ..font
-            },
-            None => font,
+        // shape 用 paint 期捕获的编辑区实际样式（含 .font_family 覆盖与
+        // 12px 字号）；事件期根样式对不上会产生字符级偏差。
+        let (font, font_size) = match self.text_metrics.borrow().clone() {
+            Some((font, size)) => (font, size),
+            None => {
+                let font_size = match style.font_size {
+                    gpui::AbsoluteLength::Pixels(size) => size,
+                    gpui::AbsoluteLength::Rems(rems) => window.rem_size() * rems.0,
+                };
+                let font = match &self.font_family {
+                    Some(family) => gpui::Font {
+                        family: family.clone().into(),
+                        ..style.font()
+                    },
+                    None => style.font(),
+                };
+                (font, font_size)
+            }
         };
         let run = gpui::TextRun {
             len: lines[row].len(),
@@ -503,6 +515,7 @@ impl Render for PasteTextArea {
         };
 
         let bounds_cell = self.bounds.clone();
+        let metrics_cell = self.text_metrics.clone();
         let font_family = self.font_family.clone();
         let mut area = div()
             .track_focus(&focus)
@@ -523,6 +536,14 @@ impl Render for PasteTextArea {
                         move |bounds, _window, _cx| bounds,
                         move |bounds, _, window, cx| {
                             bounds_cell.set(Some(bounds));
+                            // paint 期样式栈正是编辑区渲染所用样式（12px +
+                            // 字体族覆盖），捕获供点击定位 shape
+                            let style = window.text_style();
+                            let font_size = match style.font_size {
+                                gpui::AbsoluteLength::Pixels(size) => size,
+                                gpui::AbsoluteLength::Rems(rems) => window.rem_size() * rems.0,
+                            };
+                            metrics_cell.replace(Some((style.font(), font_size)));
                             window.handle_input(
                                 &focus,
                                 ElementInputHandler::new(bounds, entity.clone()),
@@ -563,8 +584,10 @@ impl Render for PasteTextArea {
                 }
             };
             row = push(row, head);
-            if show_caret && caret_here && caret_leading {
-                row = row.child(caret_bar(&ui));
+            // 光标条恒占位（位置条件不叠 show_caret，闪烁只切透明度）——
+            // 否则同行文字随光标闪灭左右移动（布局抖动，所有输入框通病）。
+            if caret_here && caret_leading {
+                row = row.child(caret_bar(&ui, show_caret));
             }
             if has_selection && !mid.is_empty() {
                 row = row.child(
@@ -574,8 +597,8 @@ impl Render for PasteTextArea {
                         .child(mid.to_string()),
                 );
             }
-            if show_caret && caret_here && !caret_leading {
-                row = row.child(caret_bar(&ui));
+            if caret_here && !caret_leading {
+                row = row.child(caret_bar(&ui, show_caret));
             }
             row = push(row, tail);
             // 空行也占一行高（尾回车后的空行可见可定位）。
@@ -586,9 +609,20 @@ impl Render for PasteTextArea {
     }
 }
 
-/// 光标条：细竖线（accent 随主题），闪烁由外层控制是否渲染。
-fn caret_bar(ui: &UiPalette) -> gpui::Div {
-    div().w(px(2.0)).h(px(16.0)).bg(ui.accent)
+/// 光标条：细竖线（accent 随主题）。**零宽骑缝**：负外距左右各收 1px，
+/// 净占位为 0——光标骑在字符边界上，不抖动也不顶开同行文字。灭时透明。
+fn caret_bar(ui: &UiPalette, visible: bool) -> gpui::Div {
+    div()
+        .w(px(2.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .ml(px(-1.0))
+        .mr(px(-1.0))
+        .bg(if visible {
+            ui.accent
+        } else {
+            gpui::transparent_black()
+        })
 }
 
 impl EntityInputHandler for PasteTextArea {

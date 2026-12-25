@@ -1,3 +1,4 @@
+use crate::ai_chat_input::{AccessoryClicked, AiChatInput, AiStopClicked, ModelSelectorClicked};
 use crate::audit::TapControl;
 use crate::branding::titlebar_logo;
 use crate::command_text_field::{CommandTextChanged, CommandTextField, FieldSubmit};
@@ -22,12 +23,15 @@ use gpui::{
     Window, anchored, canvas, deferred, div, img, prelude::FluentBuilder, px, relative, rgb, svg,
 };
 use laterterm_config::{
-    Appearance, CommandTemplate, HistoryLog, HistorySource, ServerAuthKind, ServerEntry,
-    ServersFile, Settings, Theme, ThemeRegistry, TotpAlgorithm, TotpConfig, TotpEntry,
+    AiConfig, AiProvider, Appearance, CommandTemplate, HistoryLog, HistorySource, ServerAuthKind,
+    ServerEntry, ServersFile, Settings, Theme, ThemeRegistry, TotpAlgorithm, TotpConfig, TotpEntry,
     TriggerAction, TriggerRule, WorkflowEntry, WorkflowStep, app_config_dir,
     deepin_commands_default_path, deepin_default_path, generate_code, load_deepin_commands,
     load_deepin_servers, load_xshell_sessions, normalize_shortcut, parse_secret_input,
 };
+// AI 协议客户端（双协议 SSE）：设置页「AI」分区的「测试连接」最小请求与
+// 「AI 助手」页签的聊天流式请求共用同一条链路。
+use laterterm_ai::{AiModelInfo, AiStreamEvent, ChatMessage, ToolCallRequest, ToolDefinition};
 use laterterm_core::{
     BackendKind, ProcessSnapshot, RunningProcess, SessionStreams, TerminalSession,
 };
@@ -45,18 +49,52 @@ use laterterm_ui::{
     tint_hsla, ui_button,
 };
 use notify::Watcher;
+use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // 设置面板 UI 子模块：迁移函数需访问 WorkspaceView 私有字段/方法，按 Rust
 // 可见性规则挂为 workspace 子模块（平级顶层模块不可见，见 settings_ui.rs 头注）。
+mod ai_assistant_ui;
 mod history_ui;
 mod settings_ui;
+// AI 会话数据模型（内存态）：类型定义在 ai_assistant_ui，运行时字段挂
+// WorkspaceView（见 §3.3 字段区注记）。pub(crate) 重导出供 workspace_tests.rs
+// （平级顶层模块不可直达私有子模块）测试按名构造/调用——非测试构建全量
+// 在用，无 unused_imports 告警（palette_preview cfg(test) 先例同因由）。
+pub(crate) use self::ai_assistant_ui::{
+    AiCmdConfirm, AiCmdTargetOption, AiCommand, AiCommandRun, AiConfirmSource, AiContextBlock,
+    AiContextKind, AiMessage, AiPaneOption, AiSessionFile, AiSessionSummary, AiStreamState,
+    AiToolActivity, AiToolStatus, default_cmd_target, extract_commands,
+};
+// 围栏切分渲染纯函数与段类型仅测试直呼（渲染层在子模块内部使用）；cfg(test)
+// 防非测试构建 unused_imports 告警。TOOL_* 为 §6.2 投影表定案文案常量
+// （ai_assistant_ui 定义处集中），回路投影测试按名断言。
+#[cfg(test)]
+pub(crate) use self::ai_assistant_ui::{
+    AiTextSegment, MAX_CONTEXT_CHARS, TOOL_DENIED_RESULT_TEXT, TOOL_IGNORED_RESULT_TEXT,
+    TOOL_OVERFLOW_RESULT_TEXT, TOOL_STOPPED_RESULT_TEXT, split_fenced_segments,
+};
+
+/// build_request_messages（私有入口的测试透传；投影配对不变量测试用）。
+#[cfg(test)]
+pub(crate) fn ai_assistant_ui_build_request_messages_for_test(
+    messages: &[AiMessage],
+    agent_mode: bool,
+) -> Vec<ChatMessage> {
+    ai_assistant_ui::build_request_messages(messages, agent_mode)
+}
+
+/// tool_result_projection（私有入口的测试透传；投影表 is_error/content 断言用）。
+#[cfg(test)]
+pub(crate) fn ai_assistant_ui_projection_for_test(activity: &AiToolActivity) -> (String, bool) {
+    ai_assistant_ui::tool_result_projection(activity)
+}
 pub(crate) use self::settings_ui::{
     SCROLL_SPY_EPSILON_PX, SCROLL_SPY_LEAD_PX, SettingsSection, setting_button,
     setting_button_keyed, settings_content, settings_navigation, settings_overlay,
@@ -79,6 +117,10 @@ const SPLIT_DIVIDER_SIZE: f32 = 3.0;
 /// render_layout 的 relative() 与落位估算同源。
 const NEW_SPLIT_RATIO: f32 = 0.5;
 
+/// AI 弹窗步进的 token 上限：与载入期钳制同值（laterterm-config
+/// ai::MAX_TOKEN_LIMIT 为 pub(crate) 不可跨 crate，此处按同值硬编码）。
+const AI_TOKEN_LIMIT: u32 = 2_000_000;
+
 /// WebDAV 同步任务结果（展示模型，workspace.webdav_result 的载荷）。
 /// 与 webdav_sync::SyncOutcome 一一对应；合并载荷中的 Settings 已被应用链路
 /// 消费，展示只留差异报告（UI 差异明细渲染的数据源）。
@@ -95,7 +137,10 @@ enum WebDavOutcome {
 // 主题语义色单一真值已上收 [`laterterm_ui::UiPalette`]（原 UiColors 结构、
 // lighten/darken/mix 与 ui_button/icon_button 工厂整体迁出）；本文件只消费。
 /// 窗格（pane）ID：一个终端会话的最小分屏单元。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Serialize/Deserialize：AI 会话存档里的附加块/命令卡按 pane_id 回指。
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct PaneId(pub(crate) u64);
 
 /// 标签 ID：一组窗格（含其分屏树）的容器。
@@ -543,6 +588,24 @@ enum TriggerDialog {
     },
 }
 
+/// AI 配置编辑弹窗（设置页「AI」节 AI 卡）。文本值活在 ai_fields 输入框里
+/// 保存时读回；非文本态（provider 单选 / 两个 token 数值）挂 ai_meta_draft
+/// （totp_meta_draft 同构口径）。original 为 Some = 编辑既有条目（密钥框
+/// 留空 = 保持现有密钥）。
+#[derive(Clone, Debug)]
+enum AiDialog {
+    Edit { original: Option<String> },
+}
+
+/// AI 弹窗的非文本草稿：provider 单选与两个 token 数值走芯片/步进编辑，
+/// 文本值（名称/端点/模型/代理/Key/自定义头）活在输入框里。
+#[derive(Clone, Debug)]
+struct AiDialogDraft {
+    provider: AiProvider,
+    context_window: u32,
+    max_output_tokens: u32,
+}
+
 /// 工作流步骤动作类型（编辑草稿态；保存时按 kind 映射 WorkflowStep 变体）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkflowDraftKind {
@@ -614,6 +677,7 @@ enum RightPanelTab {
     Servers,
     Workflows,
     History,
+    Assistant,
 }
 
 impl RightPanelTab {
@@ -624,15 +688,17 @@ impl RightPanelTab {
             Self::Servers => "服务器",
             Self::Workflows => "工作流",
             Self::History => "历史",
+            Self::Assistant => "AI",
         }
     }
 
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Commands,
         Self::Totp,
         Self::Servers,
         Self::Workflows,
         Self::History,
+        Self::Assistant,
     ];
 }
 
@@ -839,8 +905,8 @@ fn start_secret_migration(cx: &mut Context<WorkspaceView>) {
     .detach();
 }
 
-/// 全量迁移账号清单（动态码 + SSH 密码/口令 + WebDAV 密码）：四类共用
-/// 同一存储通道，切后端必须整体搬迁，否则未迁移类目的读取直接落空。
+/// 全量迁移账号清单（动态码 + SSH 密码/口令 + WebDAV 密码 + AI Key）：
+/// 各类共用同一存储通道，切后端必须整体搬迁，否则未迁移类目的读取直接落空。
 fn all_secret_accounts(settings: &Settings) -> Vec<String> {
     let mut accounts = Vec::new();
     for entry in &settings.totp {
@@ -859,7 +925,350 @@ fn all_secret_accounts(settings: &Settings) -> Vec<String> {
     if let Ok(account) = laterterm_secrets::webdav_account() {
         accounts.push(account);
     }
+    for config in &settings.ai {
+        if let Ok(account) = laterterm_secrets::ai_account(&config.name) {
+            accounts.push(account);
+        }
+    }
     accounts
+}
+
+/// AI 弹窗自定义头文本域 → (名, 值) 列表：每行一条 `名: 值`，按首个冒号
+/// 切分（值内冒号保留），行与名值都 trim；空行、无冒号行、空名行跳过。
+/// 合法性（保留头名/控制字符/条数上限）由 `AiConfig::validate` 在保存期
+/// 就地报错，本函数只做结构解析（纯函数，测试见 workspace_tests.rs）。
+pub(crate) fn parse_custom_headers_text(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let (name, value) = line.split_once(':')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// AI 代理模式：工具安全闸与执行器（ai-tools-design §4；步骤 3 落地闸门本体，
+// 步骤 4 回路驱动器在下方「代理模式回路」段接线）
+// ---------------------------------------------------------------------------
+
+/// 工具命令执行前置闸门判定（§4.3）。**没有 Reject 臂**：黑名单命中只升级
+/// 为人工确认，绝不端侧静默处决；真正的拒绝发生在确认弹窗（用户拒绝 → 模型
+/// 收 is_error=true 的配对结果，§6.2 投影表）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ToolGate {
+    /// 无黑名单命中 → 自动执行（仍受单行/长度/超时/停止硬约束兜底，§4.2/§6.4）。
+    Auto,
+    /// 命中黑名单 → 强制人工确认。载荷 = 命中原因（确认弹窗红字行
+    /// 「命中高危命令保护：{原因}」的数据源，§6.6）。
+    NeedsConfirm(String),
+}
+
+/// 内置高危命令黑名单（§4.3）：(命中原因, 正则)。**恒生效不可关**；用户
+/// `[ai_tools].deny_patterns` 是追加而非覆盖（AiToolsSettings 模块头）。顺序
+/// 即首中判定顺序——`sudo rm` 报「提权」而非「删除」。regex 大小写敏感、
+/// 按完整命令串匹配。
+///
+/// 词元锚点是 `(?:^|[;|&])\s*` 而非 v1 的 `^\s*`（设计复审出入 3 加固）：
+/// shell 的 `;` / `&&` / `||` 链式组合会让高危动词出现在串中段
+/// （`echo ok; sudo rm -rf /`、`cd /tmp && mkfs.ext4 /dev/sdb1`），`^\s*`
+/// 锚定对这类 LLM 最自然的组合形态全部落空。锚到分隔符边界后仍锚词元，
+/// 普通词中段不受影响（`confirm` 不命中 `rm`）。引号内的分隔符不识别——
+/// 误命中方向安全（多弹一次确认）。
+const BUILTIN_DENY_RULES: [(&str, &str); 9] = [
+    ("sudo/doas 提权", r"(?:^|[;|&])\s*(sudo|doas)\b"),
+    ("rm 删除", r"(?:^|[;|&])\s*rm\b"),
+    (
+        "mkfs/wipefs/fdisk/parted 格式化或分区",
+        r"(?:^|[;|&])\s*(mkfs(\.\w+)?|wipefs|fdisk|parted)\b",
+    ),
+    ("dd 写盘", r"(?:^|[;|&])\s*dd\b.*\bof="),
+    (
+        "shutdown/reboot/halt/poweroff/init 关机重启",
+        r"(?:^|[;|&])\s*(shutdown|reboot|halt|poweroff|init\s+0|init\s+6)\b",
+    ),
+    (
+        "chmod 777 放开（含递归）",
+        // 不锚串尾：原 `\s*/?\s*$` 只在 777 后紧跟串尾（或单个 /）才命中，
+        // `chmod -R 777 /home/user/project`、`chmod 777 /data`、
+        // `chmod -R 777 /data && echo done` 等真实递归形态全部落空自动执行。
+        // `[^;\n]` 不跨分号/换行（链式段各自独立判定）；`\b[0-7]?777\b` =
+        // 可选一位八进制前导：`0777`（与 777 同权限的等价拼写）、`4777`/
+        // `7777`（setuid 叠加）等含 777 权限位的 mode 一并命中——`1777`
+        // （sticky+777，同样全局可写）由此并入命中，多确认方向安全；纯
+        // 文件名 `777file`/`1777file`、`755`/`666` 等不误伤。
+        r"(?:^|[;|&])\s*chmod\s+[^;\n]*\b[0-7]?777\b",
+    ),
+    ("管道落 shell", r"\|\s*(sudo\s+)?(ba|z|da|k)?sh\b"),
+    ("fork 炸弹", r"\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
+    (
+        "kill/pkill/killall -9 强杀",
+        r"(?:^|[;|&])\s*(kill|pkill|killall)\b.*\s-9\b",
+    ),
+];
+
+/// 内置黑名单编译态（进程内单次编译，MASK_KEYWORD_ASSIGN LazyLock 先例）。
+/// 模式是编译期常量，语法错误按 panic 暴露——安全闸绝不允许静默空转。
+static BUILTIN_DENY_COMPILED: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    BUILTIN_DENY_RULES
+        .iter()
+        .map(|(reason, pattern)| {
+            (
+                *reason,
+                Regex::new(pattern).expect("内置黑名单正则必须可编译"),
+            )
+        })
+        .collect()
+});
+
+/// 命令分类（§4.3 纯函数，单测钉死三分：内置命中/追加命中/放行）。`extra`
+/// = 载入期已编译的用户追加黑名单（[`compile_deny_patterns`] 产物，坏正则
+/// 已剔除）。
+///
+/// **已知绕过面（如实入档，防高估黑名单强度；§4.3 + 设计复审）**：Auto 类
+/// 命令无人工确认，黑名单是唯一端侧闸门。以下形态**不在清单内、会自动执行**
+/// ——与「rm 全拦：参数形态难穷举」同一取舍，明示以供清单演进（用户
+/// `deny_patterns` 追加）：
+/// - 前缀提权变体：`env sudo …`、`command sudo …`（动词不在边界词元位）；
+/// - 解释器包裹：`bash -c "…"` / `sh -c "…"`（包裹体可携带任意上列形态）；
+/// - 非管道间接执行：`curl -o x.sh https://… && sh x.sh`（`&&` 链不命中
+///   `| sh` 管道规则）、`wget -O- … | bash` 的变体路径；
+/// - 删除类变体：`find … -delete`、`unlink`、`shred`、`mv … /dev/null`
+///   （同类工具未逐一枚举）；
+/// - 命令替换：`$(sudo …)`、反引号包裹（分隔符锚点不跨引号/替换边界；
+///   引号内分隔符的误命中方向安全——多弹一次确认）。
+///
+/// 定位声明：黑名单是**纵深防御的一层而非完备证明**——形态枚举无收敛点，
+/// 把「看似安全」的误判留给用户审查比虚假的完备声明更诚实。兜底是确认弹窗
+/// （用户可见命令全文）与活动卡全程审计；系统提示同时要求模型对破坏性操作
+/// 改用围栏块（走人工确认）。
+pub(crate) fn classify_tool_command(command: &str, extra: &[Regex]) -> ToolGate {
+    for (reason, pattern) in BUILTIN_DENY_COMPILED.iter() {
+        if pattern.is_match(command) {
+            return ToolGate::NeedsConfirm((*reason).to_string());
+        }
+    }
+    for pattern in extra {
+        if pattern.is_match(command) {
+            return ToolGate::NeedsConfirm("自定义黑名单规则".to_string());
+        }
+    }
+    ToolGate::Auto
+}
+
+/// 载入期编译用户追加黑名单：语法坏的正则「休眠」+ eprintln 告警
+/// （audit.rs compile_rules 同口径），不阻塞其余规则生效。
+pub(crate) fn compile_deny_patterns(patterns: &[String]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .filter_map(|pattern| match Regex::new(pattern) {
+            Ok(regex) => Some(regex),
+            Err(error) => {
+                eprintln!("AI 代理追加黑名单正则无效，已休眠: {pattern:?}（{error}）");
+                None
+            }
+        })
+        .collect()
+}
+
+// ----- 工具定义（发给模型的 tools；§4.1 最小闭环） -----
+
+/// run_command 参数 schema：command 必填单行；pane_id 缺省由执行器按
+/// 附加块回指 > 焦点 Running > 首个 Running 推导（default_cmd_target 链）；
+/// timeout_secs 上限 60（与配置钳制双钳，执行器取 min）。
+pub(crate) const TOOL_RUN_COMMAND_SCHEMA: &str = r#"{"type":"object","properties":{"command":{"type":"string","description":"要执行的单行命令（禁止换行）。高危命令（sudo/rm/mkfs/dd/关机重启等）会被强制人工确认，请把破坏性操作改写为建议文本。"},"pane_id":{"type":"integer","description":"目标会话 id（list_panes 返回的 pane_id）；缺省自动推导。"},"timeout_secs":{"type":"integer","minimum":1,"maximum":60,"description":"等待输出静默的最长秒数（1..=60），缺省 30。"}},"required":["command"]}"#;
+
+/// read_terminal 参数 schema：只读，同 pane_id 推导口径。
+pub(crate) const TOOL_READ_TERMINAL_SCHEMA: &str = r#"{"type":"object","properties":{"pane_id":{"type":"integer","description":"目标会话 id（list_panes 返回的 pane_id）；缺省自动推导。"}}}"#;
+
+/// list_panes 参数 schema：无参。
+pub(crate) const TOOL_LIST_PANES_SCHEMA: &str = r#"{"type":"object","properties":{}}"#;
+
+/// 发给模型的工具集（§4.1）。工具名是协议线形与执行分派的双重键，改名会
+/// 静默改变模型行为——改动须同步回路驱动器与系统提示（步骤 4）。schema
+/// 常量在请求组装期由 laterterm-ai parse 校验（失败拒绝发请求），单测钉死
+/// 三份均可解析。
+pub(crate) fn tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "run_command".into(),
+            description: "在目标终端会话执行一条单行命令，等待输出静默后读取可见区文本回传。"
+                .into(),
+            parameters_json: TOOL_RUN_COMMAND_SCHEMA.into(),
+        },
+        ToolDefinition {
+            name: "read_terminal".into(),
+            description: "只读：读取目标终端会话当前可见区文本（不含回滚历史）。".into(),
+            parameters_json: TOOL_READ_TERMINAL_SCHEMA.into(),
+        },
+        ToolDefinition {
+            name: "list_panes".into(),
+            description: "只读：列出全部运行中的终端会话。pane_id 是回指键，标题仅作展示。".into(),
+            parameters_json: TOOL_LIST_PANES_SCHEMA.into(),
+        },
+    ]
+}
+
+// ----- 执行前置硬约束与输出定稿（§4.2） -----
+
+/// 工具命令长度上限（字符）。命令是**执行字节**而非文本上下文，口径比附加
+/// 块的 24k 紧——超长输入会塞满 PTY 行缓冲（canonical mode 约 4KiB）直到
+/// 读取端消化，并制造无意义的巨写（设计复审小注：附加块的 24k 钳制不覆盖
+/// 工具命令，此处补齐）。
+pub(crate) const MAX_TOOL_COMMAND_CHARS: usize = 8_192;
+
+/// 单行拒绝的定案文本（§4.2：一段多行文本落 PTY = 连续执行多条命令，
+/// 「一次弹窗一条命令」的不变量在自动路径的前置化；§6.2 投影 is_error=true）。
+pub(crate) const TOOL_COMMAND_MULTILINE_RESULT: &str = "命令包含换行，已拒绝自动执行";
+
+/// 空/纯空白拒绝的定案文本：`send_text` 恒补 `\n`，空命令落 PTY = 替用户
+/// 在目标会话按一次裸回车，会把停驻在输入行的半截命令直接执行掉。
+pub(crate) const TOOL_COMMAND_BLANK_RESULT: &str = "命令为空或纯空白，已拒绝自动执行";
+
+/// 执行前置硬约束（黑名单之外的形状闸，纯函数）：非空白 + 单行 + 长度上限。
+/// 返回 None = 通过；Some = 拒绝定案文本（回路驱动器落 is_error=true 的配对
+/// 结果，绝不把被拒命令写进 PTY）。
+pub(crate) fn tool_command_hard_constraint(command: &str) -> Option<String> {
+    if command.trim().is_empty() {
+        return Some(TOOL_COMMAND_BLANK_RESULT.into());
+    }
+    if command.contains(['\n', '\r']) {
+        return Some(TOOL_COMMAND_MULTILINE_RESULT.into());
+    }
+    if command.chars().count() > MAX_TOOL_COMMAND_CHARS {
+        return Some(format!(
+            "命令过长（上限 {MAX_TOOL_COMMAND_CHARS} 字符），已拒绝自动执行"
+        ));
+    }
+    None
+}
+
+/// 备用屏（vim/htop 等）的读取定案文本（§4.2：非 error——命令确实执行了，
+/// 只是读不到；visible_text 备用屏返回 None）。
+pub(crate) const ALT_SCREEN_RESULT_TEXT: &str =
+    "目标会话处于备用屏（vim/htop 等），无可见输出可读取";
+
+/// 工具输出定稿（§4.2 截取段，纯函数）：消毒（C0/C1 控制符与双向符，与
+/// 消息入库同口径）+ 24k 字符钳制；截断事实原样告知模型（「…[输出已截断]」），
+/// 绝不静默截。截取的是写入后全屏可见区、含命令回显本身——如实回显即为
+/// 诚实口径（本通路没有退出码概念，§4.2 明示此边界）。
+pub(crate) fn clamp_tool_output(text: &str) -> String {
+    let sanitized = ai_assistant_ui::sanitize_chat_text(text);
+    let (clamped, truncated) = ai_assistant_ui::clamp_context_text(&sanitized);
+    if truncated {
+        format!("{clamped}\n…[输出已截断]")
+    } else {
+        clamped
+    }
+}
+
+/// 静默轮询节拍（§4.2 定死 500ms）：show_toast 定时 / totp ticker 同量级，
+/// 只允许 timer await、禁止阻塞 recv（泵跑在前台执行器）。
+const TOOL_OUTPUT_POLL: Duration = Duration::from_millis(500);
+
+/// 静默判定阈值：连续相等采样观测数（§4.2 伪代码 `stable >= 2`，即连续三
+/// 次采样一致 / 输出已静默约 1 秒；PANE_FLOW_SETTLE=800ms 的同款思想，轮询
+/// 实现更简单）。取伪代码口径而非散文「两次相同」——多等一拍宁可多读到
+/// 迟到的输出，漏读比慢一拍更伤（模型基于半截输出续答）。
+const TOOL_SETTLE_OBSERVATIONS: usize = 2;
+
+/// 单命令等待环的终态（§4.2）。定案文本（超时/停止/备用屏）由回路驱动器
+/// 按 §6.2 投影表回写活动卡——本枚举只负责把「等到什么」如实带回来，不做
+/// 任何文案决策。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ToolWaitOutcome {
+    /// 输出已静默（连续 [`TOOL_SETTLE_OBSERVATIONS`] 次相等采样）。`Some` =
+    /// 最后一次可见区原文（**未消毒未钳制**——定稿统一走 [`clamp_tool_output`]
+    /// 一处收口）；`None` = 目标处于备用屏（驱动器按 [`ALT_SCREEN_RESULT_TEXT`]
+    /// 定案，非 error）。
+    Settled(Option<String>),
+    /// 墙钟超时，携带最后一次采样（可能已有一部分输出，如实回给模型）。
+    TimedOut(Option<String>),
+    /// 停止位已置（用户停止 / 回合被丢弃）：不回发、不续发，在途活动卡标
+    /// 「已停止」（§6.4；已写入 PTY 的字节不可撤回，如实保留轨迹）。
+    Stopped,
+    /// 目标窗格已退出/被回收：按「会话不存在/已退出」失败定态（与
+    /// attach_ai_context_from_pane 拒绝口径一致）。
+    PaneGone,
+}
+
+/// run_command 的执行计划（§6.3，回路驱动器在 update 内同步判定）：
+/// 形状拒绝 / 自动执行 / 转人工确认三臂。Reject 载荷是配对定案文本
+/// （is_error=true 回给模型，绝不把被拒命令写进 PTY）。
+enum RunCommandPlan {
+    Reject(String),
+    Execute {
+        command: String,
+        pane_id: PaneId,
+        timeout: Duration,
+    },
+    Confirm {
+        command: String,
+        pane_id: PaneId,
+        timeout: Duration,
+        /// 黑名单命中原因（确认弹窗红字行数据源，§6.6）。
+        reason: String,
+    },
+}
+
+/// 单条工具调用的执行结论：驱动器经 `settle_tool_activity` 回写活动卡的
+/// 载荷。定案文案集中落 result_text（§6.2 投影源）。
+struct ToolExecution {
+    status: AiToolStatus,
+    result_text: Option<String>,
+    result_error: bool,
+}
+
+impl ToolExecution {
+    /// Done 终态（is_error=false）：result_text = 截取输出。
+    fn done(text: String) -> Self {
+        Self {
+            status: AiToolStatus::Done,
+            result_text: Some(text),
+            result_error: false,
+        }
+    }
+    /// Failed 终态（is_error=true）：形状拒绝/超时/窗格消失/未知工具。
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            status: AiToolStatus::Failed,
+            result_text: Some(message.into()),
+            result_error: true,
+        }
+    }
+    /// Denied 终态：用户在确认弹窗拒绝（配对定案文案集中一处）。
+    fn denied() -> Self {
+        Self {
+            status: AiToolStatus::Denied,
+            result_text: Some(ai_assistant_ui::TOOL_DENIED_RESULT_TEXT.to_string()),
+            result_error: true,
+        }
+    }
+    /// Stopped 终态（停止位/回合被丢弃；§6.4）。
+    fn stopped() -> Self {
+        Self {
+            status: AiToolStatus::Stopped,
+            result_text: Some(ai_assistant_ui::TOOL_STOPPED_RESULT_TEXT.to_string()),
+            result_error: true,
+        }
+    }
+}
+
+/// 从工具入参取 run_command 的 command 字符串（确认「执行」后的写入与
+/// 落账摘要共用；入参在协议层已整体校验为合法 JSON，字段缺失给 None）。
+fn run_command_argument(arguments_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(arguments_json)
+        .ok()?
+        .get("command")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// 可改绑的内置动作（设置→快捷键→内置组带「编辑快捷键」钮）：覆盖写进
@@ -970,6 +1379,8 @@ pub(crate) enum BindingOwner {
     BuiltinAction(BuiltinAction),
     CommandsPanel,
     ServersPanel,
+    /// AI 助手面板开关（同命令/服务器面板：可改绑、清空 = 真解绑）。
+    AiPanel,
     /// 窗格缩放（面板快捷键注册表内的可改项，编辑走 panel_shortcut_dialog）。
     PaneZoom,
     Command(String),
@@ -985,6 +1396,7 @@ impl BindingOwner {
             Self::BuiltinAction(action) => action.label().to_string(),
             Self::CommandsPanel => "命令面板开关".into(),
             Self::ServersPanel => "服务器面板开关".into(),
+            Self::AiPanel => "AI 助手面板开关".into(),
             Self::PaneZoom => "窗格缩放".into(),
             Self::Command(name) => format!("命令「{name}」"),
             Self::Server(name) => format!("服务器「{name}」"),
@@ -1097,9 +1509,9 @@ struct ShortcutBindingsCache {
     command_normalized: Arc<Vec<Option<String>>>,
     server_normalized: Arc<Vec<Option<String>>>,
     totp_normalized: Arc<Vec<Option<String>>>,
-    /// 面板快捷键归一化（[命令面板, 服务器面板, 窗格缩放]；None 同上）。
-    /// 下标与设置页「面板」组行序严格对位，扩容时两处同步。
-    panel_normalized: [Option<String>; 3],
+    /// 面板快捷键归一化（[命令面板, 服务器面板, 窗格缩放, AI 助手面板]；
+    /// None 同上）。下标与设置页「面板」组行序严格对位，扩容时两处同步。
+    panel_normalized: [Option<String>; 4],
     /// 无效快捷键展示行（类别标签, 原文），重算时一次 format!。
     invalid_rows: Arc<Vec<(String, String)>>,
 }
@@ -1818,6 +2230,84 @@ pub struct WorkspaceView {
     trigger_field_subscriptions: Vec<gpui::Subscription>,
     trigger_delete_confirm: Option<String>,
     trigger_error: Option<String>,
+    /// AI 配置编辑弹窗（设置页「AI」节 AI 卡）：保存读回 AiConfig 落盘、
+    /// Key 写密钥环（save_totp 后台范式）。
+    ai_dialog: Option<AiDialog>,
+    /// AI 弹窗非文本草稿（provider 单选 + 两个 token 数值，芯片/步进编辑；
+    /// totp_meta_draft 同构口径，文本值活在 ai_fields 输入框里）。
+    ai_meta_draft: AiDialogDraft,
+    ai_fields: Vec<(String, Entity<CommandTextField>)>,
+    /// 自定义头多行文本域（每行 `名: 值`；CommandTextField 单行且粘贴折叠
+    /// 换行，故独用 PasteTextArea），随弹窗重开重建。
+    ai_headers_area: Option<Entity<PasteTextArea>>,
+    /// AI 弹窗字段订阅（trigger/totp 三件套同形；当前无自动回填需求，
+    /// 保留同构位——析构即退订，随弹窗关闭/重建走）。
+    ai_field_subscriptions: Vec<gpui::Subscription>,
+    /// AI 配置删除两段确认（键 = 配置名；行内钮首击变「确认删除」再击真删，
+    /// trigger_delete_confirm 同款）。
+    ai_delete_confirm: Option<String>,
+    /// AI 卡级错误行（弹窗内校验错误与启停/删除失败共用；弹窗打开时错误在
+    /// 弹窗内显示，不在卡上重复——trigger_error 同口径）。
+    ai_error: Option<String>,
+    /// 「测试连接」在途标志（防重入；按钮呈「测试中…」，完成后回写 toast
+    /// 并复位。弹窗中途关闭不影响在途任务，结果仍以 toast 回报）。
+    ai_test_running: bool,
+    /// 「拉取模型列表」候选（ai_edit_modal 内存态：弹窗关闭即弃，不落盘、
+    /// 不随 WebDAV——硬要求 1）。
+    ai_model_candidates: Vec<AiModelInfo>,
+    /// 模型列表拉取在途标志（防重入门，照 ai_test_running：按钮呈「拉取中…」，
+    /// 弹窗中途关闭不影响在途任务，复位由回写路径、结果以 toast 回报）。
+    ai_models_fetching: bool,
+    /// 展开中的模型候选下拉（触发点窗口坐标；浮层 anchored 用，照
+    /// workflow_dropdown_open 的锚定坐标模式）。
+    ai_model_dropdown_open: Option<Point<Pixels>>,
+    /// —— AI 助手页签运行时态（§3.3，全部内存态不落盘）——
+    /// 选中配置名；None = 生效解析回落「首个启用条目」（effective_ai_config）。
+    ai_active_config: Option<String>,
+    /// 会话消息（回合封板时持久化到 ai_sessions/；切换配置/新建会话先存后清）。
+    ai_messages: Vec<AiMessage>,
+    /// 当前会话文件 id（None = 本次对话还没落过盘；首次封板生成）。
+    ai_session_id: Option<String>,
+    /// 历史会话列表（「历史」展开时后台扫描填充；摘要条目，不含消息体）。
+    ai_sessions: Vec<AiSessionSummary>,
+    /// 历史列表展开态。
+    ai_history_open: bool,
+    /// 模型选择器下拉展开态（工具行）。
+    ai_config_picker_open: bool,
+    /// 历史删除两段确认的武装项（首击只武装，二击执行）。
+    ai_history_delete_arm: Option<String>,
+    /// AI 思考段手动开合（消息序号 → 显式开/合；缺席 = 自动规则：在途回合
+    /// 且正文未开始时展开，正文开始/回合结束自动收起）。切换配置清空。
+    ai_thinking_manual: HashMap<usize, bool>,
+    /// 待发送上下文块（发送后清空；添加入口随步骤 5 接线，发送/组装链路
+    /// 本步已就绪）。
+    ai_attachments: Vec<AiContextBlock>,
+    /// 在途回合（Some = 流式进行中：发送钮变停止，发送守卫互斥）。
+    ai_streaming: Option<AiStreamState>,
+    /// 流事件通道接收端（Some = 有泵在跑；Done/Failed 封板时置 None）。
+    ai_events: Option<flume::Receiver<AiStreamEvent>>,
+    /// 停止标志（每回合新建；「停止」钮置位，读线程逐行检查退出，§4.4）。
+    ai_stop: Arc<AtomicBool>,
+    /// 回合世代号（每装配新回合 +1）：泵携带装配时的世代，apply 前比对
+    /// ——停止后旧泵滞留（读线程阻塞在 read() 的最后一行仍会发出
+    /// Delta/Thinking/Failed），若用户已开新回合，apply 的 is_none() 防线
+    /// 不再覆盖，世代不一致即整批丢弃且旧泵退场。
+    ai_turn_epoch: u64,
+    /// AI 页输入框（页签首帧懒建，history_search 同款）+ 发送/停止两条
+    /// 事件订阅。
+    ai_input: Option<Entity<AiChatInput>>,
+    ai_input_subscriptions: Vec<gpui::Subscription>,
+    /// 命令执行两段确认态（§5.4）：命令卡「执行…」首击置位弹 danger 弹窗
+    /// （完整回显 + 目标会话选择 + 警示行），二击（执行/仅填入）才写终端；
+    /// 页签切换复位（14424 附近既有机制）。
+    ai_cmd_confirm: Option<AiCmdConfirm>,
+    /// 工具确认结论槽（§6.6 单槽互斥的回程信号）：确认弹窗二击/取消/
+    /// 页签复位时落 (call_id, 是否批准, 目标窗格)，回路驱动器 500ms tick
+    /// 消费——ToolCall 确认不回写卡、由驱动器收结果继续回路。
+    ai_tool_confirm_outcome: Option<(String, bool, PaneId)>,
+    /// 「+ 选择会话」浮层展开态（ai_assistant_ui::attachment_area 读）；
+    /// 切换配置收起（同「开始新会话」语义）。
+    ai_pane_picker_open: bool,
     right_panel_tab: RightPanelTab,
     server_dialog: Option<ServerDialog>,
     server_fields: Vec<(String, Entity<CommandTextField>)>,
@@ -2072,6 +2562,41 @@ impl WorkspaceView {
             trigger_field_subscriptions: Vec::new(),
             trigger_delete_confirm: None,
             trigger_error: None,
+            ai_dialog: None,
+            ai_meta_draft: AiDialogDraft {
+                provider: AiProvider::OpenAiCompatible,
+                context_window: 0,
+                max_output_tokens: 4096,
+            },
+            ai_fields: Vec::new(),
+            ai_headers_area: None,
+            ai_field_subscriptions: Vec::new(),
+            ai_delete_confirm: None,
+            ai_error: None,
+            ai_test_running: false,
+            ai_model_candidates: Vec::new(),
+            ai_models_fetching: false,
+            ai_model_dropdown_open: None,
+            // AI 助手页签运行时态（§3.3）：会话内存态起步为空；停止标志
+            // 先给无副作用占位，回合发送时按回合新建替换。
+            ai_active_config: None,
+            ai_messages: Vec::new(),
+            ai_session_id: None,
+            ai_sessions: Vec::new(),
+            ai_history_open: false,
+            ai_config_picker_open: false,
+            ai_history_delete_arm: None,
+            ai_thinking_manual: HashMap::new(),
+            ai_attachments: Vec::new(),
+            ai_streaming: None,
+            ai_events: None,
+            ai_stop: Arc::new(AtomicBool::new(false)),
+            ai_turn_epoch: 0,
+            ai_input: None,
+            ai_input_subscriptions: Vec::new(),
+            ai_cmd_confirm: None,
+            ai_tool_confirm_outcome: None,
+            ai_pane_picker_open: false,
             totp_fields: Vec::new(),
             totp_meta_draft: TotpEntry::default(),
             totp_delete_dialog: None,
@@ -2489,6 +3014,30 @@ impl WorkspaceView {
         }
         if let Err(error) = self.persist_settings() {
             eprintln!("保存重连设置失败: {error:#}");
+        }
+        cx.notify();
+    }
+
+    /// 设置→AI 助手页的 `[ai_tools]` 旋钮（自动附带终端开关）：落盘（
+    /// change_reconnect_setting 同构分路：快照 → 改 → 无变化即 return →
+    /// persist 失败回滚快照）。失败上 toast 而非卡级 ai_error 行——开关
+    /// 点击的反馈路径在面板滚动区外，就地错误行可能不在视口内。
+    fn change_ai_tools_setting(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut laterterm_config::AiToolsSettings),
+    ) {
+        cx.stop_propagation();
+        let previous = self.settings.ai_tools.clone();
+        change(&mut self.settings.ai_tools);
+        if self.settings.ai_tools == previous {
+            return;
+        }
+        if let Err(error) = self.persist_settings() {
+            self.settings.ai_tools = previous;
+            self.show_server_error_toast(format!("保存 AI 工具设置失败: {error:#}"), cx);
         }
         cx.notify();
     }
@@ -4294,12 +4843,14 @@ impl WorkspaceView {
             || self.close_confirm.is_some()
             || self.command_dialog.is_some()
             || self.trigger_dialog.is_some()
+            || self.ai_dialog.is_some()
             || self.totp_dialog.is_some()
             || self.totp_qr_dialog.is_some()
             || self.totp_delete_dialog.is_some()
             || self.command_delete_confirm.is_some()
             || self.server_delete_confirm.is_some()
             || self.workflow_delete_confirm.is_some()
+            || self.ai_cmd_confirm.is_some()
             || self.server_dialog.is_some()
             || self.server_import_dialog.is_some()
             || self.sftp_prompt.is_some()
@@ -4383,7 +4934,10 @@ impl WorkspaceView {
         }
     }
 
-    /// 把文本原样写进目标窗格 PTY（bracketed paste 仓库无实现，维持直写口径）；
+    /// 把文本写进目标窗格 PTY：paste_input 内部按目标窗格当前的
+    /// BRACKETED_PASTE 模态自动做括号粘贴包裹（\e[200~…\e[201~），并剥离
+    /// 内容中夹带的伪造结束标记——贴进 vim 等程序也安全（此前注释称「仓库
+    /// 无括号粘贴实现」为陈旧描述，与 view.rs paste_input 实现相悖，已更正）。
     /// 窗格已回收则静默丢弃。走 paste_input 而非 write_input：粘贴是「不带换行写入
     /// 用户输入行」，采集引擎据此在空行上标起点，随后追加键入再回车能采到完整命令
     /// （write_input 不通知引擎，回车只会记下追加部分）。
@@ -5182,6 +5736,133 @@ impl WorkspaceView {
         self.secret_store = store;
     }
 
+    /// 打开 AI 配置编辑弹窗（AI CRUD 链路测试入口；生产入口在设置卡行内）。
+    #[cfg(test)]
+    pub(crate) fn test_begin_ai_edit(
+        &mut self,
+        config: Option<&AiConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_ai_edit(config, window, cx);
+    }
+
+    /// AI 弹窗输入框清单（可变）：测试按标签定位后 set_value 回填草稿。
+    #[cfg(test)]
+    pub(crate) fn test_ai_fields_mut(&mut self) -> &mut Vec<(String, Entity<CommandTextField>)> {
+        &mut self.ai_fields
+    }
+
+    /// AI 弹窗输入框清单（只读）：保存成功后明文即弃断言用。
+    #[cfg(test)]
+    pub(crate) fn test_ai_fields(&self) -> &[(String, Entity<CommandTextField>)] {
+        &self.ai_fields
+    }
+
+    /// 保存 AI 配置（AI CRUD 链路测试入口；生产入口在弹窗「保存」钮）。
+    #[cfg(test)]
+    pub(crate) fn test_save_ai(&mut self, cx: &mut Context<Self>) {
+        self.save_ai(cx);
+    }
+
+    /// 删除 AI 配置（两段确认入口；测试连点两次走执行分支）。
+    #[cfg(test)]
+    pub(crate) fn test_delete_ai(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.delete_ai(name, cx);
+    }
+
+    /// AI 卡级错误行（保存/删除失败路径断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_error(&self) -> Option<&str> {
+        self.ai_error.as_deref()
+    }
+
+    // —— 模型列表拉取测试通道（仅 cfg(test)，其余 test_* 同口径）——
+
+    /// 模型候选（只读）：拉取回填断言用。
+    #[cfg(test)]
+    pub(crate) fn test_ai_model_candidates(&self) -> &[AiModelInfo] {
+        &self.ai_model_candidates
+    }
+
+    /// 模型候选（可变）：点选回填测试预置用。
+    #[cfg(test)]
+    pub(crate) fn test_ai_model_candidates_mut(&mut self) -> &mut Vec<AiModelInfo> {
+        &mut self.ai_model_candidates
+    }
+
+    /// 模型候选下拉展开态（只读）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_model_dropdown_open(&self) -> Option<Point<Pixels>> {
+        self.ai_model_dropdown_open
+    }
+
+    /// 拉取在途标志（只读）：幂等门/复位断言用。
+    #[cfg(test)]
+    pub(crate) fn test_ai_models_fetching(&self) -> bool {
+        self.ai_models_fetching
+    }
+
+    /// 「拉取模型列表」钮显示门（测试透传；Unknown 不渲染，硬要求 1）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_models_button_visible(provider: AiProvider) -> bool {
+        Self::ai_models_button_visible(provider)
+    }
+
+    /// 把弹窗草稿提供商置为 Unknown（坏值兜底态预置；显示门/防御门测试用）。
+    #[cfg(test)]
+    pub(crate) fn test_force_ai_provider_unknown(&mut self) {
+        self.ai_meta_draft.provider = AiProvider::Unknown;
+    }
+
+    /// 「拉取模型列表」（私有入口的测试透传；position 供 anchored 下拉）。
+    #[cfg(test)]
+    pub(crate) fn test_fetch_ai_models(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.fetch_ai_models(position, cx);
+    }
+
+    /// 模型下拉点选（私有入口的测试透传）。
+    #[cfg(test)]
+    pub(crate) fn test_select_ai_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.select_ai_model(id.to_string(), cx);
+    }
+
+    /// 关闭 AI 编辑弹窗（清态断言入口；生产入口在取消钮/遮罩/Esc）。
+    #[cfg(test)]
+    pub(crate) fn test_dismiss_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_ai(window, cx);
+    }
+
+    /// AI 思考段折叠（测试透传）。
+    #[cfg(test)]
+    pub(crate) fn test_toggle_ai_thinking(&mut self, message_index: usize, cx: &mut Context<Self>) {
+        self.toggle_ai_thinking(message_index, cx);
+    }
+
+    /// AI 思考段手动态（只读）：None = 自动规则，Some = 显式开/合。
+    #[cfg(test)]
+    pub(crate) fn test_ai_thinking_manual(&self, message_index: usize) -> Option<bool> {
+        self.ai_thinking_manual.get(&message_index).copied()
+    }
+
+    /// 预置末条助手消息（正文未开始）+ 在途回合：流式思考阶段自动展开用。
+    #[cfg(test)]
+    pub(crate) fn test_seed_ai_thinking_turn(&mut self) {
+        self.ai_messages.push(AiMessage::Assistant {
+            text: String::new(),
+            thinking: "推理中".into(),
+            error: None,
+            commands: None,
+            tool_calls: Vec::new(),
+        });
+        self.ai_streaming = Some(AiStreamState {
+            config_name: "测试配置".into(),
+            agent_mode: false,
+            tool_steps: 0,
+            awaiting_confirm: None,
+        });
+    }
+
     /// 当前设置（只读）。
     #[cfg(test)]
     pub(crate) fn test_settings(&self) -> &Settings {
@@ -5201,6 +5882,326 @@ impl WorkspaceView {
         for pane in &self.panes {
             pane.session.close();
         }
+    }
+
+    // —— AI 命令执行闭环测试通道（仅 cfg(test)，其余 test_* 同口径）——
+
+    /// 会话消息可变访问（预置围栏助手回合构造两段确认场景）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_messages_mut(&mut self) -> &mut Vec<AiMessage> {
+        &mut self.ai_messages
+    }
+
+    /// 会话消息只读访问（read_with 场景拿不到 &mut）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_messages(&self) -> &[AiMessage] {
+        &self.ai_messages
+    }
+
+    /// 指定消息的命令卡表只读访问（executed_on 回写断言；read_with 场景
+    /// 拿不到 &mut，另开只读窄门）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_commands(&self, message_index: usize) -> Option<&[AiCommand]> {
+        match self.ai_messages.get(message_index) {
+            Some(AiMessage::Assistant {
+                commands: Some(commands),
+                ..
+            }) => Some(commands),
+            _ => None,
+        }
+    }
+
+    /// 命令确认态只读：(卡所在消息下标, 卡下标, 命令, 目标窗格)。仅围栏卡
+    /// 来源返回 Some（工具调用确认走结论槽，不经此门）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_cmd_confirm(&self) -> Option<(usize, usize, String, PaneId)> {
+        self.ai_cmd_confirm
+            .as_ref()
+            .and_then(|confirm| match &confirm.source {
+                AiConfirmSource::FenceCard {
+                    message_index,
+                    command_index,
+                } => Some((
+                    *message_index,
+                    *command_index,
+                    confirm.command.clone(),
+                    confirm.pane_id,
+                )),
+                AiConfirmSource::ToolCall { .. } => None,
+            })
+    }
+
+    /// 工具确认态只读：(命令, 目标窗格, 黑名单原因)。deny_reason 红字行
+    /// 与单槽互斥断言用。
+    #[cfg(test)]
+    pub(crate) fn test_ai_tool_confirm(&self) -> Option<(String, PaneId, Option<String>)> {
+        self.ai_cmd_confirm
+            .as_ref()
+            .and_then(|confirm| match &confirm.source {
+                AiConfirmSource::ToolCall { .. } => Some((
+                    confirm.command.clone(),
+                    confirm.pane_id,
+                    confirm.deny_reason.clone(),
+                )),
+                AiConfirmSource::FenceCard { .. } => None,
+            })
+    }
+
+    /// 预置工具调用确认态（回路落弹窗后的形态；单槽互斥/结论槽断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_place_tool_confirm(&mut self, call_id: &str, command: &str) {
+        self.ai_cmd_confirm = Some(AiCmdConfirm {
+            source: AiConfirmSource::ToolCall {
+                call_id: call_id.to_string(),
+            },
+            command: command.to_string(),
+            pane_id: self
+                .panes
+                .iter()
+                .find(|pane| pane.status == TabStatus::Running)
+                .map(|pane| pane.id)
+                .unwrap_or(PaneId(0)),
+            error: None,
+            deny_reason: Some("sudo/doas 提权".into()),
+        });
+    }
+
+    /// 工具确认结论槽只读（驱动器回程信号断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_tool_confirm_outcome(&self) -> Option<(String, bool, PaneId)> {
+        self.ai_tool_confirm_outcome.clone()
+    }
+
+    /// 在途回合态预置（回路编排测试：绕过密钥环直落流式态）。
+    #[cfg(test)]
+    pub(crate) fn test_set_ai_streaming(&mut self, state: AiStreamState) {
+        self.ai_streaming = Some(state);
+    }
+
+    /// 在途回合态只读。
+    #[cfg(test)]
+    pub(crate) fn test_ai_streaming(&self) -> Option<AiStreamState> {
+        self.ai_streaming.clone()
+    }
+
+    /// 泵批量回填（私有入口的测试透传；回路编排测试喂构造事件）。
+    #[cfg(test)]
+    pub(crate) fn test_apply_ai_events(
+        &mut self,
+        events: Vec<AiStreamEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_ai_events(events, cx);
+    }
+
+    /// 停止在途回合（私有入口的测试透传）。
+    #[cfg(test)]
+    pub(crate) fn test_stop_ai_stream(&mut self, cx: &mut Context<Self>) {
+        self.stop_ai_stream(cx);
+    }
+
+    /// 注入流事件通道（泵竞态测试：绕开网络装配直接挂 rx）。
+    #[cfg(test)]
+    pub(crate) fn test_set_ai_events(&mut self, rx: flume::Receiver<AiStreamEvent>) {
+        self.ai_events = Some(rx);
+    }
+
+    /// 读写回合世代号（泵竞态测试：模拟「旧泵滞留 + 新回合已装配」）。
+    #[cfg(test)]
+    pub(crate) fn test_set_ai_turn_epoch(&mut self, epoch: u64) {
+        self.ai_turn_epoch = epoch;
+    }
+
+    /// 启动流事件泵（私有入口的测试透传，携带世代）。
+    #[cfg(test)]
+    pub(crate) fn test_start_ai_pump(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        self.start_ai_pump(epoch, cx);
+    }
+
+    /// 指定消息的工具活动卡表只读（定态回写断言）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_activities(&self, message_index: usize) -> Option<&[AiToolActivity]> {
+        match self.ai_messages.get(message_index) {
+            Some(AiMessage::Assistant { tool_calls, .. }) => Some(tool_calls),
+            _ => None,
+        }
+    }
+
+    /// 代理模式开关（私有入口的测试透传；持久化与回滚断言）。
+    #[cfg(test)]
+    pub(crate) fn test_toggle_ai_agent_mode(&mut self, cx: &mut Context<Self>) {
+        self.toggle_ai_agent_mode(cx);
+    }
+
+    // —— AI 附件 / 浮层 / 快捷卡 / 发送守卫测试通道（仅 cfg(test)）——
+
+    /// AI 附加区只读（图片附件挂载与三入口清理断言）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_attachments(&self) -> &[AiContextBlock] {
+        &self.ai_attachments
+    }
+
+    /// AI 附加区可变（预置图片附件；kind 由测试按名构造）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_attachments_mut(&mut self) -> &mut Vec<AiContextBlock> {
+        &mut self.ai_attachments
+    }
+
+    /// 「+ 会话」浮层开合态只读（互斥与三入口清理断言）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_pane_picker_open(&self) -> bool {
+        self.ai_pane_picker_open
+    }
+
+    /// 模型选择器下拉开合态只读（互斥与三入口清理断言）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_config_picker_open(&self) -> bool {
+        self.ai_config_picker_open
+    }
+
+    /// 历史列表开合态只读（浮层互斥断言）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_history_open(&self) -> bool {
+        self.ai_history_open
+    }
+
+    /// 预置三个浮层开合态（清理/互斥断言起点：切配置/新建/加载都要全收；
+    /// 分派测试用 (false, true, true) 验证「开会话浮层收其余」）。
+    #[cfg(test)]
+    pub(crate) fn test_set_ai_pickers_open(&mut self, pane: bool, config: bool, history: bool) {
+        self.ai_pane_picker_open = pane;
+        self.ai_config_picker_open = config;
+        self.ai_history_open = history;
+    }
+
+    /// AI 输入框当前文本（快捷卡预填断言；None = 输入框未建）。取 &App：
+    /// read_with 闭包第二参即它（Context 之外的场景也能读）。
+    #[cfg(test)]
+    pub(crate) fn test_ai_input_text(&self, cx: &gpui::App) -> Option<String> {
+        self.ai_input
+            .as_ref()
+            .map(|field| field.read(cx).value().to_string())
+    }
+
+    /// 建输入框（不经渲染；send_ai_message 前置条件）。
+    #[cfg(test)]
+    pub(crate) fn test_ensure_ai_input(&mut self, cx: &mut Context<Self>) {
+        self.ensure_ai_input(cx);
+    }
+
+    /// 快捷 Prompt 卡（私有入口的测试透传）。
+    #[cfg(test)]
+    pub(crate) fn test_apply_quick_prompt(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.apply_quick_prompt(index, cx);
+    }
+
+    /// 附加入口下标分派（私有入口的测试透传）。下标 2/3 走系统文件对话框
+    /// （gpui 测试平台 prompt_for_paths 未实现，会 panic），测试不可驱动。
+    #[cfg(test)]
+    pub(crate) fn test_ai_accessory_click(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.ai_accessory_click(index, cx);
+    }
+
+    /// 发送一条用户消息（私有入口的测试透传）。测试注入内存密钥环且不推
+    /// 进执行器：装配停在请求发出前，不发真实网络请求。
+    #[cfg(test)]
+    pub(crate) fn test_send_ai_message(&mut self, cx: &mut Context<Self>) {
+        self.send_ai_message(cx);
+    }
+
+    /// 新建会话（私有入口的测试透传；三入口清理断言）。
+    #[cfg(test)]
+    pub(crate) fn test_start_ai_new_session(&mut self, cx: &mut Context<Self>) {
+        self.start_ai_new_session(cx);
+    }
+
+    /// 切换配置（私有入口的测试透传；三入口清理断言）。
+    #[cfg(test)]
+    pub(crate) fn test_switch_ai_config(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.switch_ai_config(name.to_string(), cx);
+    }
+
+    /// 加载成功落账（load_ai_session 成功分支的测试透传；直驱不落真实
+    /// 状态目录——ai_sessions_dir 指向本机用户目录，测试不得写）。
+    #[cfg(test)]
+    pub(crate) fn test_apply_loaded_ai_session(
+        &mut self,
+        session: AiSessionFile,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_loaded_ai_session(session, cx);
+    }
+
+    /// 当前 toast 文案（只读；None = 无 toast）。附加/发送拒绝路径断言用。
+    #[cfg(test)]
+    pub(crate) fn test_notice_toast(&self) -> Option<String> {
+        self.notice_toast.as_ref().map(|toast| toast.text.clone())
+    }
+
+    /// 首窗格置 Exited（附加拒绝路径的确定性预置——真实 PTY 的可见区内容
+    /// 随 shell 启动时机浮动，测试不得赌输出窗口）。
+    #[cfg(test)]
+    pub(crate) fn test_exit_first_pane(&mut self) {
+        if let Some(pane) = self.panes.first_mut() {
+            pane.status = TabStatus::Exited;
+        }
+    }
+
+    /// 窗格是否 Running（确认态目标合法性断言）。
+    #[cfg(test)]
+    pub(crate) fn test_pane_running(&self, pane_id: PaneId) -> bool {
+        self.pane(pane_id)
+            .is_some_and(|pane| pane.status == TabStatus::Running)
+    }
+
+    /// 首个窗格 id（工具等待环测试取目标；panes 字段私有不可直达）。
+    #[cfg(test)]
+    pub(crate) fn test_first_pane_id(&self) -> PaneId {
+        self.panes.first().expect("测试环境应有首窗格").id
+    }
+
+    /// 工具等待环（私有入口的测试透传；在 cx.spawn 任务内调用）。
+    #[cfg(test)]
+    pub(crate) async fn test_poll_tool_output(
+        this: WeakEntity<Self>,
+        pane_id: PaneId,
+        timeout: Duration,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) -> ToolWaitOutcome {
+        Self::poll_tool_output(this, pane_id, timeout, stop, cx).await
+    }
+
+    /// 命令卡「执行…」首击（私有入口的测试透传）。
+    #[cfg(test)]
+    pub(crate) fn test_begin_ai_cmd_confirm(
+        &mut self,
+        message_index: usize,
+        command_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_ai_cmd_confirm(message_index, command_index, cx);
+    }
+
+    /// 命令确认二击（私有入口的测试透传；submit=true 执行 / false 仅填入）。
+    #[cfg(test)]
+    pub(crate) fn test_confirm_ai_command(
+        &mut self,
+        submit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_ai_command(submit, window, cx);
+    }
+
+    /// 取消命令确认（私有入口的测试透传）。
+    #[cfg(test)]
+    pub(crate) fn test_dismiss_ai_cmd_confirm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_ai_cmd_confirm(window, cx);
     }
 
     /// 设置数据版本（合并落盘与应用链路推进观测）。
@@ -6687,6 +7688,2568 @@ impl WorkspaceView {
             self.audit_hub.swap_rules(&self.settings.triggers);
             self.trigger_delete_confirm = None;
             self.trigger_error = None;
+        }
+        cx.notify();
+    }
+
+    // ---------- AI 配置（设置页「AI」节；Key 只进密钥环，save_totp 后台范式） ----------
+
+    /// 打开 AI 配置编辑弹窗（None = 新增）。文本字段 = 名称/BaseUrl/API Key/默认模型/
+    /// 代理/API Key（掩码），非文本态（provider/两个 token 数值）挂
+    /// ai_meta_draft；自定义头为多行文本域独用 ai_headers_area。
+    fn begin_ai_edit(
+        &mut self,
+        config: Option<&AiConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = config.cloned().unwrap_or_default();
+        self.ai_meta_draft = AiDialogDraft {
+            provider: draft.provider,
+            context_window: draft.context_window,
+            max_output_tokens: draft.max_output_tokens,
+        };
+        self.ai_fields.clear();
+        self.ai_field_subscriptions.clear();
+        // 编辑时 Key 框留空 = 保持现有密钥（TOTP 先例口径）；新建时点明去向
+        //（本机密钥环），本地网关允许无 Key。
+        let key_placeholder = if config.is_some() {
+            "留空保持现有密钥"
+        } else {
+            "API Key（写入本机密钥环，不入配置文件；本地网关可留空）"
+        };
+        let fields = [
+            ("名称", draft.name.clone(), "如 主力"),
+            (
+                "BaseUrl",
+                draft.endpoint.clone(),
+                "如 https://api.deepseek.com；留空 = 提供商默认端点",
+            ),
+            ("API Key", String::new(), key_placeholder),
+            (
+                "默认模型",
+                draft.model.clone(),
+                "如 gpt-4o-mini / claude-sonnet",
+            ),
+            ("代理", draft.proxy.clone(), "http://host:port，留空直连"),
+        ];
+        for (name, value, placeholder) in fields {
+            // 掩码在构造期上（CommandTextField::masked 消费 self），Key 框
+            // 显示圆点且掩码期禁复制/剪切
+            let field = cx.new(|cx| {
+                let field = CommandTextField::new(value, placeholder, cx);
+                if name == "API Key" {
+                    field.masked()
+                } else {
+                    field
+                }
+            });
+            self.ai_fields.push((name.to_string(), field));
+        }
+        // 自定义头回填成每行一条 `名: 值`
+        let headers_text = draft
+            .custom_headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.ai_headers_area = Some(cx.new(|cx| PasteTextArea::new(headers_text, cx)));
+        self.ai_dialog = Some(AiDialog::Edit {
+            original: config.map(|item| item.name.clone()),
+        });
+        self.ai_error = None;
+        focus_first_field(&self.ai_fields, window, cx);
+        cx.notify();
+    }
+
+    /// 从弹窗输入框读回文本值（label 即 begin_ai_edit 压入序的键）。
+    fn ai_field_value(&self, label: &str, cx: &Context<Self>) -> String {
+        self.ai_fields
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, field)| field.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// 弹窗内动作：provider 单选（通知/高亮式的弹窗态，不落盘——保存一并写入）。
+    fn select_ai_provider(&mut self, provider: AiProvider, cx: &mut Context<Self>) {
+        self.ai_meta_draft.provider = provider;
+        cx.notify();
+    }
+
+    /// 弹窗内步进上下文窗口（0 = 未知；步进 8192，上限 AI_TOKEN_LIMIT 与
+    /// 载入期钳制同值）。
+    fn adjust_ai_context_window(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.ai_meta_draft.context_window = self
+            .ai_meta_draft
+            .context_window
+            .saturating_add_signed(delta)
+            .clamp(0, AI_TOKEN_LIMIT);
+        cx.notify();
+    }
+
+    /// 弹窗内步进最大输出（validate 拒 0，下限 1；步进 256）。
+    fn adjust_ai_max_output(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.ai_meta_draft.max_output_tokens = self
+            .ai_meta_draft
+            .max_output_tokens
+            .saturating_add_signed(delta)
+            .clamp(1, AI_TOKEN_LIMIT);
+        cx.notify();
+    }
+
+    /// 保存 AI 配置：validate → 代理试解析（Proxy::new 前置闸）→ 密钥环
+    /// 写入/改名迁移（后台线程，run_secret_op 5s 超时）→ upsert_ai +
+    /// persist_settings，失败回滚 settings 快照。Key 掩码框留空 = 保持现有
+    /// 密钥（编辑态改名时做旧账户 → 新账户迁移）；填了 Key 则覆盖写，改名
+    /// 时旧账户密钥一并删除（settings.remove_ai 不清密钥环，不留孤儿凭据）；
+    /// 保存成功输入框明文即弃。
+    fn save_ai(&mut self, cx: &mut Context<Self>) {
+        let Some(AiDialog::Edit { original }) = self.ai_dialog.clone() else {
+            return;
+        };
+        let name = self.ai_field_value("名称", cx).trim().to_string();
+        let endpoint = self.ai_field_value("BaseUrl", cx).trim().to_string();
+        let model = self.ai_field_value("默认模型", cx).trim().to_string();
+        let proxy = self.ai_field_value("代理", cx).trim().to_string();
+        let key_input = self.ai_field_value("API Key", cx);
+        let headers_text = self
+            .ai_headers_area
+            .as_ref()
+            .map(|area| area.read(cx).value().to_string())
+            .unwrap_or_default();
+        let draft = self.ai_meta_draft.clone();
+        // 启用开关在配置卡行内（change_ai_setting），弹窗保存不改动它：
+        // 编辑沿用原条目值，新增默认启用。
+        let enabled = original
+            .as_ref()
+            .and_then(|name| self.settings.ai.iter().find(|item| &item.name == name))
+            .map(|item| item.enabled)
+            .unwrap_or(true);
+        let config = AiConfig {
+            name,
+            provider: draft.provider,
+            endpoint,
+            model,
+            context_window: draft.context_window,
+            max_output_tokens: draft.max_output_tokens,
+            proxy,
+            custom_headers: parse_custom_headers_text(&headers_text),
+            enabled,
+        };
+        if let Err(error) = config.validate() {
+            self.ai_error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        // 未知提供商仅是坏值兜底（可删除不可启用），保存路径直接拒绝
+        if config.provider == AiProvider::Unknown {
+            self.ai_error = Some("请选择提供商（未知仅是坏值兜底，无法构造请求）".into());
+            cx.notify();
+            return;
+        }
+        if original.as_deref() != Some(config.name.as_str())
+            && self.settings.ai.iter().any(|item| item.name == config.name)
+        {
+            self.ai_error = Some("已存在同名配置".into());
+            cx.notify();
+            return;
+        }
+        // 代理保存期试解析（§4.4 前置闸）：validate 只查形态前缀，
+        // Proxy::new 才是权威；失败拒存，绝不把解析失败留到请求期
+        if !config.proxy.is_empty()
+            && let Err(error) = ureq::Proxy::new(&config.proxy)
+        {
+            self.ai_error = Some(format!("代理地址无法解析：{error}"));
+            cx.notify();
+            return;
+        }
+        let store = self.secret_store.clone();
+        let original_bg = original.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let account = laterterm_secrets::ai_account(&config.name)?;
+                    // 改名时的旧账户名（新增为 None；同名编辑两者相等亦归
+                    // None）。旧名经手改可带非法形态（载入期 sanitize 只 trim
+                    // 不拒 '/'），此时密钥环账户推不出、清理无从谈起，降级为
+                    // 跳过而非报错挡保存——新名合法即可落库修复；新名仍由
+                    // validate + 上行 ai_account 硬校验。
+                    let previous_account = original_bg
+                        .as_deref()
+                        .map(laterterm_secrets::ai_account)
+                        .transpose()
+                        .unwrap_or(None)
+                        .filter(|previous| *previous != account);
+                    if !key_input.trim().is_empty() {
+                        // 填了 Key：覆盖写（首录/换 Key 同路径）；改名时旧账户
+                        // 密钥一并删（delete 对 NoEntry 幂等），否则旧账户仅从
+                        // settings 移除，密钥环残留孤儿凭据
+                        let store = store.clone();
+                        let key_to_store = key_input.trim().to_string();
+                        run_secret_op(move || -> anyhow::Result<()> {
+                            store.set(&account, &key_to_store)?;
+                            if let Some(previous_account) = &previous_account {
+                                store.delete(previous_account)?;
+                            }
+                            Ok(())
+                        })?;
+                    } else if let Some(previous_account) = &previous_account {
+                        // 改名不重录密钥：旧账户取密钥写新账户再删旧，
+                        // 失败保持原状（save_totp 迁移同款）
+                        let store = store.clone();
+                        let previous_account = previous_account.clone();
+                        run_secret_op(move || -> anyhow::Result<()> {
+                            match store.get(&previous_account)? {
+                                Some(key) => {
+                                    store.set(&account, &key)?;
+                                    store.delete(&previous_account)?;
+                                }
+                                None => store.delete(&previous_account)?,
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok::<_, anyhow::Error>(config)
+                })
+                .await;
+            let _ = this.update(cx, |workspace, cx| match result {
+                Ok(config) => {
+                    let previous_settings = workspace.settings.clone();
+                    if let Some(previous) = &original
+                        && previous != &config.name
+                    {
+                        workspace.settings.remove_ai(previous);
+                    }
+                    if let Err(error) = workspace.settings.upsert_ai(config) {
+                        workspace.settings = previous_settings;
+                        workspace.ai_error = Some(error.to_string());
+                    } else if let Err(error) = workspace.persist_settings() {
+                        workspace.settings = previous_settings;
+                        workspace.ai_error = Some(format!("保存 AI 配置失败: {error:#}"));
+                    } else {
+                        // 明文即弃（webdav_fields.clear 同款卫生口径）
+                        workspace.ai_dialog = None;
+                        workspace.ai_fields.clear();
+                        workspace.ai_field_subscriptions.clear();
+                        workspace.ai_headers_area = None;
+                        workspace.ai_error = None;
+                        workspace.pending_focus =
+                            Some(workspace.focused_terminal().read(cx).focus_handle().clone());
+                    }
+                    cx.notify();
+                }
+                Err(error) => {
+                    workspace.ai_error = Some(format!("保存 AI 配置失败: {error:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_ai(&mut self, _event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.dismiss_ai(window, cx);
+    }
+
+    /// 关闭 AI 编辑弹窗（取消/遮罩/×/Esc 共用）。在途「测试连接」「拉取模型
+    /// 列表」不受影响，完成后仍以 toast 回报（ai_test_running/ai_models_fetching
+    /// 由各自回写路径复位）。模型候选是内存态：关弹窗即弃，不落盘（硬要求 1）。
+    fn dismiss_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_dialog = None;
+        self.ai_error = None;
+        self.ai_fields.clear();
+        self.ai_field_subscriptions.clear();
+        self.ai_headers_area = None;
+        self.ai_model_candidates.clear();
+        self.ai_model_dropdown_open = None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// 启用开关翻转：落盘（change_setting 只收 Appearance，本变体与
+    /// change_reconnect_setting 同构分路，按配置名定位条目）。未知提供商
+    /// 兜底条目「可删除不可启用」，翻转启用时拒改并就地报错。
+    fn change_ai_setting(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        name: &str,
+        change: impl FnOnce(&mut AiConfig),
+    ) {
+        cx.stop_propagation();
+        // 翻转前克隆快照（toggle_trigger 同口径）：persist 失败回滚到翻转前
+        let previous = self.settings.clone();
+        let Some(config) = self.settings.ai.iter_mut().find(|item| item.name == name) else {
+            return;
+        };
+        change(config);
+        if config.provider == AiProvider::Unknown && config.enabled {
+            self.settings = previous;
+            self.ai_error = Some("未知提供商不可启用（请编辑修正提供商或删除重建）".into());
+            cx.notify();
+            return;
+        }
+        if self.settings == previous {
+            return;
+        }
+        if let Err(error) = self.persist_settings() {
+            self.settings = previous;
+            self.ai_error = Some(format!("保存 AI 配置失败: {error:#}"));
+        } else {
+            self.ai_error = None;
+        }
+        cx.notify();
+    }
+
+    /// 删除配置：两段确认（行内钮），确认后联动删密钥（后台线程），密钥
+    /// 删除成功才 remove_ai + 落盘（delete_totp_confirmed 同口径：密钥环
+    /// 失败不丢条目，避免「配置还在 Key 没了」的半删态）。
+    fn delete_ai(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.ai_delete_confirm.as_deref() != Some(name) {
+            self.ai_delete_confirm = Some(name.to_string());
+            cx.notify();
+            return;
+        }
+        let store = self.secret_store.clone();
+        let Ok(account) = laterterm_secrets::ai_account(name) else {
+            self.ai_error = Some("配置名称非法，无法定位密钥环账户".into());
+            cx.notify();
+            return;
+        };
+        let name = name.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_secret_op(move || store.delete(&account)) })
+                .await;
+            let _ = this.update(cx, |workspace, cx| match result {
+                Ok(()) => {
+                    let previous = workspace.settings.clone();
+                    workspace.settings.remove_ai(&name);
+                    if let Err(error) = workspace.persist_settings() {
+                        workspace.settings = previous;
+                        workspace.ai_error = Some(format!("删除 AI 配置失败: {error:#}"));
+                    } else {
+                        workspace.ai_delete_confirm = None;
+                        workspace.ai_error = None;
+                    }
+                    cx.notify();
+                }
+                Err(error) => {
+                    workspace.ai_error = Some(format!("删除密钥失败: {error:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 测试连接的判定收敛：`budget` 为总墙钟预算（生产恒 90s = 连接 10s +
+    /// 响应头 60s + 正文余量；单元测试注入小预算钉住墙钟语义）。按墙钟截止
+    /// 计时而非逐事件重置：否则慢速滴流增量（reasoning 长思考、不守
+    /// max_output_tokens 的端点）会无限续期，测试永不定态、按钮卡「测试中…」。
+    pub(crate) fn await_connection_verdict(
+        rx: flume::Receiver<AiStreamEvent>,
+        budget: Duration,
+    ) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + budget;
+        let timeout_message = || format!("测试超时：服务端未在 {} 秒内完成响应", budget.as_secs());
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout_message());
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(AiStreamEvent::Done { .. }) => return Ok(()),
+                Ok(AiStreamEvent::Failed { message }) => return Err(message),
+                Ok(_) => {}
+                Err(flume::RecvTimeoutError::Timeout) => return Err(timeout_message()),
+                Err(flume::RecvTimeoutError::Disconnected) => {
+                    return Err("测试通道意外关闭".into());
+                }
+            }
+        }
+    }
+
+    /// 「测试连接」：以弹窗当前草稿发一条 `max_output_tokens=16` 的最小请求
+    /// （双协议各走 spawn_chat_stream 同一条链路，代理语义一致），结果 toast
+    /// 同全站口径。Key 取舍：掩码框非空优先；编辑态留空回读原账户密钥；
+    /// 都没有按空 Key 发（本地网关可无鉴权，云端将以 401/403 诚实失败）。
+    fn test_ai_connection(&mut self, cx: &mut Context<Self>) {
+        // 幂等门：在途测试不重复发起
+        if self.ai_test_running {
+            return;
+        }
+        let Some(AiDialog::Edit { original }) = self.ai_dialog.clone() else {
+            return;
+        };
+        let key_input = self.ai_field_value("API Key", cx);
+        let name = self.ai_field_value("名称", cx).trim().to_string();
+        let endpoint = self.ai_field_value("BaseUrl", cx).trim().to_string();
+        let model = self.ai_field_value("默认模型", cx).trim().to_string();
+        let proxy = self.ai_field_value("代理", cx).trim().to_string();
+        let headers_text = self
+            .ai_headers_area
+            .as_ref()
+            .map(|area| area.read(cx).value().to_string())
+            .unwrap_or_default();
+        let draft = self.ai_meta_draft.clone();
+        let config = AiConfig {
+            name,
+            provider: draft.provider,
+            endpoint,
+            model,
+            context_window: draft.context_window,
+            max_output_tokens: draft.max_output_tokens,
+            proxy,
+            custom_headers: parse_custom_headers_text(&headers_text),
+            // 测试请求不落盘，enabled 占位
+            enabled: true,
+        };
+        // 形态错误就地报错（弹窗内可改），不发无谓网络请求
+        if let Err(error) = config.validate() {
+            self.ai_error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        if !config.proxy.is_empty()
+            && let Err(error) = ureq::Proxy::new(&config.proxy)
+        {
+            self.ai_error = Some(format!("代理地址无法解析：{error}"));
+            cx.notify();
+            return;
+        }
+        self.ai_test_running = true;
+        cx.notify();
+        let store = self.secret_store.clone();
+        // toast 文案用配置名：config 整体移入后台块，名字先行拷出
+        let config_name = config.name.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let key = if !key_input.trim().is_empty() {
+                        key_input.trim().to_string()
+                    } else if let Some(previous) = &original {
+                        let account = laterterm_secrets::ai_account(previous)?;
+                        run_secret_op(move || store.get(&account))?.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    // 最小请求（§5.1）：max_output_tokens=16 + 一句 ping
+                    let mut request_config = config;
+                    request_config.max_output_tokens = 16;
+                    let (tx, rx) = flume::unbounded();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    laterterm_ai::spawn_chat_stream(
+                        request_config,
+                        key,
+                        vec![ChatMessage::user("ping")],
+                        stop.clone(),
+                        tx,
+                    );
+                    // 收敛到终止事件；90s 总时长兜底（墙钟语义见
+                    // await_connection_verdict）。超时置停止位，读线程逐行
+                    // 检查退出；阻塞在 read() 的滞留按 crate 既有边界接受。
+                    // recv_timeout 阻塞后台执行线程与 run_secret_op 的 5s
+                    // 阻塞同口径，单次用户动作可接受。
+                    let verdict = Self::await_connection_verdict(rx, Duration::from_secs(90));
+                    if verdict.is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    verdict.map_err(anyhow::Error::msg)
+                })
+                .await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.ai_test_running = false;
+                match outcome {
+                    Ok(()) => {
+                        workspace.show_server_notice_toast(format!("「{config_name}」连接成功"), cx)
+                    }
+                    Err(error) => workspace.show_server_error_toast(
+                        format!("「{config_name}」连接失败：{error:#}"),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------- 模型列表拉取（设置弹窗）
+
+    /// 「拉取模型列表」钮的显示门：Unknown 提供商无法构造 /models 请求，
+    /// 按钮不渲染（硬要求 1）。单一真值谓词，渲染与本断言共用。
+    fn ai_models_button_visible(provider: AiProvider) -> bool {
+        provider != AiProvider::Unknown
+    }
+
+    /// 「拉取模型列表」：以弹窗当前草稿发 GET {base}/models（双协议同
+    /// Agent 同头清单，照 test_ai_connection 的形状平移），候选回填并展开
+    /// anchored 下拉。Key 取舍三段同款：掩码框非空优先 → 编辑态留空回读
+    /// 原账户密钥 → 空 Key（本地网关可无鉴权，云端将以 401/403 诚实失败）。
+    /// 列表是内存态：弹窗关闭即弃，不落盘（硬要求 1）。
+    fn fetch_ai_models(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        // 幂等门：在途拉取不重复发起
+        if self.ai_models_fetching {
+            return;
+        }
+        let Some(AiDialog::Edit { original }) = self.ai_dialog.clone() else {
+            return;
+        };
+        // 防御门：按钮对 Unknown 不渲染（ai_models_button_visible），协议层
+        // 也拒绝 Unknown；此处兜底静默退出（可达路径仅剩点击后改提供商的竞态）
+        if !Self::ai_models_button_visible(self.ai_meta_draft.provider) {
+            return;
+        }
+        let key_input = self.ai_field_value("API Key", cx);
+        let name = self.ai_field_value("名称", cx).trim().to_string();
+        let endpoint = self.ai_field_value("BaseUrl", cx).trim().to_string();
+        let model = self.ai_field_value("默认模型", cx).trim().to_string();
+        let proxy = self.ai_field_value("代理", cx).trim().to_string();
+        let headers_text = self
+            .ai_headers_area
+            .as_ref()
+            .map(|area| area.read(cx).value().to_string())
+            .unwrap_or_default();
+        let draft = self.ai_meta_draft.clone();
+        // 拉取前置校验（用户反馈）：地址与 Key 先判空，别让用户对着
+        // 401/403 猜——BaseUrl 空 = 服务定位不了；新建配置 Key 空 = 必然
+        // 401/403。编辑态 Key 留空 = 复用已存密钥，放行。
+        if endpoint.is_empty() {
+            self.ai_error =
+                Some("请先填写 BaseUrl 再拉取模型列表（如 https://api.deepseek.com）".into());
+            cx.notify();
+            return;
+        }
+        if key_input.is_empty() && original.is_none() {
+            self.ai_error = Some("请先填 API Key 再拉取模型列表".into());
+            cx.notify();
+            return;
+        }
+        // 名称/默认模型允许空值拉取（GET /models 的 URL/头构造不读这两个
+        // 字段，「默认模型」正是本钮要回填的对象）；validate 需两者非空，
+        // 故以占位过闸——占位不参与本次请求的任何字节
+        let config = AiConfig {
+            name: if name.is_empty() {
+                "占位".into()
+            } else {
+                name
+            },
+            provider: draft.provider,
+            endpoint,
+            model: if model.is_empty() {
+                "占位".into()
+            } else {
+                model
+            },
+            context_window: draft.context_window,
+            max_output_tokens: draft.max_output_tokens,
+            proxy,
+            custom_headers: parse_custom_headers_text(&headers_text),
+            // 拉取请求不落盘，enabled 占位
+            enabled: true,
+        };
+        // 形态错误就地报错（弹窗内可改），不发无谓网络请求：endpoint/代理/
+        // 自定义头三样是本次请求真正吃的字段，validate 全查不跳
+        if let Err(error) = config.validate() {
+            self.ai_error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        if !config.proxy.is_empty()
+            && let Err(error) = ureq::Proxy::new(&config.proxy)
+        {
+            self.ai_error = Some(format!("代理地址无法解析：{error}"));
+            cx.notify();
+            return;
+        }
+        self.ai_models_fetching = true;
+        // 上一轮候选即弃：候选窗口只呈现本次结果
+        self.ai_model_candidates.clear();
+        self.ai_model_dropdown_open = None;
+        cx.notify();
+        let store = self.secret_store.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let key = if !key_input.trim().is_empty() {
+                        key_input.trim().to_string()
+                    } else if let Some(previous) = &original {
+                        let account = laterterm_secrets::ai_account(previous)?;
+                        run_secret_op(move || store.get(&account))?.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let (tx, rx) = flume::unbounded();
+                    laterterm_ai::spawn_models_fetch(config, key, tx);
+                    // 90s 墙钟收敛（await_connection_verdict 同语义：连接 10s +
+                    // 响应头 60s + 正文余量；列表响应小，预算只保守不收紧）。
+                    // recv_timeout 阻塞后台执行线程，与 test_ai_connection 的
+                    // 收敛同口径，单次用户动作可接受。
+                    match rx.recv_timeout(Duration::from_secs(90)) {
+                        Ok(result) => result.map_err(|error| anyhow::Error::msg(error.message)),
+                        Err(flume::RecvTimeoutError::Timeout) => {
+                            Err(anyhow::anyhow!("拉取超时：服务端未在 90 秒内完成响应"))
+                        }
+                        Err(flume::RecvTimeoutError::Disconnected) => {
+                            Err(anyhow::anyhow!("拉取通道意外关闭"))
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.ai_models_fetching = false;
+                match outcome {
+                    Ok(candidates) if candidates.is_empty() => {
+                        workspace.show_server_notice_toast("服务端未返回任何模型", cx);
+                    }
+                    Ok(candidates) => {
+                        // 弹窗中途被关闭：候选即弃（列表不落盘），也不再展开下拉
+                        if workspace.ai_dialog.is_some() {
+                            workspace.ai_model_candidates = candidates;
+                            workspace.ai_model_dropdown_open = Some(position);
+                        }
+                    }
+                    Err(error) => workspace
+                        .show_server_error_toast(format!("拉取模型列表失败：{error:#}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 下拉点选：把模型 id 写回「默认模型」输入框并收起浮层（display 仅
+    /// 展示，回填只取 id）。
+    fn select_ai_model(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some((_, field)) = self
+            .ai_fields
+            .iter()
+            .find(|(name, _)| name == "默认模型")
+            .cloned()
+        {
+            field.update(cx, |field, cx| field.set_value(&id, cx));
+        }
+        self.ai_model_dropdown_open = None;
+        cx.notify();
+    }
+
+    /// 模型候选下拉浮层（照 workflow_reference_dropdown 整套基建：anchored +
+    /// snap_to_window + 外点收起 + 菜单内点击防穿透；deferred +
+    /// with_priority(1) 保证绘制在模态弹窗之上）。
+    fn ai_models_dropdown(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let ui = self.ui_colors();
+        let selected = self.ai_field_value("默认模型", cx);
+        let candidates = self.ai_model_candidates.clone();
+        deferred(
+            anchored().position(position).snap_to_window().child(
+                div()
+                    .id("ai-model-dropdown")
+                    .min_w(px(220.0))
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .py_1()
+                    .bg(ui.card_bg)
+                    .border_1()
+                    .border_color(ui.border_strong)
+                    .rounded_md()
+                    .shadow(overlay_shadow())
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.ai_model_dropdown_open = None;
+                        cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(candidates.into_iter().map(|candidate| {
+                        let is_selected = candidate.id == selected;
+                        // 条目 label = id（有 display 时「id · display」）
+                        let label = match candidate.display {
+                            Some(display) => format!("{} · {display}", candidate.id),
+                            None => candidate.id.clone(),
+                        };
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_size(px(12.0))
+                            .text_color(if is_selected { ui.accent } else { ui.text })
+                            .when(is_selected, |item| item.bg(ui.hover_bg))
+                            .hover(|item| item.bg(ui.hover_bg))
+                            .cursor_pointer()
+                            .child(label)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_ai_model(candidate.id.clone(), cx)
+                                }),
+                            )
+                    })),
+            ),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    // -------------------------------------------------- AI 助手页签（会话与流式）
+
+    /// 当前生效配置：显式选中优先（仍存在且启用且非 Unknown 兜底），否则
+    /// 回落首个启用条目（§3.3「None = 首个 enabled」）。芯片行选中态与
+    /// 发送入口共用本解析，两处口径恒一致。
+    fn effective_ai_config(&self) -> Option<AiConfig> {
+        let usable = |config: &AiConfig| config.enabled && config.provider != AiProvider::Unknown;
+        self.ai_active_config
+            .as_ref()
+            .and_then(|name| self.settings.ai.iter().find(|config| &config.name == name))
+            .filter(|config| usable(config))
+            .or_else(|| self.settings.ai.iter().find(|config| usable(config)))
+            .cloned()
+    }
+
+    /// 切换配置（芯片点击）= 清空会话开始新会话（§3.3：不做跨配置续聊，
+    /// 上下文语义随模型漂移得不偿失），并 toast 告知；在途回合一并停止封板
+    /// （新会话不消费旧回合的迟到增量）。首击「首个启用条目」只是把隐式
+    /// 选中固化为显式，不算切换、不清会话。
+    /// 思考段三角点击开合：在显式开/合之间切换（记入 manual，覆盖自动
+    /// 规则——用户收起后流式思考阶段也不再自动展开）。
+    fn toggle_ai_thinking(&mut self, message_index: usize, cx: &mut Context<Self>) {
+        let expanded = match self.ai_thinking_manual.get(&message_index) {
+            Some(explicit) => *explicit,
+            None => self.ai_thinking_auto_open(message_index),
+        };
+        self.ai_thinking_manual.insert(message_index, !expanded);
+        cx.notify();
+    }
+
+    /// 思考段自动展开规则：在途回合的末条助手消息且正文未开始（流式思考
+    /// 阶段），让用户看到模型在想什么；正文开始/回合结束自动收起。
+    fn ai_thinking_auto_open(&self, message_index: usize) -> bool {
+        self.ai_streaming.is_some()
+            && message_index + 1 == self.ai_messages.len()
+            && matches!(
+                self.ai_messages.get(message_index),
+                Some(AiMessage::Assistant { text, .. }) if text.is_empty()
+            )
+    }
+
+    fn switch_ai_config(&mut self, name: String, cx: &mut Context<Self>) {
+        let previous = self.effective_ai_config().map(|config| config.name);
+        if previous.as_deref() != Some(name.as_str()) {
+            // 停止在途回合：置位 + 封板，迟到事件由 apply_ai_events 丢弃
+            self.ai_stop.store(true, Ordering::Relaxed);
+            self.ai_streaming = None;
+            self.ai_events = None;
+            // 切配置 = 上一会话收尾：先落盘再清空开新
+            self.persist_ai_session(cx);
+            self.ai_messages.clear();
+            self.ai_thinking_manual.clear();
+            self.ai_session_id = None;
+            self.ai_sessions = Vec::new();
+            self.ai_history_open = false;
+            self.ai_config_picker_open = false;
+            self.ai_history_delete_arm = None;
+            self.ai_attachments.clear();
+            self.ai_pane_picker_open = false;
+            // 会话已清空 → 确认弹窗卡位（消息下标）必然失配，一并清（弹窗
+            // 本身模态挡住本入口，此处是防未来调用点的哨兵）；工具确认结论
+            // 槽同弃（回合已停，驱动器按在途校验退出）
+            self.ai_cmd_confirm = None;
+            self.ai_tool_confirm_outcome = None;
+            self.show_server_notice_toast("已切换配置，开始新会话", cx);
+        }
+        self.ai_active_config = Some(name);
+        cx.notify();
+    }
+
+    // -------------------------------------------------- AI 上下文附加（§5.3）
+
+    /// 「+ 选择会话」浮层开合（浮层渲染在 ai_assistant_ui::attachment_area）。
+    /// 浮层互斥（各开一关余，toggle_ai_history / 模型选择器同口径）：展开
+    /// 时收起模型下拉与历史列表。
+    fn toggle_ai_pane_picker(&mut self, cx: &mut Context<Self>) {
+        self.ai_pane_picker_open = !self.ai_pane_picker_open;
+        self.ai_config_picker_open = false;
+        self.ai_history_open = false;
+        self.ai_history_delete_arm = None;
+        cx.notify();
+    }
+
+    /// 「+ 当前终端」：附加焦点窗格可见区（§5.3；备用屏/退出态 toast 拒绝）。
+    fn attach_ai_context_current(&mut self, cx: &mut Context<Self>) {
+        let Some((pane_id, _)) = self.focused_pane_entry() else {
+            self.show_server_error_toast("没有可附加的终端会话", cx);
+            return;
+        };
+        self.attach_ai_context_from_pane(pane_id, cx);
+    }
+
+    /// 「+ 选择会话」点选：按 pane_id 附加并收起浮层（列表只列 Running，
+    /// 仍走同一拒绝口径——渲染与点击之间会话可能已退出）。
+    fn attach_ai_context_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        self.attach_ai_context_from_pane(pane_id, cx);
+        self.ai_pane_picker_open = false;
+        cx.notify();
+    }
+
+    /// 从指定窗格抓取可见区挂为附加块（两个入口共用核心）。拒绝路径一律
+    /// toast 说明原因（§5.3）：会话不存在/已退出（错误级）、备用屏、可见区
+    /// 为空（说明级）。同窗格重复附加 = 覆盖旧块——同源内容更新而非叠加，
+    /// 防同一屏幕内容双份外发。
+    fn attach_ai_context_from_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        // 窗格借用只圈在抓取段（title + 可见区文本），拒绝 toast 与落账
+        // 都在借用结束后
+        let captured = if let Some(pane) = self.pane(pane_id) {
+            if !matches!(pane.status, TabStatus::Running) {
+                Err(("会话已退出，无法附加终端内容", true))
+            } else {
+                match pane.terminal.read(cx).visible_text() {
+                    Some(text) => Ok((pane.title.clone(), text)),
+                    None => Err(("该会话处于备用屏（vim/htop 等），无可附加内容", false)),
+                }
+            }
+        } else {
+            Err(("会话不存在，无法附加终端内容", true))
+        };
+        let (title, text) = match captured {
+            Ok(pair) => pair,
+            Err((reason, is_error)) => {
+                if is_error {
+                    self.show_server_error_toast(reason, cx);
+                } else {
+                    self.show_server_notice_toast(reason, cx);
+                }
+                return;
+            }
+        };
+        // 与消息入库同口径消毒（C0/C1 控制符、双向符），再钳单块 24k 上限
+        let text = ai_assistant_ui::sanitize_chat_text(&text);
+        let (text, truncated) = ai_assistant_ui::clamp_context_text(&text);
+        if text.trim().is_empty() {
+            self.show_server_notice_toast("终端可见区为空，无可附加内容", cx);
+            return;
+        }
+        let block = AiContextBlock {
+            kind: AiContextKind::Terminal { pane_id },
+            title,
+            text,
+            truncated,
+        };
+        self.ai_attachments
+            .retain(|block| block.kind != AiContextKind::Terminal { pane_id });
+        self.ai_attachments.push(block);
+        cx.notify();
+    }
+
+    /// 发送前自动附带焦点终端可见区（`[ai_tools].auto_read_terminal`，默认
+    /// 开；非代理/代理模式都生效——只读屏幕、不进 PTY，无副作用）。抓取
+    /// 核心与 [`Self::attach_ai_context_from_pane`] 同源（Running 校验 →
+    /// visible_text → 消毒 + 24k 钳制），差别只在拒绝路径：无焦点窗格/
+    /// 已退出/备用屏/消毒后为空一律**静默跳过**，绝不 toast——自动行为不
+    /// 允许打断发送（说明职责在设置行描述，无首次提示）。同窗格已有附加
+    /// 块（用户手动「+ 终端」）按 kind 回指判重跳过，手动内容不被自动块
+    /// 覆盖。落块不自带 cx.notify：发送路径在落账后统一 notify。
+    fn auto_attach_focused_terminal(&mut self, cx: &mut Context<Self>) {
+        // 借用只圈在抓取段：pane/可见区在纯决策返回后不再使用
+        let Some((pane_id, pane)) = self.focused_pane_entry() else {
+            return;
+        };
+        if !matches!(pane.status, TabStatus::Running) {
+            return;
+        }
+        let captured = pane.terminal.read(cx).visible_text();
+        let title = pane.title.clone();
+        let enabled = self.settings.ai_tools.auto_read_terminal;
+        if let Some(block) = Self::auto_attach_terminal_block(
+            enabled,
+            &self.ai_attachments,
+            pane_id,
+            &title,
+            captured.as_deref(),
+        ) {
+            self.ai_attachments
+                .retain(|block| block.kind != AiContextKind::Terminal { pane_id });
+            self.ai_attachments.push(block);
+        }
+    }
+
+    /// 自动附带的纯决策（[`Self::auto_attach_focused_terminal`] 的可测内
+    /// 核）：开关开、同窗格无既有附加块、抓取成功（主屏可见区）且消毒 +
+    /// 24k 钳制后非空 → 返回要落账的附加块；其余一律 None（调用方静默
+    /// 跳过）。拆纯函数是为了让「判重/开关/备用屏/空可见区」四分支在
+    /// 无 PTY 的单测里确定性直驱。
+    pub(crate) fn auto_attach_terminal_block(
+        enabled: bool,
+        existing: &[AiContextBlock],
+        pane_id: PaneId,
+        title: &str,
+        raw_text: Option<&str>,
+    ) -> Option<AiContextBlock> {
+        if !enabled {
+            return None;
+        }
+        if existing
+            .iter()
+            .any(|block| block.kind == AiContextKind::Terminal { pane_id })
+        {
+            return None;
+        }
+        // 与手动附加同口径：消毒（C0/C1 控制符、双向符）后再钳单块 24k
+        let text = ai_assistant_ui::sanitize_chat_text(raw_text?);
+        let (text, truncated) = ai_assistant_ui::clamp_context_text(&text);
+        if text.trim().is_empty() {
+            return None;
+        }
+        Some(AiContextBlock {
+            kind: AiContextKind::Terminal { pane_id },
+            title: title.to_string(),
+            text,
+            truncated,
+        })
+    }
+
+    /// 移除附加块（chip × 钮；按 kind 回指——终端块 pane_id、文件块路径，
+    /// 与落账 retain 同键）。
+    fn remove_ai_attachment(&mut self, kind: AiContextKind, cx: &mut Context<Self>) {
+        self.ai_attachments.retain(|block| block.kind != kind);
+        cx.notify();
+    }
+
+    /// 「+ 文件」（§5.3 文件外发同口径）：文件选择器（prompt_for_paths，
+    /// browse_download_dir 同模式）→ 后台读为 UTF-8 文本 → 消毒 + 24k
+    /// 钳制 → 挂附加块（同路径覆盖）。拒绝路径一律 toast 说明。
+    fn attach_ai_context_attachment(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要发给 AI 的附件（文本或图片，自动识别）".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("对话框已关闭")));
+            let Ok(Some(paths)) = picked else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            // 读文件放后台：本地文件通常毫秒级，挂网络卷时不该卡主线程
+            let read = cx.background_executor().spawn(async move {
+                let outcome = ai_assistant_ui::read_attachment_file(&path);
+                (path, outcome)
+            });
+            let (path, outcome) = read.await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.apply_ai_attachment(path, outcome, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 附件读取结果落账（主线程）：按载荷分流——图片走多模态块、文本走
+    /// 消毒+钳制；失败 toast，成功同路径覆盖旧块。
+    fn apply_ai_attachment(
+        &mut self,
+        path: std::path::PathBuf,
+        outcome: Result<ai_assistant_ui::AttachmentPayload, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(ai_assistant_ui::AttachmentPayload::Image {
+                media_type,
+                data_base64,
+            }) => {
+                self.apply_ai_image_attachment(path, Ok((media_type, data_base64)), cx);
+            }
+            Ok(ai_assistant_ui::AttachmentPayload::Text(raw)) => {
+                self.apply_ai_file_attachment(path, Ok(raw), cx);
+            }
+            Err(reason) => {
+                self.show_server_error_toast(reason, cx);
+            }
+        }
+    }
+
+    /// 文件（文本）读取结果落账（主线程）：失败 toast（错误级），成功消毒
+    /// + 钳制后挂块，同路径覆盖旧块——同源内容更新而非叠加。
+    fn apply_ai_file_attachment(
+        &mut self,
+        path: std::path::PathBuf,
+        outcome: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = match outcome {
+            Ok(raw) => raw,
+            Err(reason) => {
+                self.show_server_error_toast(reason, cx);
+                return;
+            }
+        };
+        // 与消息入库同口径消毒（C0/C1 控制符、双向符），再钳单块 24k 上限
+        let text = ai_assistant_ui::sanitize_chat_text(&raw);
+        let (text, truncated) = ai_assistant_ui::clamp_context_text(&text);
+        if text.trim().is_empty() {
+            self.show_server_notice_toast("文件没有可附加的文本内容", cx);
+            return;
+        }
+        let title = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let kind = AiContextKind::File { path };
+        self.ai_attachments.retain(|block| block.kind != kind);
+        self.ai_attachments.push(AiContextBlock {
+            kind,
+            title,
+            text,
+            truncated,
+        });
+        cx.notify();
+    }
+
+    /// 「+ 选择会话」候选（panes 平表）：仅 Running；SSH 角标按
+    /// `ssh_link.is_some()` 口径（§5.3，与标签栏徽章同判别）。
+    fn ai_pane_options(&self) -> Vec<AiPaneOption> {
+        self.panes
+            .iter()
+            .filter(|pane| pane.status == TabStatus::Running)
+            .map(|pane| AiPaneOption {
+                pane_id: pane.id,
+                title: pane.title.clone(),
+                ssh: pane.ssh_link.is_some(),
+            })
+            .collect()
+    }
+
+    // -------------------------------------------------- 命令执行闭环（§5.4/§6）
+
+    /// 确认弹窗目标会话候选（§5.4）：全部窗格照列，Running 可选、非 Running
+    /// 禁选但可见（退出事实如实呈现）。
+    fn ai_cmd_target_options(&self) -> Vec<AiCmdTargetOption> {
+        self.panes
+            .iter()
+            .map(|pane| AiCmdTargetOption {
+                pane_id: pane.id,
+                title: pane.title.clone(),
+                ssh: pane.ssh_link.is_some(),
+                running: pane.status == TabStatus::Running,
+            })
+            .collect()
+    }
+
+    /// 命令卡「执行…」首击（两段式第一段，command_delete_confirm 同款）：
+    /// 只置确认态弹 danger 弹窗，不写任何字节。默认目标按附加块 pane_id
+    /// 回指 > 焦点窗格 > 首个 Running 推导（§5.4，标题动态可重复不作键）；
+    /// 无 Running 会话不弹窗、toast 说明。已执行过的卡不再二次发起（卡已
+    /// 变回流入口，§6）。**单槽互斥防御**（§6.6）：槽被占用（回路正等待
+    /// 工具确认）直接 return——一期模态遮挡下该分支不可达，二期有异步回路
+    /// 后必须防覆盖；省 toast——弹窗正开着，用户点得到命令卡说明遮罩已撤，
+    /// 回落「先处理手头弹窗」直觉。
+    fn begin_ai_cmd_confirm(
+        &mut self,
+        message_index: usize,
+        command_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ai_cmd_confirm.is_some() {
+            return;
+        }
+        let command = {
+            let Some(AiMessage::Assistant {
+                commands: Some(commands),
+                ..
+            }) = self.ai_messages.get(message_index)
+            else {
+                return;
+            };
+            let Some(card) = commands.get(command_index) else {
+                return;
+            };
+            if card.executed_on.is_some() {
+                return;
+            }
+            card.command.clone()
+        };
+        let running_panes: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|pane| pane.status == TabStatus::Running)
+            .map(|pane| pane.id)
+            .collect();
+        let focused = self.focused_pane_entry().map(|(id, _)| id);
+        let target = default_cmd_target(
+            &self.ai_messages,
+            message_index,
+            |pane_id| {
+                self.pane(pane_id)
+                    .is_some_and(|pane| pane.status == TabStatus::Running)
+            },
+            focused,
+            &running_panes,
+        );
+        let Some(pane_id) = target else {
+            self.show_server_notice_toast("没有运行中的会话可执行命令", cx);
+            return;
+        };
+        self.ai_cmd_confirm = Some(AiCmdConfirm {
+            source: AiConfirmSource::FenceCard {
+                message_index,
+                command_index,
+            },
+            command,
+            pane_id,
+            error: None,
+            deny_reason: None,
+        });
+        cx.notify();
+    }
+
+    /// 弹窗内改选目标会话：仅接受 Running（渲染层已禁选，此处防御）；
+    /// 换目标后旧的就地错误不再适用，一并清。
+    fn set_ai_cmd_target(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let running = self
+            .pane(pane_id)
+            .is_some_and(|pane| pane.status == TabStatus::Running);
+        if !running {
+            return;
+        }
+        let Some(confirm) = self.ai_cmd_confirm.as_mut() else {
+            return;
+        };
+        confirm.pane_id = pane_id;
+        confirm.error = None;
+        cx.notify();
+    }
+
+    /// 取消命令确认（Esc/遮罩/取消钮）：清确认态，不写任何字节；焦点归还
+    /// （弹窗期间焦点语义与其它模态一致）。工具调用确认（§6.6）的取消 =
+    /// **拒绝**：结论槽落 (call_id, false, 目标)，回路驱动器按 Denied 收口
+    /// 并回 is_error 配对结果——没有「填了不跑」的悬空出路。
+    fn dismiss_ai_cmd_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(confirm) = self.ai_cmd_confirm.take() {
+            if let AiConfirmSource::ToolCall { call_id } = confirm.source {
+                self.ai_tool_confirm_outcome = Some((call_id, false, confirm.pane_id));
+            }
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// 页签切换复位确认态（§5.4：确认弹窗绝不跨页签残留）。工具调用确认
+    /// （代理模式）被复位 = 未批准：结论槽落拒绝，回路驱动器按 Denied
+    /// 收口，不悬空等待（围栏卡复位无结论可落，一期口径原样）。
+    fn reset_ai_cmd_confirm_for_tab_switch(&mut self) {
+        if let Some(confirm) = self.ai_cmd_confirm.take()
+            && let AiConfirmSource::ToolCall { call_id } = confirm.source
+        {
+            self.ai_tool_confirm_outcome = Some((call_id, false, confirm.pane_id));
+        }
+    }
+
+    /// 命令确认二击（两段式第二段），回写按来源分流（§6.6）：
+    /// - FenceCard：`submit=true` 走 `send_command_to_pane(…, true, …)` 补
+    ///   回车立即执行；`false` 仅填入走 `paste_to_pane`（paste_input 自带
+    ///   括号粘贴包裹与剥伪造结束标记，回车权在用户，§7.2）并截断到首行
+    ///   （拆卡已保证一卡一行，此处是最后一道防线）。卡位与文本都对上才
+    ///   回写 `executed_on`，随后卡携带目标 pane_id 变回流入口。
+    /// - ToolCall：`submit=true` 走 `tool_send_to_pane`（不抢焦点，§4.2）
+    ///   并把结论落槽交回路驱动器收结果；**不回写卡**。
+    fn confirm_ai_command(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.ai_cmd_confirm.clone() else {
+            return;
+        };
+        // 目标校验：渲染与点击之间窗格可能退出/回收——不执行、弹窗内红字
+        // 如实报错（弹窗保持打开，用户可改选或取消）
+        let target_valid = self
+            .pane(confirm.pane_id)
+            .is_some_and(|pane| pane.status == TabStatus::Running);
+        if !target_valid {
+            if let Some(state) = self.ai_cmd_confirm.as_mut() {
+                state.error = Some("目标会话已退出或不存在，请另选目标".to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let pane_id = confirm.pane_id;
+        match confirm.source {
+            AiConfirmSource::FenceCard {
+                message_index,
+                command_index,
+            } => {
+                if submit {
+                    self.send_command_to_pane(pane_id, confirm.command.clone(), true, window, cx);
+                } else {
+                    let first_line = confirm
+                        .command
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    self.paste_to_pane(pane_id, &first_line, cx);
+                    // 填入后用户要在目标窗格核对再按回车——焦点跟过去
+                    self.focus_pane(pane_id, window, cx);
+                }
+                // 回写卡（防御：回合状态可能已变——索引与命令文本都对上才标）
+                if let Some(AiMessage::Assistant {
+                    commands: Some(commands),
+                    ..
+                }) = self.ai_messages.get_mut(message_index)
+                    && let Some(card) = commands.get_mut(command_index)
+                    && card.command == confirm.command
+                    && card.executed_on.is_none()
+                {
+                    card.executed_on = Some(AiCommandRun {
+                        pane_id,
+                        submitted: submit,
+                    });
+                }
+                // 执行（真写 PTY）后自动回流：等输出稳定 → 附加 → 自动追问
+                //（用户反馈「执行了命令还要手动把终端作为上下文」太麻烦；
+                // 仅填入不触发——回车权在用户，未执行无可回流）
+                if submit {
+                    self.schedule_command_follow_up(pane_id, cx);
+                }
+                self.ai_cmd_confirm = None;
+            }
+            AiConfirmSource::ToolCall { call_id } => {
+                // 执行：不抢焦点直写 PTY（工具通路语义，§4.2），结论落槽；
+                // submit=false 对工具调用无 UI 入口（「仅填入」不渲染），
+                // 防御性到达按拒绝收口
+                if submit {
+                    self.tool_send_to_pane(pane_id, &confirm.command, cx);
+                }
+                self.ai_tool_confirm_outcome = Some((call_id, submit, pane_id));
+                self.ai_cmd_confirm = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 命令卡「执行」后的自动回流（用户反馈：执行完还要手动把终端作为
+    /// 上下文太麻烦）：后台等目标窗格输出稳定（500ms 拍，连续两次一致或
+    /// 超时）→ 静默附加可见区 → 自动发起追问回合。等待期间窗格退出/工作
+    /// 区销毁则静默放弃；用户新起回合不再追问；输入框已有草稿则按用户
+    /// 文本发送（附加块同样随行）。
+    fn schedule_command_follow_up(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let timeout_ticks = (self.settings.ai_tools.command_timeout_secs as usize * 2).max(2);
+        cx.spawn(async move |this, cx| {
+            let mut previous: Option<String> = None;
+            let mut stable = 0usize;
+            for _ in 0..timeout_ticks {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let snapshot = this.update(cx, |workspace, cx| {
+                    workspace
+                        .pane(pane_id)
+                        .filter(|pane| pane.status == TabStatus::Running)
+                        .and_then(|pane| pane.terminal.read(cx).visible_text())
+                });
+                match snapshot {
+                    Ok(Some(text)) => {
+                        if previous.as_deref() == Some(text.as_str()) {
+                            stable += 1;
+                            if stable >= 2 {
+                                break;
+                            }
+                        } else {
+                            stable = 0;
+                        }
+                        previous = Some(text);
+                    }
+                    _ => return,
+                }
+            }
+            let _ = this.update(cx, |workspace, cx| {
+                // 等待期间用户新起回合：不再自动追问（以用户为准）
+                if workspace.ai_streaming.is_some() {
+                    return;
+                }
+                workspace.attach_ai_context_from_pane(pane_id, cx);
+                let typed = workspace
+                    .ai_input
+                    .as_ref()
+                    .map(|field| field.read(cx).value().trim().to_string())
+                    .unwrap_or_default();
+                if typed.is_empty() {
+                    workspace.set_ai_input_text("以上命令已执行，请基于输出的结果继续分析", cx);
+                }
+                workspace.send_ai_message(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 回合封板时提取命令卡（§5.4）：围栏切分纯函数一次跑完，完整闭合的
+    /// 围栏成卡、未闭合的按纯文本渲染。空文本也给空表——Some 即「已封板」
+    /// 标志，渲染层据此从流式原文切换到分段渲染。
+    fn seal_ai_commands(&mut self, cx: &mut Context<Self>) {
+        if let Some(AiMessage::Assistant { text, commands, .. }) = self.ai_messages.last_mut() {
+            *commands = Some(
+                extract_commands(text)
+                    .into_iter()
+                    .map(|command| AiCommand {
+                        command,
+                        executed_on: None,
+                    })
+                    .collect(),
+            );
+        }
+        // 回合封板 = 会话内容落盘时机（新建/切换配置另有主动落盘）
+        self.persist_ai_session(cx);
+    }
+
+    /// 会话落盘（回合封板时）：存在用户回合才建/更新文件；写盘在后台
+    /// 线程（文件几 KB 起步，主线程不该卡在 IO）。失败 toast 如实告知。
+    fn persist_ai_session(&mut self, cx: &mut Context<Self>) {
+        // 纯图片回合（空正文 + 图片附件）也是用户回合（send_ai_message 放行
+        // 的合法发送），否则整段对话每次封板早退、新建/切配置后静默丢失
+        if !ai_assistant_ui::has_user_turn(&self.ai_messages) {
+            return;
+        }
+        let id = self
+            .ai_session_id
+            .get_or_insert_with(|| format!("s{}", ai_assistant_ui::now_ms()));
+        // 创建时间 = id 内嵌的生成毫秒（id 恒为 "s{now_ms}"，见上方生成点，
+        // load_ai_session 恢复的也是该格式）；反解而非每次覆写 now，多次
+        // 封板不漂移。异常 id（旧文件）兜底当前时刻。
+        let created_at_ms = id
+            .trim_start_matches('s')
+            .parse::<u64>()
+            .unwrap_or_else(|_| ai_assistant_ui::now_ms());
+        let session = AiSessionFile {
+            id: id.clone(),
+            title: ai_assistant_ui::session_title(&self.ai_messages),
+            created_at_ms,
+            updated_at_ms: ai_assistant_ui::now_ms(),
+            // 已知遗留（评审报备，桌面量级可接受）：带图会话此处主线程深拷贝
+            // 全部 base64、后台全量重写文件，每回合一次写放大。根因是
+            // 「会话文件=全量存档」语义，外置附件存储才可消，暂不做。
+            messages: self.ai_messages.clone(),
+        };
+        let Some(dir) = ai_assistant_ui::ai_sessions_dir() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move { ai_assistant_ui::save_session_in(&dir, &session) })
+                .await;
+            if let Err(reason) = saved {
+                let _ = this.update(cx, |view, cx| {
+                    view.show_server_error_toast(format!("会话保存失败：{reason}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 「新建会话」：在途先停（停止=封板），当前会话先落盘，再清空开新。
+    fn start_ai_new_session(&mut self, cx: &mut Context<Self>) {
+        if self.ai_streaming.is_some() {
+            self.stop_ai_stream(cx);
+        }
+        self.persist_ai_session(cx);
+        self.ai_messages.clear();
+        self.ai_thinking_manual.clear();
+        self.ai_attachments.clear();
+        self.ai_cmd_confirm = None;
+        self.ai_tool_confirm_outcome = None;
+        self.ai_session_id = None;
+        self.ai_history_open = false;
+        self.ai_config_picker_open = false;
+        self.ai_pane_picker_open = false;
+        self.ai_history_delete_arm = None;
+        self.show_server_notice_toast("已开始新会话", cx);
+        cx.notify();
+    }
+
+    /// 「历史」展开/收起：展开时后台扫描会话目录。
+    fn toggle_ai_history(&mut self, cx: &mut Context<Self>) {
+        self.ai_history_open = !self.ai_history_open;
+        self.ai_config_picker_open = false;
+        self.ai_history_delete_arm = None;
+        if !self.ai_history_open {
+            cx.notify();
+            return;
+        }
+        let Some(dir) = ai_assistant_ui::ai_sessions_dir() else {
+            self.ai_sessions = Vec::new();
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let sessions = cx
+                .background_executor()
+                .spawn(async move { ai_assistant_ui::list_sessions_in(&dir) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_sessions = sessions;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 加载历史会话为当前会话（在途先停；可继续对话）。
+    fn load_ai_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.ai_streaming.is_some() {
+            self.stop_ai_stream(cx);
+        }
+        let Some(dir) = ai_assistant_ui::ai_sessions_dir() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { ai_assistant_ui::load_session_in(&dir, &id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(session) => view.apply_loaded_ai_session(session, cx),
+                    Err(reason) => {
+                        view.show_server_error_toast(format!("加载会话失败：{reason}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 加载成功后的落账（load_ai_session 成功分支）：停掉加载窗口内新起的
+    /// 在途回合（防御）→ 覆盖会话 → 清附加区与各浮层（会话选择浮层与模型
+    /// 下拉一并收起——残留的旧 Running 列表挂在新会话上是错位 UI）。
+    /// 独立成方法：workspace_tests 经测试桥直驱（不落真实状态目录）。
+    fn apply_loaded_ai_session(&mut self, session: AiSessionFile, cx: &mut Context<Self>) {
+        if self.ai_streaming.is_some() {
+            self.stop_ai_stream(cx);
+        }
+        self.ai_session_id = Some(session.id);
+        self.ai_messages = session.messages;
+        self.ai_thinking_manual.clear();
+        self.ai_attachments.clear();
+        self.ai_cmd_confirm = None;
+        self.ai_tool_confirm_outcome = None;
+        self.ai_history_open = false;
+        self.ai_config_picker_open = false;
+        self.ai_pane_picker_open = false;
+        self.ai_history_delete_arm = None;
+        self.show_server_notice_toast("已加载历史会话", cx);
+    }
+
+    /// 删除历史会话（两段确认：首击武装，二击执行；删当前会话则解除指向）。
+    fn delete_ai_session(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.ai_history_delete_arm.as_deref() != Some(id.as_str()) {
+            self.ai_history_delete_arm = Some(id);
+            cx.notify();
+            return;
+        }
+        self.ai_history_delete_arm = None;
+        if self.ai_session_id.as_deref() == Some(id.as_str()) {
+            self.ai_session_id = None;
+        }
+        let Some(dir) = ai_assistant_ui::ai_sessions_dir() else {
+            return;
+        };
+        let delete_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { ai_assistant_ui::delete_session_in(&dir, &delete_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_sessions.retain(|session| session.id != id);
+                match result {
+                    Ok(()) => view.show_server_notice_toast("已删除历史会话", cx),
+                    Err(reason) => view.show_server_error_toast(format!("删除失败：{reason}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 复制消息内容（正文原文；思考段/工具活动不含）。
+    fn copy_ai_message(&mut self, message_index: usize, cx: &mut Context<Self>) {
+        let text = match self.ai_messages.get(message_index) {
+            Some(AiMessage::User { text, .. }) | Some(AiMessage::Assistant { text, .. }) => {
+                text.clone()
+            }
+            _ => return,
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.show_server_notice_toast("已复制消息内容", cx);
+    }
+
+    /// 图片读取结果落账（主线程）：失败 toast，成功挂图片附加块
+    /// （同路径覆盖；serde 随会话存档）。
+    fn apply_ai_image_attachment(
+        &mut self,
+        path: std::path::PathBuf,
+        outcome: Result<(String, String), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (media_type, data_base64) = match outcome {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.show_server_error_toast(reason, cx);
+                return;
+            }
+        };
+        let title = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let kind = AiContextKind::Image {
+            media_type,
+            data_base64,
+        };
+        self.ai_attachments.retain(|block| block.kind != kind);
+        self.ai_attachments.push(AiContextBlock {
+            kind,
+            title,
+            text: String::new(),
+            truncated: false,
+        });
+        cx.notify();
+    }
+
+    /// 输入框底栏附加入口标签（顺序即 [`AccessoryClicked`] 载荷下标，
+    /// [`Self::ai_accessory_click`] 同序分派——标签与分派必须同轨）。
+    pub(crate) const AI_ACCESSORY_LABELS: [&str; 3] = ["+ 终端", "+ 会话", "+ 附件"];
+
+    /// AI 输入框随页签首帧懒建（渲染入口 ai_assistant_ui::ai_section 与
+    /// 测试桥共用）：发送（Enter / 框内 ↑ 钮）、停止（框内 ■ 钮）与附件
+    /// 入口三条事件订阅存 WorkspaceView（Subscription 析构即退订），
+    /// history_search 同款。发送与停止分开成两个事件：流式期间 Enter 不得
+    /// 变成「停止」。
+    fn ensure_ai_input(&mut self, cx: &mut Context<Self>) {
+        if self.ai_input.is_none() {
+            let field = cx.new(|cx| {
+                AiChatInput::new("向 AI 提问，Enter 发送 · Shift+Enter 换行", cx)
+                    .accessories(Self::AI_ACCESSORY_LABELS.to_vec())
+            });
+            let send_subscription = cx.subscribe(
+                &field,
+                |workspace, _field: Entity<AiChatInput>, _: &FieldSubmit, cx| {
+                    workspace.send_ai_message(cx);
+                },
+            );
+            let stop_subscription = cx.subscribe(
+                &field,
+                |workspace, _field: Entity<AiChatInput>, _: &AiStopClicked, cx| {
+                    workspace.stop_ai_stream(cx);
+                },
+            );
+            let accessory_subscription = cx.subscribe(
+                &field,
+                |workspace, _field: Entity<AiChatInput>, event: &AccessoryClicked, cx| {
+                    workspace.ai_accessory_click(event.0, cx);
+                },
+            );
+            let model_subscription = cx.subscribe(
+                &field,
+                |workspace, _field: Entity<AiChatInput>, _: &ModelSelectorClicked, cx| {
+                    workspace.toggle_ai_config_picker(cx);
+                },
+            );
+            self.ai_input_subscriptions = vec![
+                send_subscription,
+                stop_subscription,
+                accessory_subscription,
+                model_subscription,
+            ];
+            self.ai_input = Some(field);
+        }
+    }
+
+    /// 模型选择器开合（底栏 chip 入口；与历史/会话浮层互斥展开）。
+    fn toggle_ai_config_picker(&mut self, cx: &mut Context<Self>) {
+        self.ai_config_picker_open = !self.ai_config_picker_open;
+        self.ai_history_open = false;
+        self.ai_history_delete_arm = None;
+        self.ai_pane_picker_open = false;
+        cx.notify();
+    }
+
+    /// 输入框底栏附加入口按下标分派（顺序 = AI_ACCESSORY_LABELS 常量）。
+    fn ai_accessory_click(&mut self, index: usize, cx: &mut Context<Self>) {
+        match index {
+            0 => self.attach_ai_context_current(cx),
+            1 => self.toggle_ai_pane_picker(cx),
+            2 => self.attach_ai_context_attachment(cx),
+            _ => {}
+        }
+    }
+
+    /// 快捷 Prompt 卡（空状态引导）：预填输入框；「解释报错」顺带附加
+    /// 当前终端可见区。
+    fn apply_quick_prompt(&mut self, index: usize, cx: &mut Context<Self>) {
+        match index {
+            0 => {
+                self.attach_ai_context_current(cx);
+                self.set_ai_input_text("请解释当前终端里的报错并给出修复建议", cx);
+            }
+            1 => {
+                self.set_ai_input_text("帮我生成 Shell 命令：", cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// 预填 AI 输入框（快捷卡用；不抢焦点，光标在末尾）。
+    fn set_ai_input_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(field) = &self.ai_input {
+            field.update(cx, |input, cx| input.set_value(text, cx));
+        }
+        cx.notify();
+    }
+
+    /// 发送一条用户消息（输入行「发送」钮 / 输入框 Enter 共用）。消息与
+    /// 空占位回合同步落账（UI 立即可见）；密钥后台读取（run_secret_op 5s
+    /// 超时）完成后才由主线程发起流式请求——密钥环 IO 绝不上主线程
+    /// （save_totp / test_ai_connection 同款后台范式）。
+    fn send_ai_message(&mut self, cx: &mut Context<Self>) {
+        // 发送与停止互斥：在途回合只允许停止
+        if self.ai_streaming.is_some() {
+            return;
+        }
+        let Some(config) = self.effective_ai_config() else {
+            self.show_server_notice_toast(
+                "还没有可用的 AI 配置：先到 设置 → AI 助手 新建并启用",
+                cx,
+            );
+            return;
+        };
+        let Some(field) = self.ai_input.clone() else {
+            return;
+        };
+        let text = ai_assistant_ui::sanitize_chat_text(field.read(cx).value().trim());
+        // 纯图片回合（无正文但挂了图片附件）是合法发送（多模态，wire 层
+        // user_with_images 支持）；完全空（无正文且无图片）才静默拒绝
+        // 任意附加块（图片/终端/文件）都可构成合法发送——终端上下文往往
+        // 就是用户的「提问」本体；完全空（无正文且无附加）才静默拒绝
+        let has_attachments = !self.ai_attachments.is_empty();
+        if text.trim().is_empty() && !has_attachments {
+            return;
+        }
+        // 自动附带焦点终端（[ai_tools].auto_read_terminal，默认开）：必须在
+        // 空文本守卫之后——被静默拒绝的空发送不得留下附加副作用；必须在
+        // mem::take 之前——新块要随本条消息落账并被「发送后清空」一并清掉。
+        // 全程静默（见 auto_attach_focused_terminal），发送路径零打扰。
+        self.auto_attach_focused_terminal(cx);
+        // 附加块随消息落账并清空附加区（§5.3：发送后清空）
+        let attachments = std::mem::take(&mut self.ai_attachments);
+        self.ai_messages.push(AiMessage::User {
+            text: text.clone(),
+            attachments,
+        });
+        // 空占位回合：流式增量回填到这里，Done/Failed 封板（封板时提取命令卡）
+        self.ai_messages.push(AiMessage::Assistant {
+            text: String::new(),
+            thinking: String::new(),
+            error: None,
+            commands: None,
+            tool_calls: Vec::new(),
+        });
+        field.update(cx, |field, cx| field.set_value("", cx));
+        // 代理模式快照（§6.1）：本回合的 tools 与系统提示按发送时刻的开关
+        // 态走，流式中的切换只影响下一回合（开关是全局 `[ai_tools]` 节，
+        // 不随单条配置）。
+        let agent_mode = self.settings.ai_tools.agent_enabled;
+        // wire 消息此刻快照（全量重发，§5.2）：后续编辑不影响在途回合
+        let wire_messages = ai_assistant_ui::build_request_messages(&self.ai_messages, agent_mode);
+        self.ai_streaming = Some(AiStreamState {
+            config_name: config.name.clone(),
+            agent_mode,
+            tool_steps: 0,
+            awaiting_confirm: None,
+        });
+        cx.notify();
+        let store = self.secret_store.clone();
+        let account = laterterm_secrets::ai_account(&config.name);
+        cx.spawn(async move |this, cx| {
+            let key = match account {
+                Ok(account) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            run_secret_op(move || store.get(&account))
+                                .map(|key| key.unwrap_or_default())
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |workspace, cx| {
+                // 回合仍在途（未被停止/切换配置）才发起；迟到的 Key 静默丢弃
+                let in_flight = workspace
+                    .ai_streaming
+                    .as_ref()
+                    .is_some_and(|state| state.config_name == config.name);
+                match key {
+                    Ok(key) if in_flight => {
+                        let (tx, rx) = flume::unbounded();
+                        let stop = Arc::new(AtomicBool::new(false));
+                        workspace.ai_events = Some(rx);
+                        workspace.ai_stop = stop.clone();
+                        // 代理模式快照携带工具定义（§6.3）；非代理 tools 为空
+                        // ——请求体与一期逐字节一致（spawn_chat_turn 空表转发）
+                        let tools = if agent_mode {
+                            tool_definitions()
+                        } else {
+                            Vec::new()
+                        };
+                        laterterm_ai::spawn_chat_turn(config, key, wire_messages, &tools, stop, tx);
+                        workspace.ai_turn_epoch += 1;
+                        let epoch = workspace.ai_turn_epoch;
+                        workspace.start_ai_pump(epoch, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let message = format!("读取 API Key 失败：{error:#}");
+                        if in_flight {
+                            workspace.seal_ai_turn_with_error(message, cx);
+                        } else {
+                            workspace.show_server_error_toast(message, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 停止在途回合（「停止」钮）：置停止位（读线程逐行检查退出，§4.4）并
+    /// 立即封板——后续事件被 apply_ai_events 丢弃。空回合（尚未收到增量且
+    /// 无工具活动卡，§6.2 空回合判定三处之三）直接移除占位（停止即未发生）；
+    /// 已有部分内容（含纯工具调用回合）保留并标灰色「已停止」尾注，且**同步**
+    /// 把 Running 活动卡置 Stopped（§6.4 S9：不等 500ms 等待任务——否则停止
+    /// 后立刻发新消息重建 wire 时旧卡仍 Running、走兜底文案、下一轮重发又
+    /// 变 Stopped 文案，违反同 call_id 恒一致）。已写入 PTY 的字节不可撤回，
+    /// 活动卡如实保留 Running→Stopped 的轨迹。
+    fn stop_ai_stream(&mut self, cx: &mut Context<Self>) {
+        if self.ai_streaming.is_none() {
+            return;
+        }
+        self.ai_stop.store(true, Ordering::Relaxed);
+        self.ai_streaming = None;
+        self.ai_events = None;
+        // 工具确认结论一并作废（驱动器按停止收口，不再消费迟到结论）
+        self.ai_tool_confirm_outcome = None;
+        let empty_turn = matches!(
+            self.ai_messages.last(),
+            Some(AiMessage::Assistant {
+                text,
+                thinking,
+                tool_calls,
+                ..
+            }) if text.is_empty() && thinking.is_empty() && tool_calls.is_empty()
+        );
+        if empty_turn {
+            self.ai_messages.pop();
+        } else {
+            // 停止也封板：已完整闭合的围栏成卡（模型确实发过），未闭合的
+            // 按纯文本保留——半截命令绝不给可执行卡
+            self.seal_ai_commands(cx);
+            self.seal_running_tool_cards_stopped();
+            if let Some(AiMessage::Assistant { error, .. }) = self.ai_messages.last_mut() {
+                *error = Some("已停止".into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 把会话内全部 Running 工具活动卡同步置 Stopped（§6.2/§6.4）：停止/
+    /// 异常收口立即定态，投影走 Stopped 定案常量（与兜底同串）——同 call_id
+    /// 任何一轮重发投影恒一致。
+    fn seal_running_tool_cards_stopped(&mut self) {
+        for message in &mut self.ai_messages {
+            if let AiMessage::Assistant { tool_calls, .. } = message {
+                for activity in tool_calls.iter_mut() {
+                    if activity.status == AiToolStatus::Running {
+                        activity.status = AiToolStatus::Stopped;
+                        activity.result_text =
+                            Some(ai_assistant_ui::TOOL_STOPPED_RESULT_TEXT.to_string());
+                        activity.result_error = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 回合异常收口（密钥读取失败等请求未发起场景）：封板并把原因标在占位
+    /// 回合上（无正文 → 红边错误卡路径，绝不把失败渲染成成功）。Running
+    /// 活动卡同步置 Stopped（防御：异常收口不该有在途工具，有则投影兜底
+    /// 与定态文案同串，§6.4）。
+    fn seal_ai_turn_with_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.ai_streaming = None;
+        self.ai_events = None;
+        self.ai_tool_confirm_outcome = None;
+        self.seal_ai_commands(cx);
+        self.seal_running_tool_cards_stopped();
+        if let Some(AiMessage::Assistant { error, .. }) = self.ai_messages.last_mut() {
+            *error = Some(message);
+        }
+    }
+
+    /// 流式事件泵（watch_config_files 同款非阻塞排空）：主线程任务先
+    /// `recv_async().await` 等首批、有批再 `try_recv` 循环排空，一批至多
+    /// `cx.notify` 一次——流式增量逐事件刷帧会被高频 delta 打爆；本任务
+    /// 跑在前台执行器上，任何阻塞等待都会卡 UI。通道断开（回合线程退出）
+    /// 循环即自然终止；工作区销毁时 update 报错退出。
+    fn start_ai_pump(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        let Some(rx) = self.ai_events.clone() else {
+            return;
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while let Ok(first) = rx.recv_async().await {
+                let mut batch = vec![first];
+                while let Ok(event) = rx.try_recv() {
+                    batch.push(event);
+                }
+                // 回合归属校验：世代不一致（停止后旧泵滞留、用户已开新回合）
+                // 整批丢弃且本泵退场——apply_ai_events 的 is_none() 防线只
+                // 覆盖「新回合未起」窗口，新回合在途时旧流 Delta 会误拼新
+                // 正文、旧 Failed 会误封板新回合。update 报错（工作区销毁）
+                // 同样退出。
+                let alive = this
+                    .update(cx, |workspace, cx| {
+                        if workspace.ai_turn_epoch != epoch {
+                            return false;
+                        }
+                        workspace.apply_ai_events(batch, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 泵批量回填：只在回合在途时消费（停止/切换后迟到事件整批丢弃）。
+    /// Delta/Thinking 增量先消毒再入库（入库后渲染与回发天然一致）；终止
+    /// 事件封板回合并断开事件槽位。Done 但正文与思考段皆空（且无工具活动
+    /// 卡，§6.2 空回合判定三处之二）→ 标「响应为空」（绝不把空响应渲染成
+    /// 成功，§7.5）。
+    ///
+    /// **本函数是泵路径上的同步函数**（§6.3）：Done{tool_calls} 臂只做
+    /// 「落账 + spawn 独立驱动器任务 + return」，绝不在此 await——顺序执行
+    /// 与续发全部在 `drive_tool_round` 任务里（只允许 timer await，泵纪律
+    /// 同源）。
+    fn apply_ai_events(&mut self, events: Vec<AiStreamEvent>, cx: &mut Context<Self>) {
+        if self.ai_streaming.is_none() {
+            return;
+        }
+        for event in events {
+            match event {
+                AiStreamEvent::Delta { text } => {
+                    if let Some(AiMessage::Assistant { text: body, .. }) =
+                        self.ai_messages.last_mut()
+                    {
+                        body.push_str(&ai_assistant_ui::sanitize_chat_text(&text));
+                    }
+                }
+                AiStreamEvent::Thinking { text } => {
+                    if let Some(AiMessage::Assistant { thinking, .. }) = self.ai_messages.last_mut()
+                    {
+                        thinking.push_str(&ai_assistant_ui::sanitize_chat_text(&text));
+                    }
+                }
+                AiStreamEvent::Done { tool_calls, .. } => {
+                    // 围栏文本卡与工具调用并存：正文封板照旧先跑（§6.2 落账点）
+                    self.seal_ai_commands(cx);
+                    if tool_calls.is_empty() {
+                        // 一期路径原样：空回合判定补「活动卡非空不算空」
+                        let empty_turn = matches!(
+                            self.ai_messages.last(),
+                            Some(AiMessage::Assistant {
+                                text,
+                                thinking,
+                                tool_calls,
+                                ..
+                            }) if text.is_empty() && thinking.is_empty() && tool_calls.is_empty()
+                        );
+                        if empty_turn
+                            && let Some(AiMessage::Assistant { error, .. }) =
+                                self.ai_messages.last_mut()
+                        {
+                            *error = Some("响应为空".into());
+                        }
+                        self.ai_streaming = None;
+                        self.ai_events = None;
+                        break;
+                    }
+                    // —— 代理模式回路（§6.3）：防线分派（前两道不依赖配置
+                    // 解析——忽略/熔断路径无需续发，配置解析只服务驱动器）——
+                    let agent_mode = self
+                        .ai_streaming
+                        .as_ref()
+                        .is_some_and(|state| state.agent_mode);
+                    if !agent_mode {
+                        // 非代理收到 tool_calls（网关无视 tools 缺失仍发调用的
+                        // 防御）：活动卡直接标 Ignored + 封板，绝不执行（§6.3）
+                        self.push_tool_activities(&tool_calls, AiToolStatus::Ignored);
+                        if let Some(AiMessage::Assistant { error, .. }) =
+                            self.ai_messages.last_mut()
+                        {
+                            *error = Some(ai_assistant_ui::TOOL_IGNORED_RESULT_TEXT.into());
+                        }
+                        self.ai_streaming = None;
+                        self.ai_events = None;
+                        break;
+                    }
+                    let max_steps = self.settings.ai_tools.max_steps;
+                    let batch = tool_calls.len() as u32;
+                    let steps = self
+                        .ai_streaming
+                        .as_ref()
+                        .map(|state| state.tool_steps)
+                        .unwrap_or_default();
+                    if steps + batch > max_steps {
+                        // 步数熔断（§6.4）：落账 Overflow 后封板 + 上限尾注，
+                        // 回路终止——绝不静默继续，也绝不落「assistant 带
+                        // tool_calls 却无配对卡」的消息（R6）
+                        self.push_tool_activities(&tool_calls, AiToolStatus::Overflow);
+                        if let Some(AiMessage::Assistant { error, .. }) =
+                            self.ai_messages.last_mut()
+                        {
+                            *error =
+                                Some(format!("工具调用步数达到上限（{max_steps}），回路已停止"));
+                        }
+                        self.ai_streaming = None;
+                        self.ai_events = None;
+                        break;
+                    }
+                    let Some(config) = self
+                        .ai_streaming
+                        .as_ref()
+                        .and_then(|state| {
+                            self.settings
+                                .ai
+                                .iter()
+                                .find(|config| config.name == state.config_name)
+                        })
+                        .cloned()
+                    else {
+                        // 配置中途被删：诚实收口，不留在途态
+                        self.seal_running_tool_cards_stopped();
+                        if let Some(AiMessage::Assistant { error, .. }) =
+                            self.ai_messages.last_mut()
+                        {
+                            *error = Some("AI 配置已删除，回合终止".into());
+                        }
+                        self.ai_streaming = None;
+                        self.ai_events = None;
+                        break;
+                    };
+                    // 正常路径：落账 Running（arguments_json 原文）→ 步数入账
+                    // → spawn 独立驱动器任务（落账→顺序执行→续发都在那里），
+                    // 事件槽位与在途态保持（下一回合事件走新通道，由续发重建）
+                    if let Some(state) = self.ai_streaming.as_mut() {
+                        state.tool_steps += batch;
+                    }
+                    self.push_tool_activities(&tool_calls, AiToolStatus::Running);
+                    cx.notify();
+                    let stop = self.ai_stop.clone();
+                    cx.spawn(async move |this, cx| {
+                        WorkspaceView::drive_tool_round(this, config, tool_calls, stop, cx).await
+                    })
+                    .detach();
+                    break;
+                }
+                AiStreamEvent::Failed { message } => {
+                    // 双分展示口径（laterterm-ai Failed 注记）：有正文 → 灰
+                    // 尾注；无正文 → 红边卡。error 字段同源，渲染层二分。
+                    // 封板照常：已闭合围栏是模型确实发过的完整命令，可执行；
+                    // 未闭合的切分函数按纯文本保留。
+                    self.seal_ai_commands(cx);
+                    if let Some(AiMessage::Assistant { error, .. }) = self.ai_messages.last_mut() {
+                        *error = Some(message);
+                    }
+                    self.ai_streaming = None;
+                    self.ai_events = None;
+                    break;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // -------------------------------------------------- 代理模式回路驱动器（§6.3/§6.4）
+
+    /// 落账活动卡（§6.2）：Done{tool_calls} 到达后为每条调用建卡，
+    /// `arguments_json` 存读线程聚合校验后的**原文**，此后任何投影不再触碰
+    /// 模型入参。summary/target 按入参解析（解析失败给参数原文截断，活动卡
+    /// 如实呈现模型发了什么）。定态常量类（Ignored/Overflow）落账即定案，
+    /// result_text 同步落投影表文案——活动卡字段与投影恒一致。
+    fn push_tool_activities(&mut self, calls: &[ToolCallRequest], status: AiToolStatus) {
+        let activities: Vec<AiToolActivity> = calls
+            .iter()
+            .map(|call| {
+                let mut card = self.build_tool_activity(call, status);
+                match status {
+                    AiToolStatus::Ignored => {
+                        card.result_text =
+                            Some(ai_assistant_ui::TOOL_IGNORED_RESULT_TEXT.to_string());
+                        card.result_error = true;
+                    }
+                    AiToolStatus::Overflow => {
+                        card.result_text =
+                            Some(ai_assistant_ui::TOOL_OVERFLOW_RESULT_TEXT.to_string());
+                        card.result_error = true;
+                    }
+                    _ => {}
+                }
+                card
+            })
+            .collect();
+        if let Some(AiMessage::Assistant { tool_calls, .. }) = self.ai_messages.last_mut() {
+            tool_calls.extend(activities);
+        }
+    }
+
+    /// 单条活动卡构造（落账摘要与目标，§6.2）：summary = 命令文本
+    /// （run_command）/ 目标题（read_terminal）/「列出会话」（list_panes）；
+    /// target 按入参 pane_id 或缺省推导链现查。
+    fn build_tool_activity(&self, call: &ToolCallRequest, status: AiToolStatus) -> AiToolActivity {
+        let value = serde_json::from_str::<serde_json::Value>(&call.arguments_json).ok();
+        let pane_arg = value
+            .as_ref()
+            .and_then(|value| value.get("pane_id"))
+            .and_then(serde_json::Value::as_u64);
+        let target = self.resolve_tool_pane(pane_arg);
+        let summary = match call.name.as_str() {
+            "run_command" => value
+                .as_ref()
+                .and_then(|value| value.get("command"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| call.arguments_json.clone()),
+            "read_terminal" => target
+                .and_then(|pane_id| self.pane(pane_id))
+                .map(|pane| pane.title.clone())
+                .unwrap_or_else(|| "读取终端输出".to_string()),
+            "list_panes" => "列出会话".to_string(),
+            _ => call.name.clone(),
+        };
+        AiToolActivity {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments_json: call.arguments_json.clone(),
+            summary,
+            target,
+            status,
+            result_text: None,
+            result_error: false,
+            output_excerpt: None,
+        }
+    }
+
+    /// 定态回写（§6.3）：按 call_id 定位活动卡，落 status + result_text/
+    /// result_error + UI 摘要（≤3 行，完整结果只进回发投影）。
+    fn settle_tool_activity(&mut self, call_id: &str, execution: ToolExecution) {
+        let excerpt = execution
+            .result_text
+            .as_deref()
+            .and_then(ai_assistant_ui::tool_output_excerpt);
+        for message in self.ai_messages.iter_mut().rev() {
+            if let AiMessage::Assistant { tool_calls, .. } = message
+                && let Some(activity) = tool_calls.iter_mut().find(|card| card.call_id == call_id)
+            {
+                activity.status = execution.status;
+                activity.result_text = execution.result_text;
+                activity.result_error = execution.result_error;
+                activity.output_excerpt = excerpt;
+                return;
+            }
+        }
+    }
+
+    /// 工具目标解析（§4.1）：显式 pane_id 必须存在且 Running（无效即失败，
+    /// 不静默换目标——模型指定了就如实回报）；缺省走 default_cmd_target 链
+    /// （附加块 pane_id 回指 > 焦点 Running > 首个 Running，§5.4 同款）。
+    fn resolve_tool_pane(&self, explicit: Option<u64>) -> Option<PaneId> {
+        if let Some(raw) = explicit {
+            let pane_id = PaneId(raw);
+            return self
+                .pane(pane_id)
+                .is_some_and(|pane| pane.status == TabStatus::Running)
+                .then_some(pane_id);
+        }
+        let running_panes: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|pane| pane.status == TabStatus::Running)
+            .map(|pane| pane.id)
+            .collect();
+        let focused = self.focused_pane_entry().map(|(id, _)| id);
+        default_cmd_target(
+            &self.ai_messages,
+            self.ai_messages.len().saturating_sub(1),
+            |pane_id| {
+                self.pane(pane_id)
+                    .is_some_and(|pane| pane.status == TabStatus::Running)
+            },
+            focused,
+            &running_panes,
+        )
+    }
+
+    /// 回路驱动器主循环（§6.3，独立 spawn 的前台任务——落账后的顺序执行与
+    /// 续发都在这里，只允许 timer await，禁止阻塞 recv，泵纪律同源）：
+    /// 逐条顺序执行（不并行写同一 PTY——多 tool_call 并行写的交错输出无法
+    /// 归因），每条定态即回写；全部定态后重建 wire 续发下一回合。
+    /// 停止位在每个工具执行前查（§6.4）：命中即把全部 Running 卡收口为
+    /// Stopped、不回发、不续发。
+    async fn drive_tool_round(
+        this: WeakEntity<Self>,
+        config: AiConfig,
+        calls: Vec<ToolCallRequest>,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) {
+        for call in calls {
+            let in_flight = this
+                .update(cx, |workspace, _| {
+                    !stop.load(Ordering::Relaxed)
+                        && workspace
+                            .ai_streaming
+                            .as_ref()
+                            .is_some_and(|state| state.config_name == config.name)
+                })
+                .unwrap_or(false);
+            if !in_flight {
+                // 停止/回合被丢弃/工作区销毁：Running 卡按 Stopped 收口后退出
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.seal_running_tool_cards_stopped();
+                    workspace.ai_streaming = None;
+                    workspace.ai_events = None;
+                    workspace.ai_tool_confirm_outcome = None;
+                    cx.notify();
+                });
+                return;
+            }
+            let execution = Self::execute_tool_call(this.clone(), &call, stop.clone(), cx).await;
+            let halt = execution.status == AiToolStatus::Stopped;
+            if this
+                .update(cx, |workspace, cx| {
+                    workspace.settle_tool_activity(&call.id, execution);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            if halt {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.seal_running_tool_cards_stopped();
+                    workspace.ai_streaming = None;
+                    workspace.ai_events = None;
+                    cx.notify();
+                });
+                return;
+            }
+        }
+        Self::continue_ai_turn(this, config, stop, cx).await;
+    }
+
+    /// 续发回合（§6.3）：全部工具定态后重建 wire（末条 Assistant 已含活动
+    /// 卡终态与 result_text/result_error，终态全覆盖配对投影），沿用同一
+    /// `ai_stop` 位与 config_name（在途校验口径不变）发下一回合。密钥后台
+    /// 重读（密钥环 IO 绝不上主线程，send_ai_message 同范式）。
+    async fn continue_ai_turn(
+        this: WeakEntity<Self>,
+        config: AiConfig,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) {
+        let store = match this.update(cx, |workspace, _| workspace.secret_store.clone()) {
+            Ok(store) => store,
+            Err(_) => return,
+        };
+        let key = match laterterm_secrets::ai_account(&config.name) {
+            Ok(account) => {
+                cx.background_executor()
+                    .spawn(async move {
+                        run_secret_op(move || store.get(&account))
+                            .map(|key| key.unwrap_or_default())
+                    })
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let _ = this.update(cx, |workspace, cx| {
+            let in_flight = !stop.load(Ordering::Relaxed)
+                && workspace
+                    .ai_streaming
+                    .as_ref()
+                    .is_some_and(|state| state.config_name == config.name);
+            match key {
+                Ok(key) if in_flight => {
+                    // 重发时点不应有 Running 卡（续发在全部定态之后）；防御
+                    // 收口保证投影兜底与定态恒同串（§6.2）
+                    workspace.seal_running_tool_cards_stopped();
+                    let agent_mode = workspace
+                        .ai_streaming
+                        .as_ref()
+                        .is_some_and(|state| state.agent_mode);
+                    let wire_messages =
+                        ai_assistant_ui::build_request_messages(&workspace.ai_messages, agent_mode);
+                    let tools = if agent_mode {
+                        tool_definitions()
+                    } else {
+                        Vec::new()
+                    };
+                    let (tx, rx) = flume::unbounded();
+                    workspace.ai_events = Some(rx);
+                    laterterm_ai::spawn_chat_turn(config, key, wire_messages, &tools, stop, tx);
+                    // 续发同样新建泵：新流新世代，上一段泵即使滞留也不得投递
+                    workspace.ai_turn_epoch += 1;
+                    let epoch = workspace.ai_turn_epoch;
+                    workspace.start_ai_pump(epoch, cx);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    workspace.seal_ai_turn_with_error(format!("读取 API Key 失败：{error:#}"), cx);
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    /// 工具分派（§6.3）：run_command / read_terminal / list_panes；未知
+    /// 工具名诚实失败（模型收到 is_error 结果，绝不静默）。
+    async fn execute_tool_call(
+        this: WeakEntity<Self>,
+        call: &ToolCallRequest,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) -> ToolExecution {
+        match call.name.as_str() {
+            "run_command" => Self::exec_run_command(this, call, stop, cx).await,
+            "read_terminal" => Self::exec_read_terminal(this, call, cx).await,
+            "list_panes" => Self::exec_list_panes(this, cx),
+            other => ToolExecution::failed(format!("未知工具：{other}")),
+        }
+    }
+
+    /// run_command 计划（执行前置闸全在 update 内同步判定，§4.2/§4.3）：
+    /// 形状闸（单行/长度）→ 目标解析 → 黑名单分类。超时双钳读配置节
+    /// （`[ai_tools].command_timeout_secs`）。
+    async fn plan_run_command(
+        this: &WeakEntity<Self>,
+        arguments_json: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<RunCommandPlan, ToolExecution> {
+        let value: serde_json::Value = serde_json::from_str(arguments_json)
+            .map_err(|error| ToolExecution::failed(format!("工具参数不是合法 JSON：{error}")))?;
+        let command = value
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ToolExecution::failed("工具参数缺少 command 字符串字段"))?
+            .to_string();
+        let pane_arg = value.get("pane_id").and_then(serde_json::Value::as_u64);
+        let timeout_arg = value
+            .get("timeout_secs")
+            .and_then(serde_json::Value::as_u64);
+        if let Some(reason) = tool_command_hard_constraint(&command) {
+            return Err(ToolExecution::failed(reason));
+        }
+        this.update(cx, |workspace, _| {
+            let Some(pane_id) = workspace.resolve_tool_pane(pane_arg) else {
+                return RunCommandPlan::Reject("没有运行中的会话可执行命令".into());
+            };
+            // 双钳（§4.2）：参数钳 1..=60 后与配置取 min；缺省用配置值
+            let config_secs = workspace.settings.ai_tools.command_timeout_secs;
+            let arg_secs = timeout_arg
+                .map(|secs| {
+                    secs.clamp(
+                        1,
+                        u64::from(laterterm_config::ai_tools::COMMAND_TIMEOUT_LIMIT_SECS),
+                    )
+                })
+                .unwrap_or(u64::from(config_secs));
+            let timeout = Duration::from_secs(arg_secs.min(u64::from(config_secs)));
+            let extra = compile_deny_patterns(&workspace.settings.ai_tools.deny_patterns);
+            match classify_tool_command(&command, &extra) {
+                ToolGate::Auto => RunCommandPlan::Execute {
+                    command,
+                    pane_id,
+                    timeout,
+                },
+                ToolGate::NeedsConfirm(reason) => RunCommandPlan::Confirm {
+                    command,
+                    pane_id,
+                    timeout,
+                    reason,
+                },
+            }
+        })
+        .map_err(|_| ToolExecution::stopped())
+    }
+
+    /// run_command（§6.3）：Auto 直接写 PTY + 静默轮询；NeedsConfirm 走
+    /// danger 确认弹窗（附黑名单原因行），用户「执行」才写 PTY 并回灌结果、
+    /// 「拒绝」落 Denied 配对结果。单槽互斥双向防御（§6.6）：槽被占用时
+    /// 500ms tick 等待，绝不覆盖既有确认态。
+    async fn exec_run_command(
+        this: WeakEntity<Self>,
+        call: &ToolCallRequest,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) -> ToolExecution {
+        let plan = match Self::plan_run_command(&this, &call.arguments_json, cx).await {
+            Ok(plan) => plan,
+            Err(execution) => return execution,
+        };
+        match plan {
+            RunCommandPlan::Reject(reason) => ToolExecution::failed(reason),
+            RunCommandPlan::Execute {
+                command,
+                pane_id,
+                timeout,
+            } => {
+                if this
+                    .update(cx, |workspace, cx| {
+                        workspace.tool_send_to_pane(pane_id, &command, cx)
+                    })
+                    .is_err()
+                {
+                    return ToolExecution::stopped();
+                }
+                Self::await_tool_output(this, pane_id, timeout, stop, cx).await
+            }
+            RunCommandPlan::Confirm {
+                command,
+                pane_id,
+                timeout,
+                reason,
+            } => {
+                // 子态先行：活动卡即刻呈「等待确认弹窗…」（含槽排队期）
+                if this
+                    .update(cx, |workspace, cx| {
+                        if let Some(state) = workspace.ai_streaming.as_mut() {
+                            state.awaiting_confirm = Some(call.id.clone());
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return ToolExecution::stopped();
+                }
+                let outcome = Self::await_tool_confirmation(
+                    this.clone(),
+                    call,
+                    command,
+                    pane_id,
+                    reason,
+                    stop.clone(),
+                    cx,
+                )
+                .await;
+                let _ = this.update(cx, |workspace, _| {
+                    if let Some(state) = workspace.ai_streaming.as_mut() {
+                        state.awaiting_confirm = None;
+                    }
+                });
+                match outcome {
+                    Some((true, approved_pane)) => {
+                        // 执行以确认弹窗回显的命令为准（所见即所发——命令
+                        // 不可在弹窗内编辑，取模型入参原值）
+                        if this
+                            .update(cx, |workspace, cx| {
+                                if let Some(command) = run_command_argument(&call.arguments_json) {
+                                    workspace.tool_send_to_pane(approved_pane, &command, cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            return ToolExecution::stopped();
+                        }
+                        Self::await_tool_output(this, approved_pane, timeout, stop, cx).await
+                    }
+                    Some((false, _)) => ToolExecution::denied(),
+                    None => ToolExecution::stopped(),
+                }
+            }
+        }
+    }
+
+    /// 工具确认等待环（§6.6 单槽互斥，500ms tick）：槽空闲才落弹窗（绝不
+    /// 覆盖既有确认态）；结论经 `ai_tool_confirm_outcome` 槽回到驱动器。
+    /// 返回 None = 停止/回合被丢弃（Some((批准?, 目标))）。
+    async fn await_tool_confirmation(
+        this: WeakEntity<Self>,
+        call: &ToolCallRequest,
+        command: String,
+        default_pane: PaneId,
+        reason: String,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) -> Option<(bool, PaneId)> {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            enum Tick {
+                Halt,
+                Resolved(bool, PaneId),
+                Waiting,
+            }
+            let tick = this
+                .update(cx, |workspace, notify| {
+                    if stop.load(Ordering::Relaxed) || workspace.ai_streaming.is_none() {
+                        // 停止语义覆盖所有等待点（§6.4）：活动卡已由
+                        // stop_ai_stream 同步置卡；弹窗若还挂在本调用上，
+                        // 一并清（直接清即可——驱动器已收 None 不再看结论）
+                        if matches!(&workspace.ai_cmd_confirm, Some(confirm)
+                            if confirm.source.is_tool_call(&call.id))
+                        {
+                            workspace.ai_cmd_confirm = None;
+                        }
+                        notify.notify();
+                        return Tick::Halt;
+                    }
+                    if let Some((outcome_call, approved, pane)) =
+                        workspace.ai_tool_confirm_outcome.take()
+                        && outcome_call == call.id
+                    {
+                        return Tick::Resolved(approved, pane);
+                    }
+                    // 槽空闲才落弹窗；被占用（用户正打开围栏卡确认等）沿用
+                    // tick 节奏等下一拍，绝不覆盖既有确认态
+                    if workspace.ai_cmd_confirm.is_none() {
+                        workspace.ai_cmd_confirm = Some(AiCmdConfirm {
+                            source: AiConfirmSource::ToolCall {
+                                call_id: call.id.clone(),
+                            },
+                            command: command.clone(),
+                            pane_id: default_pane,
+                            error: None,
+                            deny_reason: Some(reason.clone()),
+                        });
+                        notify.notify();
+                    }
+                    Tick::Waiting
+                })
+                .unwrap_or(Tick::Halt);
+            match tick {
+                Tick::Halt => return None,
+                Tick::Resolved(approved, pane) => return Some((approved, pane)),
+                Tick::Waiting => {}
+            }
+        }
+    }
+
+    /// 静默轮询包装：poll_tool_output 四终态 → §6.2 投影定案。
+    async fn await_tool_output(
+        this: WeakEntity<Self>,
+        pane_id: PaneId,
+        timeout: Duration,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) -> ToolExecution {
+        match Self::poll_tool_output(this, pane_id, timeout, stop, cx).await {
+            ToolWaitOutcome::Settled(None) => ToolExecution::done(ALT_SCREEN_RESULT_TEXT.into()),
+            ToolWaitOutcome::Settled(Some(text)) => ToolExecution::done(clamp_tool_output(&text)),
+            ToolWaitOutcome::TimedOut(partial) => {
+                // 超时按失败定态回给模型；超时前已有的部分输出如实附带
+                // （模型基于半截输出续答好过一无所有）
+                let mut message = format!("等待输出超时（{} 秒）", timeout.as_secs());
+                if let Some(text) = partial.filter(|text| !text.trim().is_empty()) {
+                    message.push_str("\n--- 超时前最后可见输出 ---\n");
+                    message.push_str(&clamp_tool_output(&text));
+                }
+                ToolExecution::failed(message)
+            }
+            ToolWaitOutcome::Stopped => ToolExecution::stopped(),
+            ToolWaitOutcome::PaneGone => {
+                ToolExecution::failed(ai_assistant_ui::TOOL_PANE_GONE_RESULT_TEXT)
+            }
+        }
+    }
+
+    /// read_terminal（§4.2 只读）：目标解析 → visible_text；备用屏给
+    /// ALT_SCREEN_RESULT_TEXT（非 error——命令确实没读，但「读不到」不是
+    /// 执行失败）；窗格缺失/退出按拒绝口径失败。
+    async fn exec_read_terminal(
+        this: WeakEntity<Self>,
+        call: &ToolCallRequest,
+        cx: &mut AsyncApp,
+    ) -> ToolExecution {
+        let value = match serde_json::from_str::<serde_json::Value>(&call.arguments_json) {
+            Ok(value) => value,
+            Err(error) => return ToolExecution::failed(format!("工具参数不是合法 JSON：{error}")),
+        };
+        let pane_arg = value.get("pane_id").and_then(serde_json::Value::as_u64);
+        let pane_id = match this.update(cx, |workspace, _| workspace.resolve_tool_pane(pane_arg)) {
+            Ok(Some(pane_id)) => pane_id,
+            Ok(None) => return ToolExecution::failed(ai_assistant_ui::TOOL_PANE_GONE_RESULT_TEXT),
+            Err(_) => return ToolExecution::stopped(),
+        };
+        this.update(cx, |workspace, cx| {
+            let Some(pane) = workspace.pane(pane_id) else {
+                return ToolExecution::failed(ai_assistant_ui::TOOL_PANE_GONE_RESULT_TEXT);
+            };
+            match pane.terminal.read(cx).visible_text() {
+                None => ToolExecution::done(ALT_SCREEN_RESULT_TEXT.into()),
+                Some(text) => ToolExecution::done(clamp_tool_output(&text)),
+            }
+        })
+        .unwrap_or_else(|_| ToolExecution::stopped())
+    }
+
+    /// list_panes（§4.2 只读）：Running 窗格平表投影 JSON 数组，纯同步无 IO。
+    fn exec_list_panes(this: WeakEntity<Self>, cx: &mut AsyncApp) -> ToolExecution {
+        this.update(cx, |workspace, _| {
+            let options: Vec<serde_json::Value> = workspace
+                .ai_pane_options()
+                .iter()
+                .map(|option| {
+                    serde_json::json!({
+                        "pane_id": option.pane_id.0,
+                        "title": option.title,
+                        "ssh": option.ssh,
+                    })
+                })
+                .collect();
+            match serde_json::to_string_pretty(&options) {
+                Ok(body) => ToolExecution::done(body),
+                Err(error) => ToolExecution::failed(format!("会话列表序列化失败：{error}")),
+            }
+        })
+        .unwrap_or_else(|_| ToolExecution::stopped())
+    }
+
+    /// 代理模式开关（§6.1，面板芯片行尾）：克隆快照 → 翻转 → persist_settings
+    /// → 失败回滚快照 + 错误 toast（change_ai_setting 快照回滚同款；面板无
+    /// ai_error 行，错误上 toast）。在途回合点击静默忽略（tools 快照已发出，
+    /// 切换不生效于本回合）。
+    fn toggle_ai_agent_mode(&mut self, cx: &mut Context<Self>) {
+        if self.ai_streaming.is_some() {
+            return;
+        }
+        let previous = self.settings.clone();
+        self.settings.ai_tools.agent_enabled = !self.settings.ai_tools.agent_enabled;
+        if let Err(error) = self.persist_settings() {
+            self.settings = previous;
+            self.show_server_error_toast(format!("保存代理模式开关失败: {error:#}"), cx);
         }
         cx.notify();
     }
@@ -9283,6 +12846,85 @@ impl WorkspaceView {
         }
     }
 
+    /// 工具执行写入（§4.2，不抢焦点）：形态抄 [`Self::flow_send_text`]——
+    /// Running 门 + `terminal.send_text(命令 + \n)`，**有意不抢焦点**：自动
+    /// 执行不改变用户正在看的窗格，命令卡人工确认链路的 focus_pane 语义在
+    /// 自动路径不适用。send_text 带 `\n` 自动触发 note_external_submit
+    /// （程序下发不入命令历史，与工作流同口径）。
+    ///
+    /// 前置闸（单行/长度 [`tool_command_hard_constraint`]、黑名单
+    /// [`classify_tool_command`]、确认弹窗）由回路驱动器在调用前把关——
+    /// 本函数只管「目标 Running 就写」，不做任何决策。
+    fn tool_send_to_pane(&mut self, pane_id: PaneId, command: &str, cx: &mut Context<Self>) {
+        if let Some(pane) = self.pane(pane_id)
+            && matches!(pane.status, TabStatus::Running)
+        {
+            let terminal = pane.terminal.clone();
+            terminal.update(cx, |terminal, _| {
+                terminal.send_text(&format!("{command}\n"))
+            });
+        }
+    }
+
+    /// 单命令静默轮询等待（§4.2）：500ms 一拍采样目标窗格 `visible_text`，
+    /// 连续 [`TOOL_SETTLE_OBSERVATIONS`] 次相等采样即视为输出静默；墙钟超时
+    /// 或停止位置位即退出。采样必须在 update 闭包内做（with_term 同步锁 +
+    /// `Entity::read` 需 `&App`）；本任务跑在前台执行器，只允许 timer await，
+    /// 禁止阻塞 recv（start_ai_pump 同纪律）。工作区已销毁（update 报错）
+    /// 按泵口径直接退出，无人再消费结果。
+    ///
+    /// 超时按轮询拍数计（`ceil(timeout / 500ms)` 拍）：与墙钟差至多一拍；
+    /// 不用 `Instant::now()`——测试的假时钟只推进 executor 定时器，拍数口径
+    /// 让超时分支同样确定可测。
+    ///
+    /// `timeout` 应为已钳制值（配置 1..=60 再与命令参数取 min，双钳见
+    /// AiToolsSettings 注记）；`stop` = 回合的 `ai_stop` 位克隆。
+    async fn poll_tool_output(
+        this: WeakEntity<Self>,
+        pane_id: PaneId,
+        timeout: Duration,
+        stop: Arc<AtomicBool>,
+        cx: &mut AsyncApp,
+    ) -> ToolWaitOutcome {
+        const POLL_MS: u128 = TOOL_OUTPUT_POLL.as_millis();
+        let total_ticks = (timeout.as_millis().div_ceil(POLL_MS)).max(1);
+        // 首样与前值从 None 起算：备用屏（恒 None）首拍即计入相等观测，
+        // 与主屏路径同一套稳定性口径。
+        let mut previous: Option<String> = None;
+        let mut stable = 0usize;
+        for _ in 0..total_ticks {
+            cx.background_executor().timer(TOOL_OUTPUT_POLL).await;
+            enum Probe {
+                Stopped,
+                Gone,
+                Text(Option<String>),
+            }
+            let probe = this.update(cx, |workspace, cx| {
+                if stop.load(Ordering::Relaxed) {
+                    Probe::Stopped
+                } else if let Some(pane) = workspace.pane(pane_id)
+                    && matches!(pane.status, TabStatus::Running)
+                {
+                    Probe::Text(pane.terminal.read(cx).visible_text())
+                } else {
+                    Probe::Gone
+                }
+            });
+            let text = match probe {
+                Err(_) => return ToolWaitOutcome::Stopped,
+                Ok(Probe::Stopped) => return ToolWaitOutcome::Stopped,
+                Ok(Probe::Gone) => return ToolWaitOutcome::PaneGone,
+                Ok(Probe::Text(text)) => text,
+            };
+            stable = if text == previous { stable + 1 } else { 0 };
+            if stable >= TOOL_SETTLE_OBSERVATIONS {
+                return ToolWaitOutcome::Settled(text);
+            }
+            previous = text;
+        }
+        ToolWaitOutcome::TimedOut(previous)
+    }
+
     /// 中止工作流（chip ×）：runner.abort 后引擎静默，会话保持不断线。
     fn abort_server_flow(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
         if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == pane_id)
@@ -10268,6 +13910,7 @@ impl WorkspaceView {
         let value = match owner {
             BindingOwner::CommandsPanel => self.settings.shortcuts.commands_panel.clone(),
             BindingOwner::ServersPanel => self.settings.shortcuts.servers_panel.clone(),
+            BindingOwner::AiPanel => self.settings.shortcuts.ai_panel.clone(),
             BindingOwner::PaneZoom => self.settings.shortcuts.zoom_pane.clone(),
             BindingOwner::BuiltinAction(action) => {
                 action.override_of(&self.settings.shortcuts).clone()
@@ -10303,6 +13946,7 @@ impl WorkspaceView {
         match owner {
             BindingOwner::CommandsPanel => self.settings.shortcuts.commands_panel = value,
             BindingOwner::ServersPanel => self.settings.shortcuts.servers_panel = value,
+            BindingOwner::AiPanel => self.settings.shortcuts.ai_panel = value,
             // 保存 None = 恢复默认键 ctrl+shift+z（zoom 永远有生效键，非解绑）
             BindingOwner::PaneZoom => self.settings.shortcuts.zoom_pane = value,
             // 内置动作同口径：None = 恢复默认键（动作永远有生效键）
@@ -10370,6 +14014,8 @@ impl WorkspaceView {
                 // 注册表 counts 口径一致，设置页默认键被占用时行标红）；
                 // 非法 Some 归一化失败回落 None → 行标红走 invalid 分支。
                 normalized(&Some(self.effective_zoom_shortcut().to_string())),
+                // AI 助手面板第四位（下标与设置页「面板」组行序严格对位）
+                normalized(&self.settings.shortcuts.ai_panel),
             ];
             // 无效快捷键展示行（原文保留修复入口），重算时一次 format!
             let mut invalid_rows: Vec<(String, String)> = Vec::new();
@@ -10397,6 +14043,7 @@ impl WorkspaceView {
                 ("服务器面板", &self.settings.shortcuts.servers_panel),
                 // 非法 zoom_pane 与面板先例同口径：不生效死键 + 此清单可见
                 ("窗格缩放", &self.settings.shortcuts.zoom_pane),
+                ("AI 助手面板", &self.settings.shortcuts.ai_panel),
             ] {
                 if let Some(key) = shortcut
                     && normalize_shortcut(key).is_err()
@@ -10454,6 +14101,7 @@ impl WorkspaceView {
                 BindingOwner::ServersPanel,
                 &self.settings.shortcuts.servers_panel,
             ),
+            (BindingOwner::AiPanel, &self.settings.shortcuts.ai_panel),
         ] {
             if let Some(shortcut) = shortcut
                 && let Ok(normalized) = normalize_shortcut(shortcut)
@@ -10590,6 +14238,7 @@ impl WorkspaceView {
             || self.workflow_delete_confirm.is_some()
             || self.server_dialog.is_some()
             || self.server_import_dialog.is_some()
+            || self.ai_dialog.is_some()
         {
             // 输入框右键菜单优先消费 Esc，避免同时关闭外层弹窗。
             if plain_escape {
@@ -10598,6 +14247,7 @@ impl WorkspaceView {
                     .iter()
                     .chain(self.totp_fields.iter())
                     .chain(self.server_fields.iter())
+                    .chain(self.ai_fields.iter())
                     .find(|(_, field)| field.read(cx).has_context_menu())
                     .map(|(_, field)| field.clone());
                 if let Some(field) = field_with_menu {
@@ -10613,6 +14263,8 @@ impl WorkspaceView {
                     self.dismiss_totp(window, cx);
                 } else if self.server_dialog.is_some() {
                     self.dismiss_server(window, cx);
+                } else if self.ai_dialog.is_some() {
+                    self.dismiss_ai(window, cx);
                 } else {
                     self.dismiss_server_import(window, cx);
                 }
@@ -10655,6 +14307,16 @@ impl WorkspaceView {
         {
             if plain_escape {
                 self.dismiss_entry_delete(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // AI 命令执行确认弹窗（danger）：Esc 取消；执行/仅填入走弹窗按钮
+        // （写 PTY 是危险动作，不绑 Enter——条目删除确认同口径）。其余按键
+        // 吞掉（模态语义，与粘贴确认互斥由 begin_paste 互斥列表保证）。
+        if self.ai_cmd_confirm.is_some() {
+            if plain_escape {
+                self.dismiss_ai_cmd_confirm(window, cx);
             }
             cx.stop_propagation();
             return;
@@ -10773,6 +14435,16 @@ impl WorkspaceView {
             }
             return;
         }
+        // AI 助手输入框持焦：同历史搜索框口径早退（快捷键不得在输入框生效）；
+        // Esc 把焦点还给窗格后放行。
+        if let Some(field) = &self.ai_input
+            && field.read(cx).focus_handle().is_focused(window)
+        {
+            if plain_escape {
+                self.focus_active(window, cx);
+            }
+            return;
+        }
         if self.settings_open {
             return;
         }
@@ -10806,6 +14478,10 @@ impl WorkspaceView {
             (
                 RightPanelTab::Servers,
                 self.settings.shortcuts.servers_panel.clone(),
+            ),
+            (
+                RightPanelTab::Assistant,
+                self.settings.shortcuts.ai_panel.clone(),
             ),
         ] {
             if shortcut
@@ -11445,6 +15121,13 @@ impl Render for WorkspaceView {
         // 路径（render 里 focus 有先例：pending_focus 消费）。
         if let Some(field) = &self.history_search
             && !(self.right_panel && self.right_panel_tab == RightPanelTab::History)
+            && field.read(cx).focus_handle().is_focused(window)
+        {
+            self.focus_active(window, cx);
+        }
+        // AI 输入框焦点兜底：同历史搜索框口径（AI 页签不可见时不留隐形焦点）。
+        if let Some(field) = &self.ai_input
+            && !(self.right_panel && self.right_panel_tab == RightPanelTab::Assistant)
             && field.read(cx).focus_handle().is_focused(window)
         {
             self.focus_active(window, cx);
@@ -12165,6 +15848,12 @@ impl Render for WorkspaceView {
             .when_some(
                 self.workflow_dropdown_open
                     .map(|(index, position)| self.workflow_reference_dropdown(index, position, cx)),
+                |root, dropdown| root.child(dropdown),
+            )
+            // AI 模型候选下拉：同一浮层基建（设置弹窗「拉取模型列表」点选回填）
+            .when_some(
+                self.ai_model_dropdown_open
+                    .map(|position| self.ai_models_dropdown(position, cx)),
                 |root, dropdown| root.child(dropdown),
             )
             // 一次性 toast（复制提示/服务器操作结果/失败告警）：窗口右下角
@@ -13232,6 +16921,8 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
         // 历史条数读内存表：启动加载在首帧 render 头部已执行，页签打开时
         // 数据必已就绪（口径同设置卡的「清空历史（N 条）」）。
         RightPanelTab::History => workspace.history.len(),
+        // AI 页计会话消息条数（内存态；页签头数字随会话增长，配置数见芯片行）。
+        RightPanelTab::Assistant => workspace.ai_messages.len(),
     };
     let scroll_id = match active_tab {
         RightPanelTab::Commands => "sidebar-commands",
@@ -13240,6 +16931,8 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
         RightPanelTab::Workflows => "sidebar-workflows",
         // 历史页签不走公共滚动容器（见函数尾部条件分支），此 id 仅兜底命名。
         RightPanelTab::History => "sidebar-history",
+        // AI 页签同历史口径：消息列表自带滚动容器（flex_1），不走公共容器。
+        RightPanelTab::Assistant => "sidebar-ai",
     };
 
     let panel = div().w_full().text_color(ui.text);
@@ -13393,8 +17086,10 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
         RightPanelTab::Servers => render_server_section(workspace, panel, &ui, cx),
         RightPanelTab::Workflows => render_workflow_section(workspace, panel, &ui, cx),
         // 历史页签整页由 history_section 自绘（含搜索框/动作行/虚拟化列表），
-        // 公共 panel 容器原样通过、不挂内容。
+        // 公共 panel 容器原样通过、不挂内容。AI 页签同理由 ai_section 自绘
+        // （芯片行/消息列表/输入行），不走公共滚动容器。
         RightPanelTab::History => panel,
+        RightPanelTab::Assistant => panel,
     };
 
     div()
@@ -13433,17 +17128,25 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                             // 共用，跨页残留确认态会误触发真删/真清）。
                             this.history_delete_confirm = false;
                             this.history_clear_confirm = false;
+                            // AI 页命令确认态同口径复位（§5.4：确认弹窗绝不
+                            // 跨页签残留——弹窗本体随步骤 6 接线）。工具调用
+                            // 确认（代理模式）被复位 = 未批准：结论槽落拒绝，
+                            // 回路驱动器按 Denied 收口，不悬空等待。
+                            this.reset_ai_cmd_confirm_for_tab_switch();
                             cx.notify();
                         }),
                         &ui,
                     )
                 })),
         )
-        // 历史页签绕开公共滚动容器：uniform_list 需要确定高度才能虚拟化，
-        // 外层 overflow_y_scroll 会给它无界高度、退化成全量渲染——列表自身
-        // 就是滚动容器（flex_1 + min_h(0)），其余页签保持原容器。
+        // 历史/AI 页签绕开公共滚动容器：历史要 uniform_list 确定高度才能虚
+        // 拟化，AI 要消息列表独立滚动 + 输入行钉底——外层 overflow_y_scroll
+        // 会给它们无界高度（历史退化成全量渲染）。两者自身即滚动容器
+        // （flex_1 + min_h(0)），其余页签保持原容器。
         .child(if active_tab == RightPanelTab::History {
             history_ui::history_section(workspace, &ui, cx).into_any_element()
+        } else if active_tab == RightPanelTab::Assistant {
+            ai_assistant_ui::ai_section(workspace, &ui, cx).into_any_element()
         } else {
             div()
                 .id(scroll_id)
@@ -13721,6 +17424,9 @@ fn render_active_dialog(
     if let Some(TriggerDialog::Edit { original, action }) = workspace.trigger_dialog.clone() {
         return Some(trigger_edit_modal(workspace, ui, original, action, cx));
     }
+    if let Some(AiDialog::Edit { original }) = workspace.ai_dialog.clone() {
+        return Some(ai_edit_modal(workspace, ui, original, cx));
+    }
     if let Some(CommandDialog::Preview { template, preview }) = workspace.command_dialog.clone() {
         return Some(command_preview_modal(workspace, ui, template, preview, cx));
     }
@@ -13733,6 +17439,17 @@ fn render_active_dialog(
     }
     if let Some(TotpDialog::Edit { original }) = workspace.totp_dialog.clone() {
         return Some(totp_edit_modal(workspace, ui, original, cx));
+    }
+    // AI 命令执行确认（danger 形态，§5.4）：完整命令等宽回显 + 目标会话
+    // 选择（附加块 pane_id 回指默认 + 非 Running 禁选）+ 红色警示行；
+    // 二击「执行」补回车立即运行 /「仅填入」括号粘贴不补回车。
+    if workspace.ai_cmd_confirm.is_some() {
+        return Some(modal_dialog(
+            ui,
+            "执行命令",
+            ai_assistant_ui::ai_cmd_confirm_dialog(workspace, ui, cx),
+            dismiss_listener(cx, WorkspaceView::dismiss_ai_cmd_confirm),
+        ));
     }
     // 条目删除确认（命令/服务器/工作流/动态码共用一弹）：各页签删除钮首击
     // 置 confirm 字段即弹窗，弹窗「删除」钮重复调用双态删除函数的第二击
@@ -14311,6 +18028,243 @@ fn trigger_edit_modal(
         title,
         body,
         dismiss_listener(cx, WorkspaceView::dismiss_trigger),
+    )
+}
+
+/// AI 配置编辑弹窗：名称/BaseUrl/API Key/默认模型/代理（掩码 Key）字段 +
+/// 提供商单选芯片 + 上下文窗口/最大输出步进 + 自定义头多行文本域 +
+/// 「测试连接」（最小请求，结果 toast）。保存走 save_ai（validate → 密钥环
+/// 后台写入 → upsert_ai + persist）。
+fn ai_edit_modal(
+    workspace: &WorkspaceView,
+    ui: &UiPalette,
+    original: Option<String>,
+    cx: &mut Context<WorkspaceView>,
+) -> gpui::Div {
+    let draft = workspace.ai_meta_draft.clone();
+    let error = workspace.ai_error.clone();
+    let testing = workspace.ai_test_running;
+    let fetching = workspace.ai_models_fetching;
+    let title = if original.is_some() {
+        "编辑 AI 配置"
+    } else {
+        "新建 AI 配置"
+    };
+    let field = |label: &str| -> Option<Entity<CommandTextField>> {
+        workspace
+            .ai_fields
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, field)| field.clone())
+    };
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .p_4()
+        .when_some(error, |body, error| {
+            body.child(dialog_error_line(ui, error))
+        })
+        .when_some(field("名称"), |body, field| {
+            body.child(dialog_field_row(ui, "名称", field))
+        })
+        // 提供商单选芯片（选中实心，cursor_style_controls 语义）；编辑手改
+        // 出的未知提供商坏值时两枚芯片都未选中，提示修正
+        .child(
+            div()
+                .pt_2()
+                .child(div().text_color(ui.text_secondary).child("提供商"))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .pt_1()
+                        .child(setting_button(
+                            ui,
+                            "OpenAI 兼容",
+                            draft.provider == AiProvider::OpenAiCompatible,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.select_ai_provider(AiProvider::OpenAiCompatible, cx);
+                            }),
+                        ))
+                        .child(setting_button(
+                            ui,
+                            "Anthropic",
+                            draft.provider == AiProvider::Anthropic,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.select_ai_provider(AiProvider::Anthropic, cx);
+                            }),
+                        )),
+                )
+                .when(draft.provider == AiProvider::Unknown, |row| {
+                    row.child(
+                        div()
+                            .pt_1()
+                            .text_size(px(11.0))
+                            .text_color(ui.danger)
+                            .child("当前提供商是无法识别的坏值，请二选一"),
+                    )
+                }),
+        )
+        .when_some(field("BaseUrl"), |body, field| {
+            body.child(dialog_field_row(ui, "BaseUrl", field))
+        })
+        .when_some(field("API Key"), |body, field| {
+            body.child(dialog_field_row(ui, "API Key", field))
+        })
+        .when_some(field("默认模型"), |body, field| {
+            body.child(dialog_field_row(ui, "默认模型", field))
+        })
+        // 「拉取模型列表」：GET {base}/models 候选 → anchored 下拉点选回填。
+        // Unknown 提供商不渲染（硬要求 1）；在途呈「拉取中…」，幂等门挡重入
+        .when(
+            WorkspaceView::ai_models_button_visible(draft.provider),
+            |body| {
+                body.child(div().pt_1().child(setting_button_keyed(
+                    ui,
+                    "ai-fetch-models",
+                    if fetching {
+                        "拉取中…"
+                    } else {
+                        "拉取模型列表"
+                    },
+                    false,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.fetch_ai_models(event.position, cx);
+                    }),
+                )))
+            },
+        );
+    // token 步进行（stepper_controls 同款 −/+ 图标钮；0 = 未知）
+    let token_row =
+        |label: &'static str,
+         value: u32,
+         zero_text: &'static str,
+         id_prefix: &'static str,
+         hint: &'static str,
+         step: i32,
+         apply: fn(&mut WorkspaceView, i32, &mut Context<WorkspaceView>)| {
+            div()
+                .pt_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(ui.text_secondary).child(label))
+                .child(icon_button(
+                    format!("{id_prefix}-decrease"),
+                    "icons/minus.svg",
+                    ui,
+                    IconButtonSpec {
+                        size: 30.0,
+                        reveal_on_group: None,
+                        danger_hover: false,
+                        disabled: false,
+                        tooltip: Some("减小".into()),
+                    },
+                    cx.listener(move |this, _event, _window, cx| apply(this, -step, cx)),
+                ))
+                .child(
+                    div()
+                        .min_w(px(64.0))
+                        .text_size(px(12.0))
+                        .text_color(ui.text)
+                        .child(if value == 0 {
+                            zero_text.to_string()
+                        } else {
+                            value.to_string()
+                        }),
+                )
+                .child(icon_button(
+                    format!("{id_prefix}-increase"),
+                    "icons/plus.svg",
+                    ui,
+                    IconButtonSpec {
+                        size: 30.0,
+                        reveal_on_group: None,
+                        danger_hover: false,
+                        disabled: false,
+                        tooltip: Some("增大".into()),
+                    },
+                    cx.listener(move |this, _event, _window, cx| apply(this, step, cx)),
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ui.text_muted)
+                        .child(hint),
+                )
+        };
+    body = body
+        .child(token_row(
+            "上下文窗口",
+            draft.context_window,
+            "未知",
+            "ai-context-window",
+            "0 = 未知，步进 8192",
+            8192,
+            WorkspaceView::adjust_ai_context_window,
+        ))
+        .child(token_row(
+            "最大输出",
+            draft.max_output_tokens,
+            "",
+            "ai-max-output",
+            "步进 256",
+            256,
+            WorkspaceView::adjust_ai_max_output,
+        ))
+        .when_some(field("代理"), |body, field| {
+            body.child(dialog_field_row(ui, "代理", field))
+        })
+        // 自定义头多行文本域：每行 `名: 值`（CommandTextField 单行粘贴折叠
+        // 换行，独用 PasteTextArea）
+        .child(
+            div()
+                .pt_2()
+                .child(
+                    div()
+                        .text_color(ui.text_secondary)
+                        .child("自定义头（每行一条：名: 值）"),
+                )
+                .children(workspace.ai_headers_area.clone())
+                .child(
+                    div()
+                        .pt_1()
+                        .text_size(px(11.0))
+                        .text_color(ui.text_muted)
+                        .child("保留头名（authorization 等，鉴权头由 Key 派生）与含控制字符的行在保存时拒绝，最多 16 条"),
+                ),
+        )
+        .child(
+            div()
+                .pt_2()
+                .text_size(px(11.0))
+                .text_color(ui.text_secondary)
+                .child("Key 只写入本机密钥环，不进 settings.toml、不随 WebDAV 同步；掩码显示时禁复制/剪切"),
+        );
+    body = body.child(dialog_footer(vec![
+        setting_button(
+            ui,
+            if testing {
+                "测试中…"
+            } else {
+                "测试连接"
+            },
+            false,
+            cx.listener(|this, _event, _window, cx| this.test_ai_connection(cx)),
+        ),
+        setting_button(
+            ui,
+            "保存",
+            true,
+            cx.listener(move |this, _event, _window, cx| this.save_ai(cx)),
+        ),
+        setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_ai)),
+    ]));
+    modal_dialog(
+        ui,
+        title,
+        body,
+        dismiss_listener(cx, WorkspaceView::dismiss_ai),
     )
 }
 
@@ -16679,6 +20633,7 @@ fn sidebar_tab_button(
     ui: &UiPalette,
 ) -> gpui::Div {
     div()
+        .relative()
         .flex_1()
         .h(px(30.0))
         .flex()
@@ -16692,6 +20647,17 @@ fn sidebar_tab_button(
         .hover(|style| style.bg(ui.hover_bg))
         .on_mouse_down(MouseButton::Left, listener)
         .child(label)
+        // 激活态底部指示条（2px accent）：高亮胶囊之外的明确锚点
+        .children(selected.then(|| {
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .left(px(10.0))
+                .right(px(10.0))
+                .h(px(2.0))
+                .rounded_full()
+                .bg(ui.accent)
+        }))
 }
 
 fn sidebar_empty(title: &str, description: &str, ui: &UiPalette) -> gpui::Div {
