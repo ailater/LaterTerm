@@ -10,7 +10,7 @@
 //! 结构：右内容 = 单一滚动容器，直接子元素恰好等于 `SettingsSection::ALL`
 //! 个分区块（gpui 把 child_bounds 按直接子元素记录，多包一层或多插尾部
 //! 元素都会让 scroll_to_top_of_item 与 scroll-spy 整体错位一节）。「恢复默认」
-//! 按钮挂在「滚动与主题」分区块内部（原外观页最后一个子元素），因此不会
+//! 按钮挂在「主题」分区块内部（原外观页最后一个子元素），因此不会
 //! 多出滚动容器的直接子元素。
 //!
 //! 快捷键录制链路不动：录制控件 shortcut_editor_row 只渲染于窗口级模态弹窗
@@ -65,7 +65,7 @@ pub(crate) enum SettingsSection {
     Appearance,
     /// 字体。
     Font,
-    /// 滚动与主题。
+    /// 主题。
     Scrolling,
     /// 快捷键（含 Linux Quake 卡）。
     Shortcuts,
@@ -128,7 +128,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "外观",
             Self::Font => "字体",
-            Self::Scrolling => "滚动",
+            Self::Scrolling => "主题",
             Self::Shortcuts => "快捷键",
             Self::Terminal => "终端",
             Self::Servers => "服务器",
@@ -145,7 +145,7 @@ impl SettingsSection {
         match self {
             Self::Appearance => "终端外观",
             Self::Font => "字体",
-            Self::Scrolling => "滚动与主题",
+            Self::Scrolling => "主题",
             Self::Shortcuts => "快捷键",
             Self::Terminal => "终端",
             Self::Servers => "服务器",
@@ -904,7 +904,7 @@ fn settings_font_body(
     ]
 }
 
-/// 「滚动与主题」卡 + 恢复默认按钮。按钮原是外观页最后一个子元素，单页化
+/// 「主题」卡 + 恢复默认按钮。按钮原是外观页最后一个子元素，单页化
 /// 后挂在末个外观分区块内部——保持「恢复默认作用于外观设置」的语义与视觉
 /// 位置，同时不增加滚动容器直接子元素数（六节对位约束）。
 ///
