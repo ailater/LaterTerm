@@ -443,13 +443,16 @@ pub(crate) fn settings_content(
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
     let appearance = workspace.settings.appearance.clone();
+    let tool_tabs = workspace.settings.tool_tabs.clone();
     let mut children = Vec::with_capacity(SettingsSection::ALL.len());
     for (index, section) in SettingsSection::ALL.iter().enumerate() {
         let body: Vec<AnyElement> = match section {
-            SettingsSection::Appearance => settings_appearance_body(&appearance, ui, cx)
-                .into_iter()
-                .map(IntoElement::into_any_element)
-                .collect(),
+            SettingsSection::Appearance => {
+                { settings_appearance_body(&appearance, &tool_tabs, ui, cx) }
+                    .into_iter()
+                    .map(IntoElement::into_any_element)
+                    .collect()
+            }
             SettingsSection::Font => settings_font_body(&appearance, ui, cx)
                 .into_iter()
                 .map(IntoElement::into_any_element)
@@ -533,6 +536,7 @@ pub(crate) fn settings_content(
 /// 「终端外观」卡：字号 / 行高 / 内边距 / 背景不透明度 / 背景模糊。
 fn settings_appearance_body(
     appearance: &Appearance,
+    tool_tabs: &laterterm_config::ToolTabsSettings,
     ui: &UiPalette,
     cx: &mut Context<WorkspaceView>,
 ) -> Vec<Div> {
@@ -634,7 +638,80 @@ fn settings_appearance_body(
                 .child(hint),
         );
     }
-    vec![card]
+    vec![card, settings_tool_tabs_body(tool_tabs, ui, cx)]
+}
+
+/// 「工具面板」卡：右面板可选页签开关（[tool_tabs] 节）。命令/服务器常驻
+/// 不设开关，其余四页签默认全关——勾选才出现在页签条；停用当前激活页签
+/// 的回落逻辑在 change_tool_tabs_setting。
+fn settings_tool_tabs_body(
+    tool_tabs: &laterterm_config::ToolTabsSettings,
+    ui: &UiPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    setting_card(ui)
+        .child(setting_row(
+            ui,
+            "动态码",
+            div(),
+            tool_tabs_toggle_controls(ui, cx, "tool-tab-totp", tool_tabs.totp, |s, value| {
+                s.totp = value
+            }),
+        ))
+        .child(setting_row(
+            ui,
+            "工作流",
+            div(),
+            tool_tabs_toggle_controls(
+                ui,
+                cx,
+                "tool-tab-workflows",
+                tool_tabs.workflows,
+                |s, value| s.workflows = value,
+            ),
+        ))
+        .child(setting_row(
+            ui,
+            "历史",
+            div(),
+            tool_tabs_toggle_controls(ui, cx, "tool-tab-history", tool_tabs.history, |s, value| {
+                s.history = value
+            }),
+        ))
+        .child(setting_row(
+            ui,
+            "AI 助手",
+            div(),
+            tool_tabs_toggle_controls(ui, cx, "tool-tab-ai", tool_tabs.ai, |s, value| s.ai = value),
+        ))
+        .child(
+            div()
+                .pt_1()
+                .text_size(px(11.0))
+                .text_color(ui.text_muted)
+                .child("勾选的页签显示在右侧工具面板；命令与服务器常驻。"),
+        )
+}
+
+/// 工具面板页签开关控件：与 `ai_tools_toggle_controls` 同形，落点是
+/// `[tool_tabs]` 节（change_tool_tabs_setting 落盘）。`key` = 行键，
+/// 开关 id 以行键拼唯一（按压态不跨行串扰，A6）。
+fn tool_tabs_toggle_controls(
+    ui: &UiPalette,
+    cx: &mut Context<WorkspaceView>,
+    key: &'static str,
+    current: bool,
+    apply: impl Fn(&mut laterterm_config::ToolTabsSettings, bool) + Clone + 'static,
+) -> Div {
+    let next = !current;
+    div().child(setting_switch(
+        format!("{key}-switch"),
+        ui,
+        current,
+        cx.listener(move |this, event, window, cx| {
+            this.change_tool_tabs_setting(event, window, cx, |s| apply(s, next));
+        }),
+    ))
 }
 
 /// 背景透明/模糊的降级提示（仅 Linux 编译；X11/Wayland 之外的会话类型

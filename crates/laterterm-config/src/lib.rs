@@ -92,6 +92,10 @@ pub struct Settings {
     /// SSH 断线自动重连设置（设置→服务器页「自动重连」卡片）。
     #[serde(default)]
     pub reconnect: ReconnectSettings,
+    /// 右侧工具面板可选页签可见性（命令/服务器常驻，其余勾选才显示；
+    /// 设置→外观页「工具面板」卡片）。
+    #[serde(default)]
+    pub tool_tabs: ToolTabsSettings,
     /// 启动时恢复上次会话的标签列表（默认关——避免测试环境误触发）。
     #[serde(default)]
     pub restore_session: bool,
@@ -159,6 +163,31 @@ impl ReconnectSettings {
     pub fn sanitize(&mut self) {
         self.max_attempts = self.max_attempts.clamp(0, 10);
     }
+}
+
+/// 右侧工具面板页签可见性：命令/服务器常驻不配置，其余页签勾选才显示。
+/// 默认全关——新装与升级用户的面板不被一排低频页签占满（旧默认六页签
+/// 挤在 240px 里每片只余三四个字）；要用再进「设置→外观→工具面板」开。
+/// 右侧工具面板页签可见性：命令/服务器常驻不配置，其余页签勾选才显示。
+/// 默认全关（bool 派生 Default 即 false）——新装与升级用户的面板不被一排
+/// 低频页签占满（旧默认六页签挤在 240px 里每片只余三四个字）；要用再进
+/// 「设置→外观→工具面板」开。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolTabsSettings {
+    /// 动态码（TOTP）页签。
+    pub totp: bool,
+    /// 工作流页签。
+    pub workflows: bool,
+    /// 历史页签。
+    pub history: bool,
+    /// AI 助手页签。
+    pub ai: bool,
+}
+
+impl ToolTabsSettings {
+    /// 载入期钳制。当前全为布尔字段无可钳制范围，保留入口与外观项对齐。
+    pub fn sanitize(&mut self) {}
 }
 
 /// 内置面板、窗格与终端动作的快捷键覆盖；`None` 表示使用默认绑定，原始文本
@@ -698,6 +727,7 @@ impl Settings {
         settings.appearance.sanitize();
         settings.quake.sanitize();
         settings.reconnect.sanitize();
+        settings.tool_tabs.sanitize();
         settings.sanitize_totp();
         settings.sanitize_workflows();
         settings.sanitize_ai();
@@ -953,6 +983,22 @@ mod tests {
             let saved = toml::to_string_pretty(&settings).unwrap();
             assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), settings);
         }
+    }
+
+    /// `[tool_tabs]` 旧文件缺省 → 全关（可选页签默认隐藏，命令/服务器
+    /// 常驻不进配置）；显式勾选反序列化 + round-trip。
+    #[test]
+    fn tool_tabs_default_hidden_and_round_trips() {
+        for raw in ["", "[appearance]\nfont_size = 15.0\n"] {
+            let settings: Settings = toml::from_str(raw).unwrap();
+            assert_eq!(settings.tool_tabs, ToolTabsSettings::default());
+            assert!(!settings.tool_tabs.totp && !settings.tool_tabs.history);
+        }
+        let settings: Settings = toml::from_str("[tool_tabs]\ntotp = true\nai = true\n").unwrap();
+        assert!(settings.tool_tabs.totp && settings.tool_tabs.ai);
+        assert!(!settings.tool_tabs.workflows && !settings.tool_tabs.history);
+        let saved = toml::to_string_pretty(&settings).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), settings);
     }
 
     #[test]

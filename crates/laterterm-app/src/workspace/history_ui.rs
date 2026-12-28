@@ -805,6 +805,9 @@ mod tests {
         let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
         workspace.update_in(cx, |view, _window, cx| {
             view.right_panel = true;
+            // 历史页签默认停用（tool_tabs 可选化）：测试要页签真实可见，
+            // 先开开关，否则渲染头钳制会切回命令页
+            view.settings.tool_tabs.history = true;
             view.right_panel_tab = RightPanelTab::History;
             cx.notify();
         });

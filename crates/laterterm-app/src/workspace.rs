@@ -702,6 +702,22 @@ impl RightPanelTab {
     ];
 }
 
+/// 可选页签过滤（纯函数）：命令/服务器常驻，其余按 `tool_tabs` 勾选放行。
+/// 页签条渲染、越界钳制与快捷键守卫共用这一份口径，避免三处各写一份
+/// 过滤逻辑漂移；GPUI 无关，测试见 workspace_tests。
+fn visible_right_panel_tabs(toggles: &laterterm_config::ToolTabsSettings) -> Vec<RightPanelTab> {
+    RightPanelTab::ALL
+        .into_iter()
+        .filter(|tab| match tab {
+            RightPanelTab::Commands | RightPanelTab::Servers => true,
+            RightPanelTab::Totp => toggles.totp,
+            RightPanelTab::Workflows => toggles.workflows,
+            RightPanelTab::History => toggles.history,
+            RightPanelTab::Assistant => toggles.ai,
+        })
+        .collect()
+}
+
 /// 服务器侧面板对话框。Connect 用于缺凭据时补输（可选择记住入密钥环）；
 /// 服务器弹窗的录入方式（顶部二选一）：粘贴 SSH 命令自动填充，或手动
 /// 填写主机/端口/用户名。字段实体两种模式都在（切换不丢值），仅渲染显隐。
@@ -3014,6 +3030,35 @@ impl WorkspaceView {
         }
         if let Err(error) = self.persist_settings() {
             eprintln!("保存重连设置失败: {error:#}");
+        }
+        cx.notify();
+    }
+
+    /// 设置→外观页「工具面板」卡片：可选页签开关（[tool_tabs] 节）落盘，
+    /// change_reconnect_setting 同构分路。停用当前激活页签时立即回落命令页
+    /// ——右面板正开着该页的话，开关一拨页签条就少一签，不能停在已消失
+    /// 的页上等渲染兜底。
+    fn change_tool_tabs_setting(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut laterterm_config::ToolTabsSettings),
+    ) {
+        cx.stop_propagation();
+        let previous = self.settings.tool_tabs.clone();
+        change(&mut self.settings.tool_tabs);
+        if self.settings.tool_tabs == previous {
+            return;
+        }
+        if !self
+            .visible_right_panel_tabs()
+            .contains(&self.right_panel_tab)
+        {
+            self.right_panel_tab = RightPanelTab::Commands;
+        }
+        if let Err(error) = self.persist_settings() {
+            eprintln!("保存工具面板设置失败: {error:#}");
         }
         cx.notify();
     }
@@ -6252,6 +6297,14 @@ impl WorkspaceView {
     ) {
         let quake_changed = settings.quake != self.settings.quake;
         self.settings = settings;
+        // 热加载/同步合并可能收紧 tool_tabs 把当前页签停用：立即回落命令页，
+        // 不等下一帧渲染兜底钳制（状态与页签条同帧一致）。
+        if !self
+            .visible_right_panel_tabs()
+            .contains(&self.right_panel_tab)
+        {
+            self.right_panel_tab = RightPanelTab::Commands;
+        }
         // 热加载/合并整份替换设置：同步推进版本（快捷键派生缓存失效）
         self.settings_version += 1;
         // 触发器规则集随设置热替换（坏正则在编译期休眠 + eprintln 告警）
@@ -13895,7 +13948,23 @@ impl WorkspaceView {
         }
     }
 
+    /// 右面板当前应展示的页签序列（纯函数 [`visible_right_panel_tabs`] 的
+    /// settings 读取入口）。
+    fn visible_right_panel_tabs(&self) -> Vec<RightPanelTab> {
+        visible_right_panel_tabs(&self.settings.tool_tabs)
+    }
+
     fn toggle_panel_tab(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
+        // 停用页签的快捷键（如 AI 面板键）不静默换页：toast 指路设置卡，
+        // 面板开关语义保持「开了但没换页」比「开了却跳到别的页签」可预期。
+        if !self.visible_right_panel_tabs().contains(&tab) {
+            self.show_server_notice_toast(
+                format!("「{}」页签未启用：设置→外观→工具面板", tab.label()),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         self.right_panel = !self.right_panel || self.right_panel_tab != tab;
         self.right_panel_tab = tab;
         cx.notify();
@@ -16912,6 +16981,15 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
     let ui = workspace.ui_colors();
     let error = workspace.command_error.clone();
     let notice = workspace.command_notice.clone();
+    // 越界钳制：热加载/同步合并/手改 settings.toml 都可能把当前页签停用
+    // （tool_tabs 收紧），渲染前回落命令页，保住「激活页签必在页签条里」
+    // 的不变量——快捷键与设置开关两条路径各自守卫，此处兜其余所有入口。
+    if !workspace
+        .visible_right_panel_tabs()
+        .contains(&workspace.right_panel_tab)
+    {
+        workspace.right_panel_tab = RightPanelTab::Commands;
+    }
     let active_tab = workspace.right_panel_tab;
     let item_count = match active_tab {
         RightPanelTab::Commands => workspace.settings.commands.len(),
@@ -17115,7 +17193,9 @@ fn quick_panel(workspace: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -
                 .bg(ui.panel_bg)
                 .flex()
                 .gap_1()
-                .children(RightPanelTab::ALL.map(|tab| {
+                // 可选页签过滤：命令/服务器常驻，其余按 tool_tabs 勾选放行
+                // （visible_right_panel_tabs 注记）；越界钳制已保证激活页在列。
+                .children(workspace.visible_right_panel_tabs().into_iter().map(|tab| {
                     sidebar_tab_button(
                         tab.label(),
                         tab == active_tab,
@@ -20257,7 +20337,18 @@ fn server_entry_row(
         ServerAuthKind::Agent => "Agent",
     };
     let name = entry.name.clone();
-    server_list_item(ui)
+    // 左侧竖色条：随服务器「连接标签默认配色」（编辑弹窗色板），与左侧
+    // 会话列表同观感（3px 圆头条）；未选色（跟随主题）时透明占位，行内
+    // 对齐不因有无色而漂移。坏色值按 parse_hex_color→None 忽略（落盘口径）。
+    let strip = match entry
+        .tab_color
+        .as_deref()
+        .and_then(laterterm_config::theme::parse_hex_color)
+    {
+        Some(color) => div().w(px(3.0)).rounded_full().bg(rgb(color)),
+        None => div().w(px(3.0)).rounded_full(),
+    };
+    let card = server_list_item(ui)
         .debug_selector(move || format!("server-card-{name}"))
         // 第一行：名称 + 隧道 chip + 连接
         .child(
@@ -20447,7 +20538,14 @@ fn server_entry_row(
                             .child(shortcut.to_string()),
                     )
                 }),
-        )
+        );
+    // 色条在卡片外左侧：flex 行默认 alignstretch 让条随卡片通高；卡片
+    // flex_1 占满剩余宽（min_w(0) 防长地址把卡片撑出面板）。
+    div()
+        .flex()
+        .gap_2()
+        .child(strip)
+        .child(card.flex_1().min_w(px(0.0)))
 }
 
 /// 侧栏快捷键展示键帽：纯展示（修改入口统一在编辑弹窗），不承担点击行为。
@@ -24262,6 +24360,56 @@ mod settings_panel_tests {
 }
 
 #[cfg(test)]
+mod tool_tabs_tests {
+    /// 可选页签过滤口径（= 页签条渲染/越界钳制/快捷键守卫共用的纯函数）：
+    /// 默认全关只见常驻的 命令/服务器；勾选按序放行；顺序恒随 ALL，不随
+    /// 勾选先后漂移。
+    #[test]
+    fn visible_tabs_default_and_toggled() {
+        use super::{RightPanelTab, visible_right_panel_tabs};
+        use laterterm_config::ToolTabsSettings;
+
+        let hidden = ToolTabsSettings::default();
+        assert_eq!(
+            visible_right_panel_tabs(&hidden),
+            vec![RightPanelTab::Commands, RightPanelTab::Servers],
+            "默认只放行常驻页签"
+        );
+        let all_on = ToolTabsSettings {
+            totp: true,
+            workflows: true,
+            history: true,
+            ai: true,
+        };
+        assert_eq!(
+            visible_right_panel_tabs(&all_on),
+            vec![
+                RightPanelTab::Commands,
+                RightPanelTab::Totp,
+                RightPanelTab::Servers,
+                RightPanelTab::Workflows,
+                RightPanelTab::History,
+                RightPanelTab::Assistant,
+            ],
+            "全开 = 完整 ALL 序"
+        );
+        let partial = ToolTabsSettings {
+            history: true,
+            ..ToolTabsSettings::default()
+        };
+        assert_eq!(
+            visible_right_panel_tabs(&partial),
+            vec![
+                RightPanelTab::Commands,
+                RightPanelTab::Servers,
+                RightPanelTab::History,
+            ],
+            "勾选谁放行谁，常驻位次不变"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tab_label_tests {
     use super::{
         ACTIVE_TAB_TITLE_MAX_CHARS, LayoutNode, PaneId, TAB_TITLE_MAX_CHARS, TabId, WorkspaceTab,
@@ -26791,6 +26939,9 @@ mod totp_qr_tests {
         let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
         workspace.update(cx, |view, cx| {
             view.right_panel = true;
+            // 动态码页签默认停用（tool_tabs 可选化）：测试要页签真实可见，
+            // 先开开关，否则渲染头钳制会切回命令页
+            view.settings.tool_tabs.totp = true;
             view.right_panel_tab = RightPanelTab::Totp;
             view.settings.totp.push(laterterm_config::TotpEntry {
                 name: "jump-server".into(),
@@ -27097,6 +27248,9 @@ mod history_tests {
         let (workspace, cx) = open_workspace(cx, dir.path());
         workspace.update_in(cx, |view, _window, cx| {
             view.right_panel = true;
+            // 历史页签默认停用（tool_tabs 可选化）：测试要页签真实可见，
+            // 先开开关，否则渲染头钳制会切回命令页
+            view.settings.tool_tabs.history = true;
             view.right_panel_tab = RightPanelTab::History;
             cx.notify();
         });
