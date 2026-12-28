@@ -73,6 +73,7 @@ pub fn ui_button(
     listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let id = id.into();
+    let label = button_label(label.into());
     let (bg, border, text, hover_bg, hover_text) = match kind {
         // 主操作：accent 实心 + 反色文字（accent 底上用最深底色保证对比度），
         // hover 提亮 accent 10% L、文字不变。
@@ -105,7 +106,7 @@ pub fn ui_button(
             .border_color(ui.border_strong)
             .bg(ui.card_bg)
             .text_color(ui.text_disabled)
-            .child(label.into());
+            .child(label);
     }
     div()
         .id(id)
@@ -122,10 +123,20 @@ pub fn ui_button(
         .text_color(text)
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, listener)
-        .child(label.into())
+        .child(label)
         .hover(move |style| style.bg(hover_bg).text_color(hover_text))
         // 按压态：按下瞬间沉入按压底（Stateful div 才有 active 细化）。
         .active(move |style| style.bg(ui.active_bg))
+}
+
+/// 按钮标签内层（长标签保护）：文本直接做 flex 子项时 min-width:auto 不许
+/// 收缩，超长标签（SSH 会话标题 `user@host: cwd`、带路径的动态码名等）会把
+/// 文字撑出按钮边框、两侧溢出绘制（弹窗里成了「浮在按钮外的一行字」）。
+/// 收进 min_w(0) 内层后才按容器可用宽收缩，truncate（nowrap+ellipsis+
+/// overflow_hidden）单行省略；短标签尺寸仍为内容宽，外层 justify_center
+/// 居中观感不变。
+fn button_label(label: impl Into<SharedString>) -> Div {
+    div().min_w(px(0.0)).truncate().child(label.into())
 }
 
 /// 图标钮统一工厂：方形（边长 `spec.size`）+ SVG 线性图标（尺寸随边长取档），

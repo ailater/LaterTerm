@@ -1863,11 +1863,14 @@ pub(super) fn ai_cmd_confirm_dialog(
             ));
         } else {
             // 非 Running：照列禁选（muted 文本行，无交互）——退出事实可见，
-            // 与「可选目标」一眼可分
-            let label: SharedString = format!("{} · 已退出（不可选）", option.title).into();
+            // 与「可选目标」一眼可分。状态标记放最前：长标题单行省略从尾
+            // 截断，「已退出」这一禁选原因不能被吃掉。
+            let label: SharedString = format!("已退出（不可选）· {}", option.title).into();
             body = body.child(
                 div()
                     .pt_1()
+                    .min_w(px(0.0))
+                    .truncate()
                     .text_size(px(11.0))
                     .text_color(ui.text_disabled)
                     .child(label),
