@@ -2066,6 +2066,8 @@ mod tests {
             otp_answerer: None,
             cols: 1,
             rows: 1,
+            pixel_width: 1,
+            pixel_height: 1,
         };
         assert_eq!(
             panel_title(&options.endpoint, &options.jump),

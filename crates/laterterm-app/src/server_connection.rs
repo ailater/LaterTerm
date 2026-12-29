@@ -94,11 +94,11 @@ pub(crate) enum SftpOutcome {
 /// （由外到内），与目标机 `entry` 同进同出：补输凭据重试路径必须原样带回，
 /// 否则重连会退化成直连。
 ///
-/// `initial_size` = (cols, rows)：远端 shell 的初始 PTY 尺寸。新标签/分屏
-/// 在连接发起时就能预估落位网格（工作区 `new_pane_grid`），传真实值让
-/// 远程 shell 启动读到的就是最终列宽——占位 110×30 起步再靠首帧 resize
-/// 变窄时，远端 zsh `PROMPT_SP` 的擦除标记会折行，首行残留裸 `%`（与本地
-/// 分屏同因，见 workspace `new_pane_grid` 注记）。
+/// `initial_grid` = (cols, rows, pixel_width, pixel_height)：远端 shell 的初始
+/// PTY 尺寸。新标签/分屏在连接发起时就能预估落位网格（工作区
+/// `new_pane_grid`），传真实值让远程 shell 启动读到的就是最终尺寸——占位
+/// 110×30/0×0 起步再靠首帧 resize 时，堡垒机二维码会在首帧前按错误尺寸
+/// 拒绝绘制，且 zsh `PROMPT_SP` 的擦除标记会折行（见 workspace 注记）。
 #[allow(clippy::too_many_arguments)] // 装配入口：显式传参与 connect_with 同口径
 pub(crate) fn connect(
     entry: &ServerEntry,
@@ -107,7 +107,7 @@ pub(crate) fn connect(
     remember: bool,
     store: Arc<dyn SecretStore>,
     active: Arc<AtomicBool>,
-    initial_size: (u16, u16),
+    initial_grid: (u16, u16, u16, u16),
     // 工作流发起的连接带应答器（工作流 totp 步骤引用的账户）；手动连接 None
     otp_answerer: Option<laterterm_ssh::OtpAnswerer>,
 ) -> Result<ConnectionOutcome> {
@@ -125,14 +125,17 @@ pub(crate) fn connect(
         active,
         prepare_private_key,
         |auth, hops| {
+            let (cols, rows, pixel_width, pixel_height) = initial_grid;
             let options = SshOptions {
                 endpoint: endpoint_for_entry(entry, auth)?,
                 jump: hops,
                 // 隧道只取 enabled 项（停用的仅保留配置）；SFTP 路径不带隧道
                 tunnels: tunnel_specs(entry),
                 otp_answerer: otp_answerer.clone(),
-                cols: initial_size.0.max(1),
-                rows: initial_size.1.max(1),
+                cols: cols.max(1),
+                rows: rows.max(1),
+                pixel_width,
+                pixel_height,
             };
             let session = Arc::new(SshSession::spawn(options)?);
             *slot.lock().unwrap() = Some(Arc::clone(&session));

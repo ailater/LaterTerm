@@ -601,6 +601,10 @@ pub struct TerminalView {
     last_url_probe: Option<(usize, usize, usize)>,
     /// 光标闪烁当前相位（true=可见）。
     blink_on: Arc<std::sync::atomic::AtomicBool>,
+    /// 最近一次用户键入的时刻（键入稳显窗口判定，仅主线程读写）：
+    /// 闪烁开启时连续输入保持光标常亮，停手超过一个闪烁间隔才恢复相位
+    /// 翻转（iTerm2/VS Code 同款惯例）。见 commit_input 与 blink 任务。
+    last_input_at: Option<std::time::Instant>,
     /// 平滑滚动残差：不足一行的像素滚动累积于此（单位：行，可为小数）。
     scroll_residual: f32,
 
@@ -774,6 +778,10 @@ const SEARCH_BUTTON_EDGE: f32 = 24.0;
 /// 门控复用（paint_idle：隐藏窗格只 ingest 不 notify/refresh）。
 const BLINK_IDLE_GATE_MS: u64 = 1500;
 
+/// 光标闪烁相位翻转间隔。亦作键入稳显窗口时长：最后一次键入不足一个间隔
+/// 时 blink 任务跳过翻转保持常亮（iTerm2/VS Code 同款惯例）。
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
 /// PTY 消费端单批上限（256KiB）：drain 合批的累计上限（见 reader_task 注记）。
 /// 曾经 64KiB——大粘贴/全屏重绘的转义序列被 ZLE 放大到兆级时批数过多，
 /// 每批一次 render 把输出洪峰期的主线程钉死在绘制上，键入回显在通道里
@@ -826,6 +834,13 @@ fn now_millis() -> u64 {
 /// blink 停摆判定（纯函数供单测）：启用闪烁且距上次渲染超过阈值 → 冻结。
 fn blink_frozen(enabled: bool, last_paint_ms: u64, now_ms: u64) -> bool {
     enabled && now_ms.saturating_sub(last_paint_ms) > BLINK_IDLE_GATE_MS
+}
+
+/// 键入稳显窗口判定（纯函数供单测）：距最后一次键入不足一个闪烁间隔 →
+/// 跳过相位翻转保持常亮。连续输入（含方向键移动光标）期间光标不再周期性
+/// 熄灭——否则熄灭窗口里画出的新位置不可见，体感即「按了没反应/丢帧」。
+fn blink_steady_window(last_input: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last_input.is_some_and(|at| now.duration_since(at) < CURSOR_BLINK_INTERVAL)
 }
 
 /// 绘制停摆判定（纯函数供单测）：距上次实际渲染超过 BLINK_IDLE_GATE_MS 即
@@ -1232,20 +1247,24 @@ impl TerminalView {
             }
         });
 
-        // 光标闪烁：每 530ms 翻转相位；关闭闪烁时不产生多余重绘。
-        // 停摆门控：视图长时间未被渲染（隐藏标签/最小化）时冻结相位——
-        // 翻转与 notify 一并跳过（隐藏期本就不可见，省无效重绘）。恢复
-        // 渲染会刷新 last_paint，下一 tick 自然续闪；自持链条
-        // tick→notify→render→last_paint 更新保证活跃期永不误停。
+        // 光标闪烁：每 CURSOR_BLINK_INTERVAL 翻转相位；关闭闪烁时不产生
+        // 多余重绘。键入稳显窗口：最后一次键入不足一个间隔时跳过翻转——
+        // 连续打字/移动光标期间恒亮，停手后从下个 tick 起恢复相位交替
+        // （见 blink_steady_window）。停摆门控：视图长时间未被渲染（隐藏
+        // 标签/最小化）时冻结相位——翻转与 notify 一并跳过（隐藏期本就
+        // 不可见，省无效重绘）。恢复渲染会刷新 last_paint，下一 tick 自然
+        // 续闪；自持链条 tick→notify→render→last_paint 更新保证活跃期永不
+        // 误停。
         let blink_task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(530))
-                    .await;
+                cx.background_executor().timer(CURSOR_BLINK_INTERVAL).await;
                 let changed = this
                     .update(cx, |view, cx| {
                         let enabled = view.config.cursor_blink;
                         if blink_frozen(enabled, view.last_paint, now_millis()) {
+                            return false;
+                        }
+                        if blink_steady_window(view.last_input_at, std::time::Instant::now()) {
                             return false;
                         }
                         let next = if enabled {
@@ -1313,6 +1332,7 @@ impl TerminalView {
             ui: fallback_ui_palette(),
             last_url_probe: None,
             blink_on: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            last_input_at: None,
             // 默认 resize 回调转发给会话；with_resize_callback 可整体覆盖
             resize_callback: {
                 let session_for_resize = Arc::clone(&session);
@@ -1791,6 +1811,16 @@ impl TerminalView {
     fn commit_input(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.clear_selection_for_input(cx);
         self.snap_scroll_to_bottom(cx);
+        // 键入即恢复可见相位（同鼠标点击口径，见 on_mouse_down 处注记）：
+        // 熄灭窗口里按键若只等 blink tick 翻回，新光标位置最长一个间隔
+        // （530ms）不上屏——体感即「按了方向键没反应/丢帧，点两下才见位置」。
+        // 相位本就可见时不动、不发 notify，打字期间零额外重绘。
+        self.last_input_at = Some(std::time::Instant::now());
+        if self.config.cursor_blink && !self.blink_on.load(std::sync::atomic::Ordering::Relaxed) {
+            self.blink_on
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            cx.notify();
+        }
         self.commit_input_bytes(bytes);
     }
 
@@ -2019,7 +2049,13 @@ impl TerminalView {
     /// 键入再回车能采到完整命令（走 send_text 则只会记下追加部分）。带换行的
     /// 粘贴会立即执行：引擎清状态，v1 不记。传输期被 gate 静默吞——gate 吞掉
     /// 时写入未发生，引擎也不通知（标记一个没有对应回显的起点会错位）。
-    pub fn paste_input(&mut self, bytes: &[u8]) {
+    ///
+    /// 返回是否点亮了熄灭的 blink 相位（键入口径同 [`Self::commit_input`]：
+    /// 置稳显窗口起点 + 熄灭相位翻亮）。持 `Context` 的调用方点亮时应补
+    /// `cx.notify()` 立即重绘；无 cx 的调用方（历史「填入」/跨窗格粘贴，以
+    /// `_` 丢弃 Context）由粘贴自身引发的回显重绘与 blink tick 兜底，不会
+    /// 停在熄灭帧。
+    pub fn paste_input(&mut self, bytes: &[u8]) -> bool {
         // 粘贴也是用户输入：滚上去翻历史时粘贴（含右键「粘贴」与历史「填入」）
         // 同样吸附回最新输出，否则回显落在看不见的底部。备用屏 offset 恒
         // 0 为 no-op。
@@ -2029,6 +2065,18 @@ impl TerminalView {
             self.state.with_term_mut(|term| {
                 term.scroll_display(alacritty_terminal::grid::Scroll::Delta(-(offset as i32)))
             });
+        }
+        // 粘贴也是用户输入，光标稳显口径同 commit_input（见其注记）：熄灭
+        // 相位里粘贴若只等 blink tick 翻回，回显重绘画出的新光标位置最长
+        // 一个间隔（530ms）不可见。置稳显窗口起点，熄灭相位立即翻亮；相位
+        // 本就可见时不动。notify 无法在此发（签名无 cx），由调用方按返回值
+        // 补发；gate 吞写时也照常点亮（commit_input 同口径，键入意图先行）。
+        self.last_input_at = Some(std::time::Instant::now());
+        let relit =
+            self.config.cursor_blink && !self.blink_on.load(std::sync::atomic::Ordering::Relaxed);
+        if relit {
+            self.blink_on
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         // 括号粘贴（DECSET 2004）：vim 等进入插入模式时向终端开启该模式并
         // 期待粘贴内容被 \e[200~ … \e[201~ 包裹。不包裹时每个换行都被当作
@@ -2049,6 +2097,7 @@ impl TerminalView {
         if self.pty_write(&payload) && self.command_callback.is_some() {
             self.cmdline.note_pasted(bytes, &TermProbe(&self.state));
         }
+        relit
     }
 
     /// 输出字节入网格的统一入口（读线程合批后调用）：先喂 VTE 解析器更新
@@ -2118,7 +2167,9 @@ impl TerminalView {
         self.local_selection_origin = None;
         // Request focus when clicking the terminal
         window.focus(&self.focus_handle);
-        // 点击后光标立即回到可见相位，避免刚点完就停在熄灭态。
+        // 点击后光标立即回到可见相位，避免刚点完就停在熄灭态；
+        // 并计入键入稳显窗口（与键盘输入同口径，见 blink_steady_window）。
+        self.last_input_at = Some(std::time::Instant::now());
         self.blink_on
             .store(true, std::sync::atomic::Ordering::Relaxed);
         cx.notify();
@@ -2549,8 +2600,11 @@ impl TerminalView {
                     if let Ok(text) = crate::clipboard::Clipboard::new()
                         .and_then(|mut clipboard| clipboard.paste())
                         && !text.is_empty()
+                        // 点亮熄灭相位即补 notify（commit_input 同口径）：本路径
+                        // 自带 Context，光标不等回显重绘立即恢复可见。
+                        && self.paste_input(text.as_bytes())
                     {
-                        self.paste_input(text.as_bytes());
+                        cx.notify();
                     }
                 }
                 TerminalEvent::Exit => {
@@ -2833,7 +2887,11 @@ impl TerminalView {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
             && !text.is_empty()
         {
-            self.paste_input(text.as_bytes());
+            // 点亮熄灭相位即补 notify（commit_input 同口径）：本路径自带
+            // Context，光标不等回显重绘立即恢复可见。
+            if self.paste_input(text.as_bytes()) {
+                cx.notify();
+            }
         }
     }
 
@@ -7542,6 +7600,154 @@ mod tests {
                 2,
                 "搜索态粘贴快捷键被拦截，不触发回调"
             );
+        });
+    }
+
+    /// 键入稳显窗口（纯函数）：未键入不进窗口；窗口内（不足一个闪烁间隔）
+    /// 判真以跳过相位翻转保持常亮；恰好一个间隔的边界与超过后均判假
+    /// （判据为严格小于 `now - last < CURSOR_BLINK_INTERVAL`）。回拨时刻
+    /// 构造而不用 sleep：同一 `now` 锚点回推，断言无计时抖动。
+    #[test]
+    fn blink_steady_window_covers_one_interval_since_last_input() {
+        use super::{CURSOR_BLINK_INTERVAL, blink_steady_window};
+        use std::time::Duration;
+
+        let now = std::time::Instant::now();
+        assert!(!blink_steady_window(None, now), "从未键入不进稳显窗口");
+        assert!(
+            blink_steady_window(Some(now - Duration::from_millis(100)), now),
+            "刚键入（100ms 前）应保持常亮"
+        );
+        assert!(
+            !blink_steady_window(
+                Some(now - (CURSOR_BLINK_INTERVAL + Duration::from_millis(1))),
+                now
+            ),
+            "超过一个闪烁间隔应恢复相位翻转"
+        );
+        assert!(
+            !blink_steady_window(Some(now - CURSOR_BLINK_INTERVAL), now),
+            "恰好一个间隔（边界）不在窗口内：判据为严格小于"
+        );
+    }
+
+    /// commit_input 行为：熄灭相位下键入应立即翻回可见相位并记录键入时刻
+    /// （稳显窗口起点）——否则熄灭窗口里画出的新光标位置最长一个间隔
+    /// （530ms）不上屏，体感即「按了没反应」。
+    #[gpui::test]
+    fn commit_input_relights_extinguished_blink_and_records_input_time(cx: &mut TestAppContext) {
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(
+                Arc::new(FinishedSession),
+                TerminalConfig {
+                    cursor_blink: true,
+                    ..TerminalConfig::default()
+                },
+                cx,
+            )
+        });
+        terminal.update_in(cx, |view, _window, cx| {
+            view.blink_on.store(false, Ordering::Relaxed);
+            view.last_input_at = None;
+            view.commit_input(b"x", cx);
+            assert!(
+                view.blink_on.load(Ordering::Relaxed),
+                "熄灭相位键入应立即恢复常亮"
+            );
+            assert!(
+                view.last_input_at.is_some(),
+                "键入应记录稳显窗口起点（last_input_at）"
+            );
+        });
+    }
+
+    /// commit_input 行为：相位本就可见时保持可见、不翻灭，仅刷新键入时刻
+    /// （打字期间零额外重绘的前提——可见即不动、不发 notify）。
+    #[gpui::test]
+    fn commit_input_keeps_visible_blink_phase_and_refreshes_input_time(cx: &mut TestAppContext) {
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(
+                Arc::new(FinishedSession),
+                TerminalConfig {
+                    cursor_blink: true,
+                    ..TerminalConfig::default()
+                },
+                cx,
+            )
+        });
+        terminal.update_in(cx, |view, _window, cx| {
+            view.blink_on.store(true, Ordering::Relaxed);
+            let stale = std::time::Instant::now() - std::time::Duration::from_secs(2);
+            view.last_input_at = Some(stale);
+            view.commit_input(b"x", cx);
+            assert!(
+                view.blink_on.load(Ordering::Relaxed),
+                "可见相位键入后仍应可见"
+            );
+            let refreshed = view
+                .last_input_at
+                .expect("键入应刷新稳显窗口起点（last_input_at）");
+            assert!(refreshed > stale, "last_input_at 应更新为本次键入时刻");
+        });
+    }
+
+    /// paste_input 行为：熄灭相位下粘贴应立即翻回可见相位并记录键入时刻——
+    /// 否则熄灭窗口里粘贴，回显重绘画出的新光标位置最长一个间隔（530ms）
+    /// 不可见；历史「填入」/跨窗格粘贴等无 cx 路径全靠此处点亮。
+    #[gpui::test]
+    fn paste_input_relights_extinguished_blink_and_records_input_time(cx: &mut TestAppContext) {
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(
+                Arc::new(FinishedSession),
+                TerminalConfig {
+                    cursor_blink: true,
+                    ..TerminalConfig::default()
+                },
+                cx,
+            )
+        });
+        terminal.update(cx, |view, _| {
+            view.blink_on.store(false, Ordering::Relaxed);
+            view.last_input_at = None;
+            assert!(view.paste_input(b"x"), "熄灭相位粘贴应点亮并返回 true");
+            assert!(
+                view.blink_on.load(Ordering::Relaxed),
+                "熄灭相位粘贴应立即恢复常亮"
+            );
+            assert!(
+                view.last_input_at.is_some(),
+                "粘贴应记录稳显窗口起点（last_input_at）"
+            );
+        });
+    }
+
+    /// paste_input 行为：相位本就可见时保持可见、不翻灭，仅刷新键入时刻，
+    /// 返回 false（可见即不动，调用方无需补 notify）。
+    #[gpui::test]
+    fn paste_input_keeps_visible_blink_phase_and_refreshes_input_time(cx: &mut TestAppContext) {
+        let (terminal, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(
+                Arc::new(FinishedSession),
+                TerminalConfig {
+                    cursor_blink: true,
+                    ..TerminalConfig::default()
+                },
+                cx,
+            )
+        });
+        terminal.update(cx, |view, _| {
+            view.blink_on.store(true, Ordering::Relaxed);
+            let stale = std::time::Instant::now() - std::time::Duration::from_secs(2);
+            view.last_input_at = Some(stale);
+            assert!(!view.paste_input(b"x"), "可见相位粘贴不应报点亮");
+            assert!(
+                view.blink_on.load(Ordering::Relaxed),
+                "可见相位粘贴后仍应可见"
+            );
+            let refreshed = view
+                .last_input_at
+                .expect("粘贴应刷新稳显窗口起点（last_input_at）");
+            assert!(refreshed > stale, "last_input_at 应更新为本次粘贴时刻");
         });
     }
 }

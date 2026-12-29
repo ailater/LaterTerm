@@ -27,10 +27,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebdavSyncSettings {
-    /// WebDAV 目录地址（如 `https://dav.example.com/dav/laterterm`）。
+    /// WebDAV 目录地址（如 `https://dav.example.com/dav`）。
     pub url: String,
+    /// 远端备份目录（相对服务器根，如 `laterterm`）。默认 [`DEFAULT_SYNC_DIRECTORY`]：
+    /// 备份统一挂在服务器根下该目录内，不散落网盘根目录。
+    #[serde(default = "default_sync_directory")]
+    pub directory: String,
     /// Basic auth 账号。
     pub username: String,
+}
+
+/// 远端备份目录默认名。
+pub const DEFAULT_SYNC_DIRECTORY: &str = "laterterm";
+
+fn default_sync_directory() -> String {
+    DEFAULT_SYNC_DIRECTORY.to_string()
+}
+
+/// 目录输入归一：去首尾空白与首尾斜杠、剥空段；含 `.`/`..` 或归一后为空
+/// 一律回退默认目录（静默兜底，不因目录写坏挡住同步）。用户输入
+/// `/laterterm` 与 `laterterm` 等价——首斜杠只是展示习惯。
+pub fn normalize_sync_directory(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    let ok = !segments.is_empty() && segments.iter().all(|s| *s != "." && *s != "..");
+    if ok {
+        segments.join("/")
+    } else {
+        DEFAULT_SYNC_DIRECTORY.to_string()
+    }
 }
 
 impl WebdavSyncSettings {
@@ -39,6 +64,12 @@ impl WebdavSyncSettings {
     pub fn normalize(&mut self) {
         self.url = self.url.trim().trim_end_matches('/').to_string();
         self.username = self.username.trim().to_string();
+        self.directory = normalize_sync_directory(&self.directory);
+    }
+
+    /// 归一后的远端备份目录（读取路径统一走此入口，字段可能还带未归一输入）。
+    pub fn remote_directory(&self) -> String {
+        normalize_sync_directory(&self.directory)
     }
 
     /// 是否已配置到可以发起同步（地址 + 账号齐备；密码看密钥环）。
@@ -390,6 +421,33 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
 
+    /// 远端目录归一：首尾斜杠等价、空/`..` 回退默认、多段保留；字段级
+    /// serde default 让旧 settings.toml（无 directory 键）读出默认目录。
+    #[test]
+    fn sync_directory_normalization_and_default() {
+        assert_eq!(normalize_sync_directory("/laterterm/"), "laterterm");
+        assert_eq!(
+            normalize_sync_directory("  apps/laterterm  "),
+            "apps/laterterm"
+        );
+        assert_eq!(normalize_sync_directory(""), DEFAULT_SYNC_DIRECTORY);
+        assert_eq!(normalize_sync_directory("/"), DEFAULT_SYNC_DIRECTORY);
+        assert_eq!(normalize_sync_directory("../evil"), DEFAULT_SYNC_DIRECTORY);
+        assert_eq!(
+            normalize_sync_directory("a/./b/../c"),
+            DEFAULT_SYNC_DIRECTORY
+        );
+
+        let mut sync = WebdavSyncSettings::default();
+        sync.normalize();
+        assert_eq!(sync.remote_directory(), DEFAULT_SYNC_DIRECTORY);
+
+        // 旧配置无 directory 键：字段级 default 兜底为默认目录
+        let parsed: WebdavSyncSettings =
+            toml::from_str("url = 'https://dav.example.com/dav'\nusername = 'u'").unwrap();
+        assert_eq!(parsed.remote_directory(), DEFAULT_SYNC_DIRECTORY);
+    }
+
     /// 两机合并主场景：A 机（本地）与 B 机（远端）的 [sync]/shell/
     /// downloads_dir 各不相同——合并后三者恒取本地，且不产生差异条目；
     /// 其余差异按远程胜/远端新增记账。
@@ -695,10 +753,12 @@ template = "ls"
     fn sync_settings_normalize_and_configure_gate() {
         let mut sync = WebdavSyncSettings {
             url: "  https://dav.example.com/dav/  ".into(),
+            directory: " /laterterm/ ".into(),
             username: " alice ".into(),
         };
         sync.normalize();
         assert_eq!(sync.url, "https://dav.example.com/dav");
+        assert_eq!(sync.directory, "laterterm");
         assert_eq!(sync.username, "alice");
         assert!(sync.is_configured());
         sync.url = String::new();

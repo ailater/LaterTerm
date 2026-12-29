@@ -864,6 +864,8 @@ fn options_for(port: u16, auth: SshAuth, dir: &std::path::Path) -> SshOptions {
         otp_answerer: None,
         cols: 110,
         rows: 30,
+        pixel_width: 880,
+        pixel_height: 600,
     }
 }
 

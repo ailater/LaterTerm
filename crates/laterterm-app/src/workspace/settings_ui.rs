@@ -2154,12 +2154,16 @@ fn settings_config_sync_body(
                 cx,
             )
         });
+        let directory = cx.new(|cx| {
+            CommandTextField::new(workspace.settings.sync.remote_directory(), "laterterm", cx)
+        });
         let username = cx
             .new(|cx| CommandTextField::new(workspace.settings.sync.username.clone(), "账号", cx));
         let password =
             cx.new(|cx| CommandTextField::new(String::new(), "留空保持已存密码", cx).masked());
         workspace.webdav_fields = vec![
             ("地址".into(), url),
+            ("目录".into(), directory),
             ("账号".into(), username),
             ("密码".into(), password),
         ];
@@ -2181,7 +2185,7 @@ fn settings_config_sync_body(
                 .child("本机专属项不参与合并：WebDAV 账户配置、shell、接收目录"),
         )
         .child(div().text_size(px(11.0)).text_color(ui.text_muted).child(
-            "备份在 WebDAV 目录累积保留档（laterterm-config-snapshot-<时间>.toml），可手动清理",
+            "备份在远端目录（默认 laterterm，目录不存在自动创建）累积保留档（laterterm-config-snapshot-<时间>.toml），可手动清理",
         ))
         .children(fields.into_iter().map(|(name, field)| {
             div()

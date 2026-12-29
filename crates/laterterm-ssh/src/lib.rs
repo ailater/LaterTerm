@@ -453,6 +453,10 @@ pub struct SshOptions {
     pub cols: u16,
     /// 初始行数。
     pub rows: u16,
+    /// 初始宽度像素（格子数 × 单格像素）；0 = 未知。
+    pub pixel_width: u16,
+    /// 初始高度像素（格子数 × 单格像素）；0 = 未知。
+    pub pixel_height: u16,
 }
 
 impl SshOptions {
@@ -1149,8 +1153,8 @@ async fn network_main(
                         "xterm-256color",
                         options.cols as u32,
                         options.rows as u32,
-                        0,
-                        0,
+                        options.pixel_width as u32,
+                        options.pixel_height as u32,
                         &[],
                     )
                     .await
@@ -1372,6 +1376,8 @@ mod tests {
             otp_answerer: None,
             cols: 110,
             rows: 30,
+            pixel_width: 0,
+            pixel_height: 0,
         }
     }
 
@@ -1701,6 +1707,8 @@ mod tests {
             otp_answerer: None,
             cols: 80,
             rows: 24,
+            pixel_width: 640,
+            pixel_height: 480,
         })
         .expect("连接失败");
 

@@ -842,7 +842,10 @@ enum ServerDialog {
 /// 分屏打开（连接成功后落在锚点窗格旁的新分屏子窗格，不建新标签）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectDest {
-    Shell,
+    Shell {
+        /// 连接发起时的新标签首帧网格，避免 SSH 初始 PTY 先用占位尺寸。
+        grid: (usize, usize, u16, u16),
+    },
     SftpPanel,
     SplitPane {
         /// 分屏锚点（连接发起时的焦点窗格）：落位按它**所属标签**算，与
@@ -3619,7 +3622,7 @@ impl WorkspaceView {
                             .and_then(laterterm_config::theme::parse_hex_color),
                     ),
                 );
-                self.connect_server(&entry.name, cx);
+                self.connect_server(&entry.name, window, cx);
             } else {
                 self.new_tab(&MouseDownEvent::default(), window, cx);
                 // 还原本地标签的自定义标题与标签色（坏色值按 None 忽略）
@@ -5681,9 +5684,10 @@ impl WorkspaceView {
         if self.webdav_task.busy() {
             return;
         }
-        let (url, username, password_input) = self.webdav_field_values(cx);
+        let (url, directory, username, password_input) = self.webdav_field_values(cx);
         let mut sync = self.settings.sync.clone();
         sync.url = url;
+        sync.directory = directory;
         sync.username = username;
         sync.normalize();
         if !sync.is_configured() {
@@ -5726,8 +5730,7 @@ impl WorkspaceView {
                 .spawn(async move {
                     crate::webdav_sync::run_task(
                         kind,
-                        &sync.url,
-                        &sync.username,
+                        &sync,
                         &password_input,
                         store,
                         &settings_path,
@@ -5855,8 +5858,8 @@ impl WorkspaceView {
         }
     }
 
-    /// 读三输入框当前值（地址/账号/密码）。密码不 trim——语义上可含首尾空白。
-    fn webdav_field_values(&self, cx: &Context<Self>) -> (String, String, String) {
+    /// 读四输入框当前值（地址/目录/账号/密码）。密码不 trim——语义上可含首尾空白。
+    fn webdav_field_values(&self, cx: &Context<Self>) -> (String, String, String, String) {
         let read = |label: &str| {
             self.webdav_fields
                 .iter()
@@ -5864,7 +5867,7 @@ impl WorkspaceView {
                 .map(|(_, field)| field.read(cx).value().to_string())
                 .unwrap_or_default()
         };
-        (read("地址"), read("账号"), read("密码"))
+        (read("地址"), read("目录"), read("账号"), read("密码"))
     }
 
     // ------------------------------------------------------------------
@@ -7381,7 +7384,7 @@ impl WorkspaceView {
     /// 运行工作流：首步 connect 决定目标服务器，走既有连接流程（认证层应答
     /// 与会话层引擎随请求带走，见 begin_workflow_connect / finish_ssh_connect）；
     /// 无 connect 的纯步骤流在当前焦点窗格上顺序执行（start_pane_workflow）。
-    fn run_workflow(&mut self, name: &str, cx: &mut Context<Self>) {
+    fn run_workflow(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workflow) = self
             .settings
             .workflows
@@ -7409,7 +7412,14 @@ impl WorkspaceView {
             );
             return;
         }
-        self.begin_workflow_connect(&server, ConnectDest::Shell, Some(workflow), cx);
+        self.begin_workflow_connect(
+            &server,
+            ConnectDest::Shell {
+                grid: self.new_pane_grid(NewPane::Tab, window, cx),
+            },
+            Some(workflow),
+            cx,
+        );
     }
 
     /// 纯步骤流（无 connect 的工作流）入口：目标 = 当前焦点窗格。集成判定
@@ -12170,8 +12180,9 @@ impl WorkspaceView {
     }
 
     /// 点连接立即占用请求槽，准备私钥和密钥环操作都在后台进行。
-    fn connect_server(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.begin_ssh_connect(name, ConnectDest::Shell, cx);
+    fn connect_server(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let grid = self.new_pane_grid(NewPane::Tab, window, cx);
+        self.begin_ssh_connect(name, ConnectDest::Shell { grid }, cx);
     }
 
     /// 分屏打开服务器：以当前焦点窗格为锚快照 SplitPane 去向，连接成功后
@@ -12310,15 +12321,8 @@ impl WorkspaceView {
         match request.dest {
             // Shell 新标签与 SplitPane 分屏同一管道：产物都是终端会话，仅
             // 初始 PTY 尺寸与落位不同（分屏的尺寸在发起时已预估进 dest）。
-            ConnectDest::Shell | ConnectDest::SplitPane { .. } => {
-                let initial_size = match request.dest {
-                    ConnectDest::SplitPane {
-                        grid: (cols, rows, ..),
-                        ..
-                    } => (cols.max(1) as u16, rows.max(1) as u16),
-                    // 新标签拿不到窗格落位（历史占位值）：首帧 resize 兜底
-                    _ => (110, 30),
-                };
+            ConnectDest::Shell { grid } | ConnectDest::SplitPane { grid, .. } => {
+                let initial_grid = (grid.0.max(1) as u16, grid.1.max(1) as u16, grid.2, grid.3);
                 // 工作流认证层：totp 步骤引用的账户 → KI 验证码自动应答
                 let otp_answerer = workflow
                     .as_ref()
@@ -12340,7 +12344,7 @@ impl WorkspaceView {
                         remember,
                         store,
                         active,
-                        initial_size,
+                        initial_grid,
                         otp_answerer,
                     );
                     if let Err(error) = tx.send((request_id, entry, workflow, result))
@@ -15271,7 +15275,7 @@ impl WorkspaceView {
             })
             .cloned()
         {
-            self.connect_server(&server.name, cx);
+            self.connect_server(&server.name, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -15519,16 +15523,26 @@ impl WorkspaceView {
                 let jump = state.link.jump.clone();
                 let thread_store = Arc::clone(&store);
                 let thread_active = Arc::new(AtomicBool::new(true));
-                // 初始尺寸 = 窗格当前网格（重连会话原位替换，PTY 应与视图
-                // 所见一致；窗格已亡按占位值，结果反正会被丢弃）
-                let initial_size = this
+                // 初始网格 = 窗格当前网格（重连会话原位替换，PTY 应与视图
+                // 所见一致）；像素尺寸按同一主题单格度量补齐，避免初始
+                // request_pty 以 0×0 让堡垒机拒绝二维码。窗格已亡按占位值，
+                // 结果反正会被丢弃。
+                let initial_grid = this
                     .read_with(cx, |ws, cx| {
-                        ws.pane(pane_id)
-                            .map(|pane| pane.terminal.read(cx).dimensions())
-                            .unwrap_or((110, 30))
+                        ws.pane(pane_id).map(|pane| {
+                            let (cols, rows) = pane.terminal.read(cx).dimensions();
+                            let (pixel_width, pixel_height) =
+                                grid_pixel_size(&ws.settings.appearance, cols, rows);
+                            (
+                                cols.max(1) as u16,
+                                rows.max(1) as u16,
+                                pixel_width,
+                                pixel_height,
+                            )
+                        })
                     })
-                    .unwrap_or((110, 30));
-                let initial_size = (initial_size.0.max(1) as u16, initial_size.1.max(1) as u16);
+                    .unwrap_or(None)
+                    .unwrap_or((110, 30, 0, 0));
                 // 重连 = 重新登录：链接快照带工作流时重建认证层应答器
                 let otp_answerer = state
                     .link
@@ -15551,7 +15565,7 @@ impl WorkspaceView {
                         false,
                         thread_store,
                         thread_active,
-                        initial_size,
+                        initial_grid,
                         otp_answerer,
                     );
                     let _ = tx.send(result);
@@ -15601,7 +15615,15 @@ impl WorkspaceView {
                         let _ = this.update(cx, |ws, cx| {
                             state.abandoned = true;
                             ws.apply_reconnect_title(pane_id, &state, cx);
-                            ws.begin_ssh_connect(&state.link.entry.name, ConnectDest::Shell, cx);
+                            let (pixel_width, pixel_height) =
+                                grid_pixel_size(&ws.settings.appearance, 110, 30);
+                            ws.begin_ssh_connect(
+                                &state.link.entry.name,
+                                ConnectDest::Shell {
+                                    grid: (110, 30, pixel_width, pixel_height),
+                                },
+                                cx,
+                            );
                             if ws.ssh_request.is_none() {
                                 ws.show_server_notice_toast(
                                     "凭据缺失且无法发起补输（条目可能已删除/跳板链失效），已停止自动重连",
@@ -17413,6 +17435,23 @@ fn sidebar_being_dragged(visual: &TabDragVisual<'_>, id: TabId) -> bool {
         .is_some_and(|drag| drag.active && drag.tab_id == id)
 }
 
+/// 会话行悬停浮层钮：[`icon_button`] 外包 card_bg 底 pill。icon_button
+/// 本底透明，悬浮在标题文字上必须自带底色保证可读；hover 换 hover_bg
+/// （+12%，比 card_bg +8% 亮一档）形成提亮反馈。size 22 方形 pill 与内钮
+/// 几何重合，钮间距由浮层容器 gap 提供。
+fn overlay_icon_button(
+    id: impl Into<gpui::SharedString>,
+    icon: &'static str,
+    ui: &UiPalette,
+    spec: IconButtonSpec,
+    listener: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    div()
+        .rounded_sm()
+        .bg(ui.card_bg)
+        .child(icon_button(id, icon, ui, spec, listener))
+}
+
 /// 标签列表采用固定标题和独立滚动区域，长标题不挤占关闭按钮。
 /// 颜色全部走 `ui`（主题派生），不再写死 Tokyo Night 色值。
 #[allow(clippy::too_many_arguments)]
@@ -17622,81 +17661,72 @@ fn left_sidebar(
                                         .bg(ui.danger),
                                 )
                             })
-                            // 上移/下移箭头：hover 显示，点击沿列表移动一格
-                            // 并环绕（首行上移跳末行、末行下移回首行），因此
-                            // 两箭头恒渲染（拦截冒泡防触发行激活与拖拽起点）
-                            // 上移/下移：Unicode 字形 → arrow-up/down 线性图标
-                            // （A5）；容器自带唯一 group 做 hover 提亮
+                            // 悬停浮层操作组（上移/下移/关闭）：绝对定位悬浮在
+                            // 行右侧，默认整体隐藏且**不占布局**——标题默认吃满
+                            // 整行宽；行悬停整体浮现。浮层容器自身透明，各按钮
+                            // 自带 card_bg 底色盖住底下文字。全部拦截冒泡防触发
+                            // 行激活与拖拽起点；两箭头点击沿列表移动一格并环绕
+                            // （首行上移跳末行、末行下移回首行）
                             .child(
                                 div()
-                                    .id(gpui::SharedString::from(format!("sb-up-{}", id.0)))
-                                    .group(format!("sb-up-{}", id.0))
-                                    .px_1()
+                                    .absolute()
+                                    .right_2()
+                                    .top_0()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .opacity(0.0)
                                     .group_hover("session-row", |style| style.opacity(1.0))
-                                    .cursor_pointer()
-                                    .hover(|style| style.opacity(1.0))
-                                    .tooltip(|_, cx| laterterm_ui::label_tooltip("上移", cx))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
+                                    .child(overlay_icon_button(
+                                        format!("sb-up-{}", id.0),
+                                        "icons/arrow-up.svg",
+                                        ui,
+                                        IconButtonSpec {
+                                            size: 22.0,
+                                            reveal_on_group: None,
+                                            danger_hover: false,
+                                            disabled: false,
+                                            tooltip: Some("上移".into()),
+                                        },
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.move_tab_vertical(id, true, cx);
                                         }),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path("icons/arrow-up.svg")
-                                            .size(px(ICON_SM))
-                                            .text_color(ui.text_secondary)
-                                            .group_hover(format!("sb-up-{}", id.0), |style| {
-                                                style.text_color(ui.text)
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(gpui::SharedString::from(format!("sb-down-{}", id.0)))
-                                    .group(format!("sb-down-{}", id.0))
-                                    .px_1()
-                                    .opacity(0.0)
-                                    .group_hover("session-row", |style| style.opacity(1.0))
-                                    .cursor_pointer()
-                                    .hover(|style| style.opacity(1.0))
-                                    .tooltip(|_, cx| laterterm_ui::label_tooltip("下移", cx))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
+                                    ))
+                                    .child(overlay_icon_button(
+                                        format!("sb-down-{}", id.0),
+                                        "icons/arrow-down.svg",
+                                        ui,
+                                        IconButtonSpec {
+                                            size: 22.0,
+                                            reveal_on_group: None,
+                                            danger_hover: false,
+                                            disabled: false,
+                                            tooltip: Some("下移".into()),
+                                        },
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.move_tab_vertical(id, false, cx);
                                         }),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path("icons/arrow-down.svg")
-                                            .size(px(ICON_SM))
-                                            .text_color(ui.text_secondary)
-                                            .group_hover(format!("sb-down-{}", id.0), |style| {
-                                                style.text_color(ui.text)
-                                            }),
-                                    ),
-                            )
-                            // 关闭钮统一图标钮（原文本「×」，A5）：随行悬停显现
-                            .child(icon_button(
-                                format!("sb-close-{}", id.0),
-                                "icons/close.svg",
-                                ui,
-                                IconButtonSpec {
-                                    size: 22.0,
-                                    reveal_on_group: Some("session-row".into()),
-                                    danger_hover: true,
-                                    disabled: false,
-                                    tooltip: Some("关闭标签页".into()),
-                                },
-                                cx.listener(move |this, _, window, cx| {
-                                    this.request_close_tab(id, window, cx)
-                                }),
-                            ));
+                                    ))
+                                    .child(overlay_icon_button(
+                                        format!("sb-close-{}", id.0),
+                                        "icons/close.svg",
+                                        ui,
+                                        IconButtonSpec {
+                                            size: 22.0,
+                                            reveal_on_group: None,
+                                            danger_hover: true,
+                                            disabled: false,
+                                            tooltip: Some("关闭标签页".into()),
+                                        },
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close_tab(id, window, cx)
+                                        }),
+                                    )),
+                            );
                         // 被拖行抬升阴影；滑动偏移驱动邻居缓动让位
                         row.when(being_dragged, |el| el.shadow_sm())
                             .when_some(slide_offset, |el, offset| el.top(px(offset)))
@@ -21234,7 +21264,7 @@ fn workflow_entry_row(
                         MouseButton::Left,
                         cx.listener({
                             let name = workflow.name.clone();
-                            move |this, _event, _window, cx| this.run_workflow(&name, cx)
+                            move |this, _event, window, cx| this.run_workflow(&name, window, cx)
                         }),
                     ),
                 )
@@ -21878,20 +21908,47 @@ fn server_entry_row(
         ServerAuthKind::Agent => "Agent",
     };
     let name = entry.name.clone();
-    // 左侧竖色条：随服务器「连接标签默认配色」（编辑弹窗色板），与左侧
-    // 会话列表同观感（3px 圆头条）；未选色（跟随主题）时透明占位，行内
-    // 对齐不因有无色而漂移。坏色值按 parse_hex_color→None 忽略（落盘口径）。
-    let strip = match entry
+    // 左侧竖色条：随服务器「连接标签默认配色」（编辑弹窗色板）。绝对定位
+    // 悬浮在卡片内左缘、上下 inset 对拉恒居中——不参与布局就无对齐漂移；
+    // 未选色（跟随主题）时不渲染。坏色值按 parse_hex_color→None 忽略
+    // （落盘口径）。
+    let tab_color = entry
         .tab_color
         .as_deref()
-        .and_then(laterterm_config::theme::parse_hex_color)
-    {
-        Some(color) => div().w(px(3.0)).rounded_full().bg(rgb(color)),
-        None => div().w(px(3.0)).rounded_full(),
-    };
-    // 服务器条目卡与工作流/动态码/AI 卡统一容器（行内钮自交互，不整卡可点）
-    let card = entry_card_base(ui)
+        .and_then(laterterm_config::theme::parse_hex_color);
+    // 服务器条目卡与工作流/动态码/AI 卡统一容器；整卡指针 + 双击连接
+    // （单击不占用，右键/行内钮不受影响）
+    let card = entry_card(ui)
+        .relative()
         .debug_selector(move || format!("server-card-{name}"))
+        .when_some(tab_color, |card, color| {
+            card.child(
+                // 上下 inset 对拉（top+bottom 双锚，绝对子项自动撑满区间）：
+                // 条对卡片恒居中，不依赖文字行高估算；带快捷键行的三行卡
+                // 也自适应。inset 6 = p_3(12) 的一半，圆头端点收在留白里。
+                // 上下 padding 对称 → 卡片居中即文字块居中。
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(6.0))
+                    .bottom(px(6.0))
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(rgb(color)),
+            )
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener({
+                let name = entry.name.clone();
+                move |this, event: &MouseDownEvent, window, cx| {
+                    // 仅双击触发连接；行内钮已各自拦冒泡，不会误触
+                    if event.click_count >= 2 {
+                        this.connect_server(&name, window, cx);
+                    }
+                }
+            }),
+        )
         // 第一行：名称 + 隧道 chip + 连接
         .child(
             div()
@@ -21953,7 +22010,11 @@ fn server_entry_row(
                         MouseButton::Left,
                         cx.listener({
                             let name = entry.name.clone();
-                            move |this, _event, _window, cx| this.connect_server(&name, cx)
+                            move |this, _event, window, cx| {
+                                // 拦冒泡：快速双击本钮不得误触整卡的双击连接
+                                cx.stop_propagation();
+                                this.connect_server(&name, window, cx)
+                            }
                         }),
                     ),
                 )
@@ -21971,6 +22032,8 @@ fn server_entry_row(
                         cx.listener({
                             let name = entry.name.clone();
                             move |this, _event, window, cx| {
+                                // 拦冒泡：快速双击本钮不得误触整卡的双击连接
+                                cx.stop_propagation();
                                 this.connect_server_split(&name, window, cx)
                             }
                         }),
@@ -21989,7 +22052,11 @@ fn server_entry_row(
                         MouseButton::Left,
                         cx.listener({
                             let name = entry.name.clone();
-                            move |this, _event, _window, cx| this.open_sftp_panel(&name, cx)
+                            move |this, _event, _window, cx| {
+                                // 拦冒泡：快速双击本钮不得误触整卡的双击连接
+                                cx.stop_propagation();
+                                this.open_sftp_panel(&name, cx)
+                            }
                         }),
                     ),
                 )
@@ -22085,13 +22152,9 @@ fn server_entry_row(
                     )
                 }),
         );
-    // 色条在卡片外左侧：flex 行默认 alignstretch 让条随卡片通高；卡片
-    // flex_1 占满剩余宽（min_w(0) 防长地址把卡片撑出面板）。
-    div()
-        .flex()
-        .gap_2()
-        .child(strip)
-        .child(card.flex_1().min_w(px(0.0)))
+    // 卡片直接返回：min_w(0) 防长地址把卡片撑出面板（色条已悬浮卡内，
+    // 无需外层包裹行）。
+    card.min_w(px(0.0))
 }
 
 /// 侧栏快捷键展示键帽：纯展示（修改入口统一在编辑弹窗），不承担点击行为。
@@ -23938,7 +24001,9 @@ mod exit_regression_tests {
                 id: 1,
                 entry: laterterm_config::ServerEntry::default(),
                 jump: Vec::new(),
-                dest: super::ConnectDest::Shell,
+                dest: super::ConnectDest::Shell {
+                    grid: (110, 30, 880, 600),
+                },
                 workflow: None,
                 active: connect.clone(),
                 running: true,
@@ -24240,7 +24305,9 @@ mod exit_regression_tests {
                 id: 9,
                 entry: entry.clone(),
                 jump: Vec::new(),
-                dest: super::ConnectDest::Shell,
+                dest: super::ConnectDest::Shell {
+                    grid: (110, 30, 880, 600),
+                },
                 workflow: None,
                 active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 running: true,
@@ -29654,9 +29721,9 @@ mod pane_flow_tests {
             assert!(!toast.contains("已有工作流在运行"));
         });
         // 第二次：run_workflow 的纯步骤分支（无 connect → 焦点窗格），同样自然完成
-        workspace.update(cx, |view, cx| {
+        workspace.update_in(cx, |view, window, cx| {
             view.settings.workflows.push(workflow.clone());
-            view.run_workflow("单步", cx);
+            view.run_workflow("单步", window, cx);
             assert!(
                 view.pane(PaneId(1)).is_some_and(|pane| pane.flow.is_none()),
                 "第二次运行同样自然完成"

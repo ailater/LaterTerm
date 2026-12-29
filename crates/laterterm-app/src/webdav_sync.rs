@@ -9,7 +9,9 @@
 //! PROPFIND / MOVE 不是 ureq 的内置便捷方法（agent.rs 只有 get/put/head/
 //! post/…）。ureq 3 把 http crate re-export 为 `ureq::http`（ureq src/lib.rs
 //! `pub use ureq_proto::http`），并对 `http::Request<S: AsSendBody>` 提供
-//! `RequestExt::with_agent(&agent).run()`——因此**不新增 http 直接依赖**，
+//! `RequestExt::with_agent(&agent).run()`——因此**不新增 http 直接依赖**。
+//! 注意扩展方法还需 Agent 配置 `allow_non_standard_methods(true)`，否则
+//! ureq-proto 的方法×版本白名单在本地直接拒绝（见 UreqWebDav::new）。
 //! Cargo.lock 归一同为 ureq 生态内的版本。Agent 配置同 update_check.rs：
 //! rustls feature 内嵌根证书、`http_status_as_error(false)` 由本模块自判
 //! 状态码、全局超时封顶。
@@ -31,8 +33,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use laterterm_config::sync::{
-    ConfigSnapshot, compact_timestamp, format_utc_seconds, is_safe_theme_name, merge_settings,
-    now_unix_seconds,
+    ConfigSnapshot, WebdavSyncSettings, compact_timestamp, format_utc_seconds, is_safe_theme_name,
+    merge_settings, normalize_sync_directory, now_unix_seconds,
 };
 use laterterm_config::{Settings, themes_dir as default_themes_dir};
 use laterterm_secrets::SecretStore;
@@ -52,7 +54,8 @@ use std::sync::Mutex;
 /// getaddrinfo 无法被超时中断，是同步选型的已知边界（update_check.rs 同款）。
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 远端快照主档名（相对 WebDAV 目录；文件名固定格式纯 ASCII，无需转义）。
+/// 远端快照主档名（相对远端备份目录 sync::DEFAULT_SYNC_DIRECTORY；文件名
+/// 固定格式纯 ASCII，无需转义）。
 pub(crate) const SNAPSHOT_MAIN: &str = "laterterm-config-snapshot.toml";
 
 // ---------------------------------------------------------------------------
@@ -127,8 +130,9 @@ fn status_to_error(status: u16) -> WebDavError {
 /// WebDAV 客户端契约。生产实现 [`UreqWebDav`]；测试用内存 Mock
 /// （见 tests 模块）。
 pub(crate) trait WebDav {
-    /// 探测目录可达：PROPFIND Depth:0（207 = Multi-Status 可达），
-    /// 服务器不支持 PROPFIND（405/501）时回退 OPTIONS 探活。
+    /// 探测远端备份目录可达：PROPFIND Depth:0（2xx 可达；404 = 目录不在，
+    /// 生产实现自动建目录后复测），服务器不支持 PROPFIND（405/501）时
+    /// 回退 OPTIONS 探活。
     fn probe(&self, auth: &WebDavAuth) -> Result<(), WebDavError>;
     /// 上传/覆盖文件（2xx = 成功）。
     fn put(&self, auth: &WebDavAuth, file: &str, body: &str) -> Result<(), WebDavError>;
@@ -140,15 +144,17 @@ pub(crate) trait WebDav {
 
 /// ureq 3 生产实现（同步 API，跑在后台执行器上）。
 pub(crate) struct UreqWebDav {
-    /// 目录地址（已去尾斜杠）；文件请求 = `{base_url}/{file}`。
+    /// 服务器地址（已去尾斜杠）；文件请求 = `{base_url}/{remote_dir}/{file}`。
     base_url: String,
+    /// 远端备份目录（已归一，无首尾斜杠；相对 base_url，可多段）。
+    remote_dir: String,
     agent: ureq::Agent,
 }
 
 impl UreqWebDav {
     /// 校验地址并构造。Agent 配置与 update_check.rs 同款（rustls 内嵌根
     /// 证书 + 关状态码转错误 + 全局超时封顶）。
-    pub(crate) fn new(base_url: &str) -> Result<Self, String> {
+    pub(crate) fn new(base_url: &str, remote_dir: &str) -> Result<Self, String> {
         let mut base_url = base_url.trim().to_string();
         while base_url.ends_with('/') {
             base_url.pop();
@@ -159,32 +165,92 @@ impl UreqWebDav {
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .timeout_global(Some(TIMEOUT))
+                // PROPFIND/MOVE/MKCOL 是扩展方法，ureq-proto 的方法×版本白名单
+                // （ext.rs verify_version）默认直接本地拒绝，必须放行
+                .allow_non_standard_methods(true)
                 // 状态码由本模块自判：401 → 认证失败、404 → 首次备份特判、
                 // 其余原样透出（关掉 ureq 默认的非 2xx 转 Err）
                 .http_status_as_error(false)
                 .build(),
         );
-        Ok(Self { base_url, agent })
+        Ok(Self {
+            base_url,
+            remote_dir: normalize_sync_directory(remote_dir),
+            agent,
+        })
     }
 
-    fn url_for(&self, file: &str) -> String {
-        format!("{}/{file}", self.base_url)
+    /// 相对 base_url 的文件全路径：`{remote_dir}/{file}`（目录已归一）。
+    /// `file` 为空 = 目录本身。
+    fn file_path(&self, file: &str) -> String {
+        if self.remote_dir.is_empty() {
+            file.to_string()
+        } else if file.is_empty() {
+            self.remote_dir.clone()
+        } else {
+            format!("{}/{}", self.remote_dir, file)
+        }
     }
 
-    /// 发任意方法请求。PROPFIND/MOVE 等 ureq 无内置便捷方法，统一走
+    fn url_for(&self, path: &str) -> String {
+        format!("{}/{path}", self.base_url)
+    }
+
+    /// 建远端目录（逐段自浅入深，幂等）：MKCOL 不建父级（RFC 4918 §9.3），
+    /// PUT 到不存在的集合会 409，所以备份前必须先确保目录在。已存在按
+    /// RFC 4918 §9.3.1 返回 405，与 2xx 一并视为成功。
+    fn ensure_directory(&self, auth: &WebDavAuth) -> Result<(), WebDavError> {
+        if self.remote_dir.is_empty() {
+            return Ok(());
+        }
+        let mut cumulative = String::new();
+        for segment in self.remote_dir.split('/') {
+            if !cumulative.is_empty() {
+                cumulative.push('/');
+            }
+            cumulative.push_str(segment);
+            let response = self.send("MKCOL", &cumulative, auth, None, &[])?;
+            let status = response.status().as_u16();
+            if !(200..300).contains(&status) && status != 405 {
+                return Err(status_to_error(status));
+            }
+        }
+        Ok(())
+    }
+
+    /// PROPFIND Depth:0 探目录可达（207 是规范应答；不合规范但可达的服务器
+    /// 可能返回 200/204——与 put/get/move 同口径放行 2xx）。
+    fn probe_directory(&self, auth: &WebDavAuth) -> Result<(), WebDavError> {
+        let response = self.send(
+            "PROPFIND",
+            &self.file_path(""),
+            auth,
+            Some(""),
+            &[("Depth", "0".into())],
+        )?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(status_to_error(status))
+        }
+    }
+
+    /// 发任意方法请求。PROPFIND/MOVE/MKCOL 等 ureq 无内置便捷方法，统一走
     /// `ureq::http::Request` + `RequestExt::with_agent().run()`（re-export
-    /// 见模块头注记）；GET/PUT 同路，全客户端一条请求构造路径。
+    /// 见模块头注记）；GET/PUT 同路，全客户端一条请求构造路径。`path` 是
+    /// 相对 base_url 的全路径（文件类调用方经 [`Self::file_path`] 拼目录）。
     fn send(
         &self,
         method: &str,
-        file: &str,
+        path: &str,
         auth: &WebDavAuth,
         body: Option<&str>,
         extra_headers: &[(&str, String)],
     ) -> Result<ureq::http::Response<ureq::Body>, WebDavError> {
         let mut builder = ureq::http::Request::builder()
             .method(method)
-            .uri(self.url_for(file))
+            .uri(self.url_for(path))
             .header("Authorization", auth.authorization_header())
             // 部分服务器（nginx dav 模块等）对无 UA 请求直接拒绝
             .header(
@@ -212,17 +278,17 @@ impl UreqWebDav {
 
 impl WebDav for UreqWebDav {
     fn probe(&self, auth: &WebDavAuth) -> Result<(), WebDavError> {
-        let response = self.send("PROPFIND", "", auth, Some(""), &[("Depth", "0".into())])?;
-        let status = response.status().as_u16();
-        if (200..300).contains(&status) {
-            // 207 Multi-Status 是规范应答；不合规范但可达的服务器可能返回
-            // 200/204——与 put/get/move 同口径放行 2xx，目录可达即视为成功
-            return Ok(());
-        }
-        match status_to_error(status) {
+        match self.probe_directory(auth) {
+            Ok(()) => Ok(()),
+            // 目录不存在（首次使用）：自动建目录后复测——测试连接即自愈，
+            // 备份/合并免撞 409
+            Err(WebDavError::NotFound) => {
+                self.ensure_directory(auth)?;
+                self.probe_directory(auth)
+            }
             // 最小实现服务器可能没有 PROPFIND：回退 OPTIONS 只探连通性
-            WebDavError::Status(405) | WebDavError::Status(501) => {
-                let response = self.send("OPTIONS", "", auth, None, &[])?;
+            Err(WebDavError::Status(405)) | Err(WebDavError::Status(501)) => {
+                let response = self.send("OPTIONS", &self.file_path(""), auth, None, &[])?;
                 let status = response.status().as_u16();
                 if (200..300).contains(&status) {
                     Ok(())
@@ -230,12 +296,14 @@ impl WebDav for UreqWebDav {
                     Err(status_to_error(status))
                 }
             }
-            other => Err(other),
+            Err(other) => Err(other),
         }
     }
 
     fn put(&self, auth: &WebDavAuth, file: &str, body: &str) -> Result<(), WebDavError> {
-        let response = self.send("PUT", file, auth, Some(body), &[])?;
+        // PUT 到不存在的集合会 409，先确保备份目录在（幂等；已存在 → 405）
+        self.ensure_directory(auth)?;
+        let response = self.send("PUT", &self.file_path(file), auth, Some(body), &[])?;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             Ok(())
@@ -245,7 +313,7 @@ impl WebDav for UreqWebDav {
     }
 
     fn get(&self, auth: &WebDavAuth, file: &str) -> Result<String, WebDavError> {
-        let mut response = self.send("GET", file, auth, None, &[])?;
+        let mut response = self.send("GET", &self.file_path(file), auth, None, &[])?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(status_to_error(status));
@@ -259,10 +327,10 @@ impl WebDav for UreqWebDav {
     fn move_resource(&self, auth: &WebDavAuth, from: &str, to: &str) -> Result<(), WebDavError> {
         // Destination 必须是绝对 URL（RFC 4918 §9.9.3）
         let extra = [
-            ("Destination", self.url_for(to)),
+            ("Destination", self.url_for(&self.file_path(to))),
             ("Overwrite", "T".to_string()),
         ];
-        let response = self.send("MOVE", from, auth, None, &extra)?;
+        let response = self.send("MOVE", &self.file_path(from), auth, None, &extra)?;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             Ok(())
@@ -348,12 +416,12 @@ pub(crate) struct MergeReport {
 // ---------------------------------------------------------------------------
 
 /// 后台执行一次同步任务（跑在 background_executor 上）：密钥环读/写密码 →
-/// 构造客户端 → 执行动作。`password_input` 非空 = 先写密钥环再用；空 = 取
-/// 已存（UI「留空保持已存密码」）。返回可展示中文错误。
+/// 构造客户端 → 执行动作。`sync` 携带地址/远端目录/账号（已归一）；
+/// `password_input` 非空 = 先写密钥环再用；空 = 取已存（UI「留空保持已存
+/// 密码」）。返回可展示中文错误。
 pub(crate) fn run_task(
     kind: WebDavTaskKind,
-    url: &str,
-    username: &str,
+    sync: &WebdavSyncSettings,
     password_input: &str,
     store: Arc<dyn SecretStore>,
     settings_path: &Path,
@@ -373,10 +441,10 @@ pub(crate) fn run_task(
         password_input.to_string()
     };
     let auth = WebDavAuth {
-        username: username.to_string(),
+        username: sync.username.clone(),
         password,
     };
-    let dav = UreqWebDav::new(url)?;
+    let dav = UreqWebDav::new(&sync.url, &sync.remote_directory())?;
     match kind {
         WebDavTaskKind::Test => {
             dav.probe(&auth).map_err(|error| error.message())?;
@@ -1160,13 +1228,325 @@ mod tests {
     /// 地址校验：非 http(s) 前缀拒绝（不发请求）。
     #[test]
     fn ureq_client_rejects_non_http_base_url() {
-        assert!(UreqWebDav::new("ftp://dav.example.com").is_err());
-        assert!(UreqWebDav::new("dav.example.com/dav").is_err());
-        // 尾斜杠归一
-        let dav = UreqWebDav::new("https://dav.example.com/dav/").unwrap();
+        assert!(UreqWebDav::new("ftp://dav.example.com", "").is_err());
+        assert!(UreqWebDav::new("dav.example.com/dav", "").is_err());
+        // 尾斜杠归一 + 远端目录拼接
+        let dav = UreqWebDav::new("https://dav.example.com/dav/", "laterterm").unwrap();
         assert_eq!(
-            dav.url_for("file.toml"),
-            "https://dav.example.com/dav/file.toml"
+            dav.url_for(&dav.file_path("file.toml")),
+            "https://dav.example.com/dav/laterterm/file.toml"
+        );
+        // 目录本身探活路径（PROPFIND 目标）
+        assert_eq!(
+            dav.url_for(&dav.file_path("")),
+            "https://dav.example.com/dav/laterterm"
+        );
+    }
+
+    /// 远端目录归一：首尾斜杠等价、`..`/空回退默认目录、多段保留。
+    #[test]
+    fn ureq_client_normalizes_remote_directory() {
+        let dav = UreqWebDav::new("https://dav.example.com", "/laterterm/").unwrap();
+        assert_eq!(dav.remote_dir, "laterterm");
+        let dav = UreqWebDav::new("https://dav.example.com", "../evil").unwrap();
+        assert_eq!(
+            dav.remote_dir,
+            laterterm_config::sync::DEFAULT_SYNC_DIRECTORY
+        );
+        let dav = UreqWebDav::new("https://dav.example.com", "").unwrap();
+        assert_eq!(
+            dav.remote_dir,
+            laterterm_config::sync::DEFAULT_SYNC_DIRECTORY
+        );
+        let dav = UreqWebDav::new("https://dav.example.com", "apps/laterterm").unwrap();
+        assert_eq!(
+            dav.url_for(&dav.file_path("a.toml")),
+            "https://dav.example.com/apps/laterterm/a.toml"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 真 HTTP 端到端：本地迷你 WebDAV 服务器 × UreqWebDav
+    // -------------------------------------------------------------------------
+
+    /// 迷你服务器共享状态：已建集合（目录）与文件内容——内存 Mock 语义的
+    /// 最小网络版。
+    #[derive(Default)]
+    struct MiniDavState {
+        collections: std::collections::HashSet<String>,
+        files: std::collections::HashMap<String, String>,
+    }
+
+    /// 本地迷你 WebDAV 服务器：TcpListener 绑 127.0.0.1 随机端口 + 后台线程，
+    /// 每连接读一个请求、按最小语义应答后即关（应答带 `Connection: close`，
+    /// ureq 不会复用连接）。内存 Mock 够不到 ureq 的真实发送路径——当初
+    /// PROPFIND 被 ureq-proto 方法×版本白名单在本地拒绝的 bug 正出在那层；
+    /// 这里把扩展方法放行、目录前缀拼接、404→MKCOL 自愈整条链真打一遍。
+    struct MiniDavServer {
+        base_url: String,
+        state: Arc<Mutex<MiniDavState>>,
+        /// 请求日志（`METHOD path`），供断言「请求真的上了网络」。
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// 单个已解析请求：（方法, 路径, 头表（name 已小写）, 体字节）。
+    type MiniDavRequest = (String, String, Vec<(String, String)>, Vec<u8>);
+
+    /// 读一个 HTTP 请求：头按 `\r\n\r\n` 截断，体按 Content-Length 补读
+    /// （头体可能同片到达，也可能分片）。
+    fn mini_dav_read_request(stream: &mut std::net::TcpStream) -> Option<MiniDavRequest> {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = headers.split("\r\n");
+        let mut parts = lines.next()?.split(' ');
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut header_list = Vec::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
+            }
+            header_list.push((name, value));
+        }
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_length);
+        Some((method, path, header_list, body))
+    }
+
+    /// 按最小 WebDAV 语义应答一个请求：PROPFIND/MKCOL/PUT/GET/MOVE 的
+    /// 状态码对齐 RFC 4918（集合已存在 MKCOL → 405、缺失 → 404）。
+    fn mini_dav_serve_one(
+        stream: &mut std::net::TcpStream,
+        state: &Mutex<MiniDavState>,
+        log: &Mutex<Vec<String>>,
+    ) {
+        use std::io::Write as _;
+        let Some((method, path, headers, body)) = mini_dav_read_request(stream) else {
+            return;
+        };
+        log.lock().unwrap().push(format!("{method} {path}"));
+        // 请求路径剥开头斜杠即集合/文件键，与客户端 file_path 拼接口径一致
+        let key = path.trim_start_matches('/');
+        let (reason, payload): (&str, String) = match method.as_str() {
+            "PROPFIND" => {
+                if state.lock().unwrap().collections.contains(key) {
+                    ("207 Multi-Status", String::new())
+                } else {
+                    ("404 Not Found", String::new())
+                }
+            }
+            "MKCOL" => {
+                let mut state = state.lock().unwrap();
+                if state.collections.contains(key) || state.files.contains_key(key) {
+                    // RFC 4918 §9.3.1：集合已存在
+                    ("405 Method Not Allowed", String::new())
+                } else {
+                    state.collections.insert(key.to_string());
+                    ("201 Created", String::new())
+                }
+            }
+            "PUT" => {
+                state
+                    .lock()
+                    .unwrap()
+                    .files
+                    .insert(key.to_string(), String::from_utf8_lossy(&body).into_owned());
+                ("201 Created", String::new())
+            }
+            "GET" => match state.lock().unwrap().files.get(key).cloned() {
+                Some(content) => ("200 OK", content),
+                None => ("404 Not Found", String::new()),
+            },
+            "MOVE" => {
+                // Destination 是绝对 URL（RFC 4918 §9.9.3）：取其 path 段为键
+                let dest = headers
+                    .iter()
+                    .find(|(name, _)| name == "destination")
+                    .map(|(_, value)| value.as_str())
+                    .unwrap_or("");
+                let dest_key = dest
+                    .split("://")
+                    .nth(1)
+                    .and_then(|rest| rest.split_once('/'))
+                    .map(|(_, dest_path)| dest_path)
+                    .unwrap_or("");
+                let mut state = state.lock().unwrap();
+                match state.files.remove(key) {
+                    Some(content) => {
+                        state.files.insert(dest_key.to_string(), content);
+                        ("201 Created", String::new())
+                    }
+                    None => ("404 Not Found", String::new()),
+                }
+            }
+            _ => ("405 Method Not Allowed", String::new()),
+        };
+        let response = format!(
+            "HTTP/1.1 {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    impl MiniDavServer {
+        /// 起服务器（绑不上本地端口即 panic——测试环境没有理由继续）。
+        fn spawn() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let state = Arc::new(Mutex::new(MiniDavState::default()));
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let server_state = Arc::clone(&state);
+            let server_log = Arc::clone(&log);
+            std::thread::spawn(move || {
+                // listener 随测试结束被 drop，incoming() 报错后线程退出
+                for mut stream in listener.incoming().flatten() {
+                    mini_dav_serve_one(&mut stream, &server_state, &server_log);
+                }
+            });
+            Self {
+                base_url: format!("http://127.0.0.1:{port}"),
+                state,
+                log,
+            }
+        }
+    }
+
+    /// 真 HTTP 端到端（首次备份）：probe 自愈建目录 + 上传三步序全走真
+    /// 网络，请求序列与文件落位逐条核对。
+    #[test]
+    fn ureq_end_to_end_probe_self_heal_and_first_backup() {
+        let server = MiniDavServer::spawn();
+        let dav = UreqWebDav::new(&server.base_url, "laterterm").unwrap();
+        let auth = AUTH();
+
+        // probe：目录不在 → 404 → MKCOL 建目录 → 复测可达
+        dav.probe(&auth).unwrap();
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .collections
+                .contains("laterterm")
+        );
+        assert_eq!(
+            *server.log.lock().unwrap(),
+            vec![
+                "PROPFIND /laterterm".to_string(),
+                "MKCOL /laterterm".to_string(),
+                "PROPFIND /laterterm".to_string(),
+            ]
+        );
+
+        // 首次备份：PUT 临时档 → 主档 404 静默跳过 → 临时档转正
+        let archive = backup_to_remote(&dav, &auth, "第一版", "20231114T221320Z").unwrap();
+        assert_eq!(archive, None, "首次备份无保留档");
+        {
+            let state = server.state.lock().unwrap();
+            assert!(state.collections.contains("laterterm"));
+            // 服务器按全路径存档：主档必须落在目录前缀下，而非裸档名
+            assert_eq!(
+                state
+                    .files
+                    .get(&format!("laterterm/{SNAPSHOT_MAIN}"))
+                    .map(String::as_str),
+                Some("第一版")
+            );
+        }
+        assert_eq!(
+            *server.log.lock().unwrap(),
+            vec![
+                "PROPFIND /laterterm".to_string(),
+                "MKCOL /laterterm".to_string(),
+                "PROPFIND /laterterm".to_string(),
+                // put 内 ensure_directory：目录已在，405 视为成功
+                "MKCOL /laterterm".to_string(),
+                format!("PUT /laterterm/{SNAPSHOT_MAIN}.tmp-20231114T221320Z"),
+                // 主档不存在 → 404 → 首次备份静默跳过
+                format!("MOVE /laterterm/{SNAPSHOT_MAIN}"),
+                format!("MOVE /laterterm/{SNAPSHOT_MAIN}.tmp-20231114T221320Z"),
+            ]
+        );
+
+        // 第二次备份：主档在 → 先挪保留档（真 MOVE 落盘）再转正
+        let archive = backup_to_remote(&dav, &auth, "第二版", "20231114T221321Z").unwrap();
+        assert_eq!(
+            archive.as_deref(),
+            Some("laterterm-config-snapshot-20231114T221321Z.toml")
+        );
+        let files = server.state.lock().unwrap().files.clone();
+        assert_eq!(
+            files
+                .get(&format!("laterterm/{SNAPSHOT_MAIN}"))
+                .map(String::as_str),
+            Some("第二版")
+        );
+        assert_eq!(
+            files
+                .get("laterterm/laterterm-config-snapshot-20231114T221321Z.toml")
+                .map(String::as_str),
+            Some("第一版"),
+            "保留档存上一版内容"
+        );
+    }
+
+    /// 真 HTTP 端到端（多段目录）：MKCOL 自浅入深逐段建；GET 往返与
+    /// 404 → NotFound 映射同路验证（首次合并走的就是这条 404 路径）。
+    #[test]
+    fn ureq_end_to_end_multi_segment_directory_and_get_roundtrip() {
+        let server = MiniDavServer::spawn();
+        let dav = UreqWebDav::new(&server.base_url, "apps/laterterm").unwrap();
+        let auth = AUTH();
+
+        dav.probe(&auth).unwrap();
+        {
+            let state = server.state.lock().unwrap();
+            assert!(state.collections.contains("apps"));
+            assert!(state.collections.contains("apps/laterterm"));
+        }
+
+        // 未上传即读取 → 404 归一 NotFound
+        assert!(matches!(
+            dav.get(&auth, "missing.toml"),
+            Err(WebDavError::NotFound)
+        ));
+
+        // 上传 + 读回：两层目录前缀拼接真实生效
+        dav.put(&auth, "check.toml", "往返内容").unwrap();
+        assert_eq!(dav.get(&auth, "check.toml").unwrap(), "往返内容");
+        assert!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .contains_key("apps/laterterm/check.toml")
         );
     }
 }
