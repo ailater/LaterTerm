@@ -24,6 +24,9 @@ laterterm-core.workspace = true
 laterterm-local.workspace = true
 laterterm-secrets.workspace = true
 laterterm-ssh = { path = "../laterterm-ssh" }
+# 串口后端（docs/serial-design.md 切片 3）：连接管道只消费 TerminalSession
+# 契约、设备枚举与打开错误类别，不接触任何 serialport 类型（§7.1）。
+laterterm-serial.workspace = true
 # AI 助手协议客户端（双协议 SSE）：设置页「AI」分区的「测试连接」最小请求
 # 与后续聊天页签共用。workspace 成员（配置层同链），零新增第三方 crate。
 laterterm-ai = { path = "../laterterm-ai" }

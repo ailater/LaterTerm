@@ -1049,10 +1049,9 @@ fn settings_scrolling_body(
                     .debug_selector(|| "theme-preview-actions".into())
                     .flex()
                     .gap_1()
-                    .child(setting_button(
+                    .child(action_button(
                         ui,
                         "保存主题",
-                        true,
                         cx.listener(|this, event, window, cx| {
                             this.commit_theme_preview(event, window, cx)
                         }),
@@ -2058,10 +2057,9 @@ fn settings_update_body(
                         .child(format!("发现新版本 {tag}")),
                 )
                 .child(
-                    setting_button(
+                    action_button(
                         ui,
                         "去下载",
-                        true,
                         cx.listener(|_, _event, _window, cx| {
                             cx.stop_propagation();
                             laterterm_termview::open_url(&update_check::release_page_url());
@@ -3100,6 +3098,25 @@ pub(crate) fn setting_button(
     setting_button_keyed(ui, label.clone(), label, selected, listener)
 }
 
+/// 动作钮（Primary 语义）：与 [`setting_button`]（选择器语义）分家。
+/// 保存/连接/确认这类「点我去执行」的钮显式走 Primary 实心 accent，
+/// 不随选择器选中态（Tinted）降噪。
+pub(crate) fn action_button(
+    ui: &UiPalette,
+    label: impl Into<SharedString>,
+    listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    ui_button(
+        label.clone(),
+        label,
+        ButtonKind::Primary,
+        ui,
+        false,
+        listener,
+    )
+}
+
 /// [`setting_button`] 的带键变体：id 由调用方拼出行/组唯一键（如
 /// `format!("tunnel-{index}-delete")`，同 server-connect-{name} 做法），
 /// 行级重复 label 的按钮各自持有独立 GlobalElementId，按压态（A6 依赖
@@ -3111,8 +3128,10 @@ pub(crate) fn setting_button_keyed(
     selected: bool,
     listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    // 选中 = 选择器档（Tinted）：setting_button 只表达「当前在哪」，
+    // 实心 accent 留给动作钮（action_button），两者不再共用一档。
     let kind = if selected {
-        ButtonKind::Primary
+        ButtonKind::Tinted
     } else {
         ButtonKind::Secondary
     };

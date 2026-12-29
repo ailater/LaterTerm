@@ -1,0 +1,11 @@
+[package]
+name = "laterterm-serial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "LaterTerm 串口会话：serialport 后端的 TerminalSession 实现"
+
+[dependencies]
+laterterm-core.workspace = true
+serialport.workspace = true

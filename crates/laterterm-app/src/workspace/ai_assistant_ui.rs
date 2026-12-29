@@ -1899,7 +1899,7 @@ pub(super) fn ai_cmd_confirm_dialog(
         .when_some(confirm.error.clone(), |body, error| {
             body.child(dialog_error_line(ui, error))
         })
-        .child(dialog_footer({
+        .child(dialog_footer(ui, {
             let mut buttons = vec![ui_button(
                 "ai-cmd-exec",
                 "执行",

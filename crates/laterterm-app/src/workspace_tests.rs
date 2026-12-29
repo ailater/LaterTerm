@@ -3829,3 +3829,1009 @@ mod ai_agent_loop {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// 串口连接管道单测（docs/serial-design.md 切片 3，§7.2/§7.3/§8.1/§9.1）：
+/// 活动设备注册表登记/冲突命中/释放后可重开、macOS 键归一、打开错误三分支
+/// 判定、mock session attach 冒烟与拔线 toast。全部 mock 注入，零硬件依赖。
+mod serial_pipeline {
+    use crate::workspace::{
+        SerialOpenErrorSink, WorkspaceView, serial_device_key, serial_open_error_message,
+    };
+    use gpui::TestAppContext;
+    use laterterm_core::{
+        BackendKind, ProcessSnapshot, RunningProcess, SessionStreams, TerminalSession,
+    };
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const DEVICE: &str = "/dev/cu.usbserial-1420";
+    const TITLE: &str = "cu.usbserial-1420";
+
+    /// 串口 mock 会话（§9.1 注入口）：reader 挂 mpsc 管道——kill 时 drop
+    /// 发送端 → EOF → TerminalExited 走真实回收管线（workspace.rs 测试模块
+    /// FakeSession 同款机制）；unexpected 可编程供拔线/正常退出两分支；
+    /// backend=Serial 供 toast 分支与注册表语义命中。
+    struct SerialStubSession {
+        title: String,
+        unexpected: Arc<AtomicBool>,
+        killed: Arc<AtomicBool>,
+        feeder: Mutex<Option<std::sync::mpsc::Sender<u8>>>,
+        receiver: Mutex<Option<std::sync::mpsc::Receiver<u8>>>,
+    }
+
+    /// 阻塞 reader：recv 挂起；发送端 drop 后 recv 出错 → Ok(0)（EOF 语义）。
+    struct StubReader(std::sync::mpsc::Receiver<u8>);
+
+    impl io::Read for StubReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.recv() {
+                Ok(byte) => {
+                    buf[0] = byte;
+                    Ok(1)
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+
+    impl TerminalSession for SerialStubSession {
+        fn backend(&self) -> BackendKind {
+            BackendKind::Serial
+        }
+
+        fn title(&self) -> String {
+            self.title.clone()
+        }
+
+        fn take_streams(&self) -> io::Result<SessionStreams> {
+            let receiver = self
+                .receiver
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| io::Error::other("会话字节流已被取走"))?;
+            Ok(SessionStreams {
+                reader: Box::new(StubReader(receiver)),
+                writer: Box::new(io::sink()),
+            })
+        }
+
+        fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn kill(&self) {
+            self.killed.store(true, Ordering::Release);
+            // drop 发送端 → 读泵 EOF → TerminalExited → mark_exited 既有管线
+            self.feeder.lock().unwrap().take();
+        }
+
+        fn probe_running(&self, _snapshot: &mut Option<ProcessSnapshot>) -> Option<RunningProcess> {
+            None
+        }
+
+        fn exit_unexpected(&self) -> bool {
+            self.unexpected.load(Ordering::Acquire)
+        }
+    }
+
+    /// 构造 mock 串口会话（unexpected = 拔线/致命 I/O 注入位）。
+    fn stub_session(title: &str, unexpected: bool) -> Arc<SerialStubSession> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Arc::new(SerialStubSession {
+            title: title.to_string(),
+            unexpected: Arc::new(AtomicBool::new(unexpected)),
+            killed: Arc::new(AtomicBool::new(false)),
+            feeder: Mutex::new(Some(sender)),
+            receiver: Mutex::new(Some(receiver)),
+        })
+    }
+
+    /// 行内报错捕获槽：open_serial_connection_with 的 sink 注入，
+    /// 捕到的消息按序供断言。
+    type CapturedErrors = Arc<Mutex<Vec<String>>>;
+
+    fn recording_sink(capture: &CapturedErrors) -> SerialOpenErrorSink {
+        let capture = Arc::clone(capture);
+        Box::new(move |_view, message, cx| {
+            capture.lock().unwrap().push(message);
+            cx.notify();
+        })
+    }
+
+    /// 构造前注入默认 StartupSettings：直连构造会回退读真实
+    /// ~/.config/laterterm/settings.toml，本机残留令默认值断言机器态假红
+    /// （workspace.rs 测试模块同款口径）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 轮询等待条件成立（TerminalExited 与后台线程产物均异步到达，固定
+    /// sleep 会 flaky——workspace.rs 测试模块 wait_for 同款）。
+    fn wait_for(
+        cx: &mut TestAppContext,
+        workspace: &gpui::Entity<WorkspaceView>,
+        ready: impl Fn(&WorkspaceView) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if workspace.read_with(cx, |view, _| ready(view)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "等待工作区状态超时");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 反复驱动结果 pump 直到条件成立（open_serial_connection_with 的产物
+    /// 消费挂在 render 头部 process_serial_results，测试无渲染帧需手动泵）。
+    fn pump_until(
+        cx: &mut gpui::VisualTestContext,
+        workspace: &gpui::Entity<WorkspaceView>,
+        ready: impl Fn(&WorkspaceView) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            workspace.update_in(cx, |view, window, cx| {
+                view.process_serial_results(window, cx);
+            });
+            if workspace.read_with(cx, |view, _| ready(view)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "等待串口打开结果落地超时");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // ---- 设备键归一（§7.3：macOS tty.→cu.，纯函数任意平台可测）----
+
+    #[test]
+    fn device_key_normalizes_macos_tty_node_to_cu() {
+        // macOS 同硬件双节点归一到同一键：手填 tty.* 路径与枚举 cu.* 路径
+        // 撞同一个注册表槽，双开被拦（防绕过枚举过滤）
+        assert_eq!(
+            serial_device_key("/dev/tty.usbserial-1420"),
+            "/dev/cu.usbserial-1420"
+        );
+        assert_eq!(
+            serial_device_key("/dev/tty.usbserial-1420"),
+            serial_device_key("/dev/cu.usbserial-1420"),
+            "tty.*/cu.* 双节点必须归一到同一键"
+        );
+        // cu.*、Linux 设备族、板载 ttyS*（无点号，不受前缀规则影响）原样作键
+        assert_eq!(
+            serial_device_key("/dev/cu.usbserial-1420"),
+            "/dev/cu.usbserial-1420"
+        );
+        assert_eq!(serial_device_key("/dev/ttyUSB0"), "/dev/ttyUSB0");
+        assert_eq!(serial_device_key("/dev/ttyACM0"), "/dev/ttyACM0");
+        assert_eq!(serial_device_key("/dev/ttyS0"), "/dev/ttyS0");
+        // udev by-id 别名路径原样作键
+        assert_eq!(
+            serial_device_key("/dev/serial/by-id/usb-FTDI-ft232"),
+            "/dev/serial/by-id/usb-FTDI-ft232"
+        );
+    }
+
+    // ---- 打开错误三分支文案（§7.2，占用类不得引导拔线重插）----
+
+    #[test]
+    fn open_error_message_three_branches() {
+        // NotFound（拔出类）：引导刷新重选
+        let gone = serial_open_error_message(&io::Error::from(io::ErrorKind::NotFound));
+        assert!(gone.contains("刷新"), "拔出类应引导刷新: {gone}");
+        // 占用类（spawn 把 NoDevice 编进 ResourceBusy）：写「设备被占用」并
+        // 提示 ModemManager/占用来源，绝不引导拔线重插（§7.2）
+        let busy = serial_open_error_message(&io::Error::from(io::ErrorKind::ResourceBusy));
+        assert!(busy.contains("占用"), "占用类应写「设备被占用」: {busy}");
+        assert!(
+            busy.contains("ModemManager"),
+            "占用类应提示 ModemManager: {busy}"
+        );
+        assert!(!busy.contains("拔出"), "占用类不得引导拔线重插: {busy}");
+        // PermissionDenied：提示 dialout 组
+        let denied = serial_open_error_message(&io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(
+            denied.contains("dialout"),
+            "权限类应提示 dialout 组: {denied}"
+        );
+        // 三分支文案互不相同
+        assert_ne!(gone, busy);
+        assert_ne!(busy, denied);
+        assert_ne!(gone, denied);
+        // 兜底类别 + spawn 产物（Display 已含分支文案）不再重复缀前缀
+        let other = serial_open_error_message(&io::Error::other("打不开"));
+        assert!(
+            other.contains("串口打开失败"),
+            "兜底类保留原样提示: {other}"
+        );
+        let spawn_like = io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "{}（os error 16）",
+                laterterm_serial::SerialOpenErrorClass::DeviceBusy.hint()
+            ),
+        );
+        let shown = serial_open_error_message(&spawn_like);
+        assert_eq!(
+            shown.matches("设备被占用").count(),
+            1,
+            "spawn 产物文案不得重复缀前缀: {shown}"
+        );
+    }
+
+    // ---- mock session attach 冒烟 + 注册表登记（§7.3「spawn 成功后登记」）----
+
+    #[gpui::test]
+    fn open_success_registers_registry_and_attaches_new_tab(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let session = stub_session(TITLE, false);
+        workspace.update_in(cx, |view, window, cx| {
+            let (panes, tabs) = view.test_pane_tab_counts();
+            view.test_push_serial_result(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Ok(session),
+                Box::new(|_, _, _| {}),
+            );
+            view.process_serial_results(window, cx);
+            // attach 成功落新标签 + 注册表登记。首窗格占 PaneId(1)（构造器
+            // 内联本地终端），首个串口窗格 = 2
+            assert_eq!(
+                view.test_pane_tab_counts(),
+                (panes + 1, tabs + 1),
+                "串口会话应经 attach_pane 落成新窗格新标签"
+            );
+            assert_eq!(
+                view.test_serial_registry(),
+                vec![(serial_device_key(DEVICE), 2)],
+                "注册表应登记设备键 → 新窗格号"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    // ---- 注册表冲突命中：不发起 open，行内报「设备已在窗格 N 打开」----
+
+    #[gpui::test]
+    fn registry_conflict_reports_inline_without_opening(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let session = stub_session(TITLE, false);
+        let errors: CapturedErrors = Arc::new(Mutex::new(Vec::new()));
+        let factory_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&factory_ran);
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_push_serial_result(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Ok(session),
+                Box::new(|_, _, _| {}),
+            );
+            view.process_serial_results(window, cx);
+            let (panes, tabs) = view.test_pane_tab_counts();
+            let registered = view.test_serial_registry();
+            let pane_no = registered[0].1;
+            let factory = move || {
+                ran.store(true, Ordering::Release);
+                Err(io::Error::other("注册表命中不得调用工厂"))
+                    as io::Result<Arc<dyn TerminalSession>>
+            };
+            view.open_serial_connection_with(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Duration::from_secs(5),
+                recording_sink(&errors),
+                factory,
+                cx,
+            );
+            // 命中 → 行内报错带窗格号；不新建窗格/标签、注册表不扩
+            assert_eq!(
+                errors.lock().unwrap().as_slice(),
+                vec![format!("设备已在窗格 {pane_no} 打开")],
+                "冲突命中应行内报「设备已在窗格 N 打开」"
+            );
+            assert_eq!(
+                view.test_pane_tab_counts(),
+                (panes, tabs),
+                "命中不得新建窗格/标签"
+            );
+            assert_eq!(view.test_serial_registry().len(), 1, "命中不得重复登记");
+        });
+        cx.run_until_parked();
+        assert!(
+            !factory_ran.load(Ordering::Acquire),
+            "命中后不得发起 open（工厂不得被调用）"
+        );
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    // ---- spawn 失败：行内报错回调，不落窗格、不登记、不弹 toast ----
+
+    #[gpui::test]
+    fn spawn_failure_reports_inline_without_pane_or_toast(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let errors: CapturedErrors = Arc::new(Mutex::new(Vec::new()));
+        workspace.update_in(cx, |view, window, cx| {
+            let (panes, tabs) = view.test_pane_tab_counts();
+            view.test_push_serial_result(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                // mock 注入裸 io::Error（无内嵌分支文案来源）：文案按
+                // ErrorKind 三分支判定兜出（NotFound → 拔出提示）
+                Err(io::Error::from(io::ErrorKind::NotFound)),
+                recording_sink(&errors),
+            );
+            view.process_serial_results(window, cx);
+            assert_eq!(
+                view.test_pane_tab_counts(),
+                (panes, tabs),
+                "失败不得新建窗格/标签"
+            );
+            assert!(view.test_serial_registry().is_empty(), "失败不得登记注册表");
+            let got = errors.lock().unwrap();
+            assert_eq!(got.len(), 1, "失败应走行内报错回调");
+            assert!(
+                got[0].contains("刷新"),
+                "NotFound 应回拔出分支文案: {}",
+                got[0]
+            );
+            assert!(
+                view.test_notice_toast_text().is_none(),
+                "失败走弹窗行内报错，不弹 toast"
+            );
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    /// 生产入口全链冒烟（真实 `SerialSession::spawn`，零硬件依赖）：不存在的
+    /// 设备路径 → open(2) ENOENT 是平台通用语义 → 后台线程 spawn 失败 →
+    /// flume 回传 → pump 消费 → 行内报错落拔出分支文案，不落窗格不登记。
+    #[gpui::test]
+    fn production_entry_reports_open_failure_inline(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let errors: CapturedErrors = Arc::new(Mutex::new(Vec::new()));
+        workspace.update(cx, |view, cx| {
+            let (panes, tabs) = view.test_pane_tab_counts();
+            view.open_serial_connection(
+                laterterm_serial::SerialOptions {
+                    device: "/dev/laterterm-no-such-serial-device".into(),
+                    baud_rate: laterterm_serial::DEFAULT_BAUD_RATE,
+                    data_bits: laterterm_serial::DataBits::Eight,
+                    parity: laterterm_serial::Parity::None,
+                    stop_bits: laterterm_serial::StopBits::One,
+                    flow_control: laterterm_serial::FlowControl::None,
+                    open_timeout_secs: 3,
+                },
+                recording_sink(&errors),
+                cx,
+            );
+            assert_eq!(
+                view.test_pane_tab_counts(),
+                (panes, tabs),
+                "发起期不落窗格（spawn 在后台线程）"
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            workspace.update_in(cx, |view, window, cx| {
+                view.process_serial_results(window, cx);
+            });
+            if !errors.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "生产入口失败结果未回传");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let got = errors.lock().unwrap();
+        assert_eq!(got.len(), 1, "失败应恰好一次行内报错");
+        assert!(
+            got[0].contains("刷新") && got[0].contains("拔出"),
+            "ENOENT 应回拔出分支文案（含原始描述）: {}",
+            got[0]
+        );
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_serial_registry().is_empty(), "失败不得登记注册表");
+            view.test_close_sessions();
+        });
+    }
+
+    // ---- 释放挂 TerminalExited 回收管线，释放后同设备可重开（§7.3）----
+
+    #[gpui::test]
+    fn registry_released_on_exit_and_device_reopenable(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let errors: CapturedErrors = Arc::new(Mutex::new(Vec::new()));
+        let session = stub_session(TITLE, false);
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_push_serial_result(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Ok(session),
+                Box::new(|_, _, _| {}),
+            );
+            view.process_serial_results(window, cx);
+        });
+        assert_eq!(
+            workspace
+                .read_with(cx, |view, _| view.test_serial_registry())
+                .len(),
+            1,
+            "登记应生效"
+        );
+        // 关闭会话（kill → EOF → TerminalExited → mark_exited 释放注册表）
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        wait_for(cx, &workspace, |view| {
+            view.test_serial_registry().is_empty()
+        });
+        // 释放后可重开：走真实 open_serial_connection_with 管线（后台线程
+        // 工厂 + flume 回传 + 待处理队列 + render 头部 pump）
+        let reopened = stub_session(TITLE, false);
+        workspace.update(cx, |view, cx| {
+            view.open_serial_connection_with(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Duration::from_secs(5),
+                recording_sink(&errors),
+                move || Ok(reopened as Arc<dyn TerminalSession>),
+                cx,
+            );
+        });
+        pump_until(cx, &workspace, |view| {
+            view.test_serial_registry().len() == 1
+        });
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "重开不应有行内报错: {:?}",
+            errors.lock().unwrap()
+        );
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    // ---- 拔线 toast：exit_unexpected 消费（复用 SSH「连接断开」形态）----
+
+    #[gpui::test]
+    fn unplug_shows_disconnect_toast_and_releases_registry(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let session = stub_session(TITLE, true); // unexpected = 拔线/EIO 注入
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_push_serial_result(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Ok(session),
+                Box::new(|_, _, _| {}),
+            );
+            view.process_serial_results(window, cx);
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        // 注册表随 TerminalExited 释放（exit_unexpected 经装饰器链转发可达）
+        wait_for(cx, &workspace, |view| {
+            view.test_serial_registry().is_empty()
+        });
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(
+                view.test_notice_toast_text().as_deref(),
+                Some(format!("串口「{TITLE}」连接断开（已退出）").as_str()),
+                "拔线应复用 SSH 退出管线「连接断开」toast 形态"
+            );
+        });
+    }
+
+    /// 用户主动关闭（unexpected=false）：不弹断开 toast，注册表照常释放。
+    #[gpui::test]
+    fn graceful_close_shows_no_disconnect_toast(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let session = stub_session(TITLE, false);
+        workspace.update_in(cx, |view, window, cx| {
+            view.test_push_serial_result(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Ok(session),
+                Box::new(|_, _, _| {}),
+            );
+            view.process_serial_results(window, cx);
+        });
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+        wait_for(cx, &workspace, |view| {
+            view.test_serial_registry().is_empty()
+        });
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_notice_toast_text().is_none(),
+                "用户关闭不得弹「连接断开」toast"
+            );
+        });
+    }
+
+    // ---- open_timeout 预算（评审修复）：工厂挂死（模拟 macOS 手填
+    // /dev/tty.* 无载波时 open(2) 永久挂起）→ 预算到点行内报「连接超时」
+    // 而非永远沉默；在途位随超时释放，同键可立即重试 ----
+
+    #[gpui::test]
+    fn open_timeout_budget_reports_inline_and_releases_slot(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let errors: CapturedErrors = Arc::new(Mutex::new(Vec::new()));
+        // 工厂挂在 recv 上模拟 open(2) 挂死；gate_tx 由测试持有，断言后
+        // drop 让线程退场（真实世界挂死线程同样不可取消，随进程回收）
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        workspace.update(cx, |view, cx| {
+            view.open_serial_connection_with(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Duration::from_millis(50),
+                recording_sink(&errors),
+                move || {
+                    let _ = gate_rx.recv();
+                    Err(io::Error::other("预算超时后工厂才返回"))
+                        as io::Result<Arc<dyn TerminalSession>>
+                },
+                cx,
+            );
+            assert_eq!(
+                view.test_serial_connecting(),
+                vec![serial_device_key(DEVICE)],
+                "发起即登记在途位"
+            );
+        });
+        let errors_for_ready = Arc::clone(&errors);
+        pump_until(cx, &workspace, move |_| {
+            !errors_for_ready.lock().unwrap().is_empty()
+        });
+        {
+            let got = errors.lock().unwrap();
+            assert_eq!(got.len(), 1, "预算到点应恰好一次行内报错");
+            assert!(
+                got[0].contains("连接超时") && got[0].contains("open_timeout_secs"),
+                "超时文案应指明预算出处: {}",
+                got[0]
+            );
+        }
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_serial_registry().is_empty(),
+                "超时收场不得登记注册表"
+            );
+            assert!(
+                view.test_serial_connecting().is_empty(),
+                "预算超时应释放在途位"
+            );
+        });
+        // 释放在途位后同键可立即重试：快速工厂成功落标签 + 注册表登记
+        let reopened = stub_session(TITLE, false);
+        workspace.update(cx, |view, cx| {
+            view.open_serial_connection_with(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Duration::from_secs(5),
+                recording_sink(&errors),
+                move || Ok(reopened as Arc<dyn TerminalSession>),
+                cx,
+            );
+        });
+        pump_until(cx, &workspace, |view| {
+            view.test_serial_registry().len() == 1
+        });
+        assert_eq!(
+            errors.lock().unwrap().len(),
+            1,
+            "重试成功不应新增行内报错: {:?}",
+            errors.lock().unwrap()
+        );
+        // 放行挂死工厂：预算超时后线程才返回，迟到产物走通道断开口径收场
+        drop(gate_tx);
+        workspace.read_with(cx, |view, _| view.test_close_sessions());
+    }
+
+    // ---- 连接中同键去重（评审修复）：在途期间连点「连接」不叠工厂线程
+    // （挂死在 open(2) 的线程不可取消，连点只会叠线程），行内报「正在连
+    // 接」；首次结果落地释放在途位后可重开 ----
+
+    #[gpui::test]
+    fn duplicate_connect_while_in_flight_is_rejected(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let errors: CapturedErrors = Arc::new(Mutex::new(Vec::new()));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        // 两次工厂各自的可编程标志（克隆进工厂闭包跨线程置位，断言读外层）
+        let first_ran = Arc::new(AtomicBool::new(false));
+        let second_ran = Arc::new(AtomicBool::new(false));
+        workspace.update(cx, |view, cx| {
+            // 首次发起：工厂挂起（在途，60s 预算内不会超时）
+            let first_ran_in_factory = Arc::clone(&first_ran);
+            view.open_serial_connection_with(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Duration::from_secs(60),
+                recording_sink(&errors),
+                move || {
+                    first_ran_in_factory.store(true, Ordering::Release);
+                    let _ = gate_rx.recv();
+                    Ok(stub_session(TITLE, false) as Arc<dyn TerminalSession>)
+                },
+                cx,
+            );
+            // 同键连点：在途命中 → 立即行内报「正在连接」，不起新工厂线程
+            let second_ran_in_factory = Arc::clone(&second_ran);
+            view.open_serial_connection_with(
+                serial_device_key(DEVICE),
+                TITLE.into(),
+                Duration::from_secs(60),
+                recording_sink(&errors),
+                move || {
+                    second_ran_in_factory.store(true, Ordering::Release);
+                    Ok(stub_session(TITLE, false) as Arc<dyn TerminalSession>)
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            errors.lock().unwrap().as_slice(),
+            vec![format!("「{TITLE}」正在连接中，请稍候")],
+            "在途连点应行内报「正在连接」"
+        );
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(
+                view.test_serial_connecting().len(),
+                1,
+                "在途命中不得重复登记"
+            );
+        });
+        // 放行首次工厂：结果落地 → attach + 注册表登记，在途位释放
+        drop(gate_tx);
+        pump_until(cx, &workspace, |view| {
+            view.test_serial_registry().len() == 1
+        });
+        assert!(first_ran.load(Ordering::Acquire), "首次工厂应已执行并落地");
+        assert!(
+            !second_ran.load(Ordering::Acquire),
+            "在途命中不得再跑工厂（连点不得叠线程）"
+        );
+        workspace.read_with(cx, |view, _| {
+            assert!(
+                view.test_serial_connecting().is_empty(),
+                "结果落地应释放在途位"
+            );
+            view.test_close_sessions();
+        });
+    }
+}
+
+/// 串口连接弹窗单测（docs/serial-design.md 切片 4，§8.1/§9.1）：
+/// 表单参数校验（纯函数 `resolve_serial_form`）、保存归一化（含同名
+/// upsert 覆盖与落盘往返）、常用删除两段式确认。全部不触真实设备
+/// ——校验失败不发起连接，保存/删除只走 settings 落盘（测试注入
+/// settings_save_path，防写真实配置；gate 有 XDG 隔离兜底）。
+mod serial_dialog {
+    use crate::workspace::{SerialParamSelection, WorkspaceView, resolve_serial_form};
+    use gpui::TestAppContext;
+    use laterterm_config::{
+        SerialConnection, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
+    };
+    use std::path::PathBuf;
+
+    /// 临时目录（进程号隔离；断言完成后整体清理）。
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "laterterm-workspace-serial-dialog-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 测试前置：注入默认 StartupSettings（防读真实 ~/.config 残留令断言
+    /// 机器态假红，serial_pipeline 模块同款口径）。
+    fn inject_default_startup_settings(cx: &mut TestAppContext) {
+        cx.set_global(crate::StartupSettings(laterterm_config::Settings::default()));
+    }
+
+    /// 合法表单基线（各用例在其上覆写单字段）。
+    fn form_args() -> (&'static str, Option<&'static str>, &'static str) {
+        ("/dev/ttyUSB0", None, "115200")
+    }
+
+    // ---- 参数校验（resolve_serial_form 纯函数，GPUI 无关）----
+
+    #[test]
+    fn form_rejects_missing_device() {
+        let (_, manual, baud) = form_args();
+        let error = resolve_serial_form("", manual, baud, SerialParamSelection::default(), 3)
+            .expect_err("未选设备且无手填应报错");
+        assert!(error.contains("请选择设备"), "got {error}");
+    }
+
+    #[test]
+    fn form_rejects_relative_or_dirty_manual_path() {
+        // 相对路径（§7.1 手填三条款之一）
+        let (_, _, baud) = form_args();
+        let error = resolve_serial_form(
+            "",
+            Some("ttyUSB0"),
+            baud,
+            SerialParamSelection::default(),
+            3,
+        )
+        .expect_err("相对路径应报错");
+        assert!(error.contains("绝对路径"), "got {error}");
+        // 控制字符
+        let error = resolve_serial_form(
+            "",
+            Some("/dev/tty\nUSB0"),
+            baud,
+            SerialParamSelection::default(),
+            3,
+        )
+        .expect_err("控制字符应报错");
+        assert!(error.contains("控制字符"), "got {error}");
+    }
+
+    #[test]
+    fn form_manual_path_wins_over_dropdown_selection() {
+        let (_, _, baud) = form_args();
+        let options = resolve_serial_form(
+            "/dev/ttyUSB0",
+            Some("  /dev/ttyACM1  "),
+            baud,
+            SerialParamSelection::default(),
+            3,
+        )
+        .expect("手填 + 选中并存时手填优先");
+        assert_eq!(options.device, "/dev/ttyACM1", "手填应优先且 trim");
+    }
+
+    #[test]
+    fn form_rejects_bad_baud_but_keeps_nonstandard() {
+        let (selected, manual, _) = form_args();
+        let error =
+            resolve_serial_form(selected, manual, "abc", SerialParamSelection::default(), 3)
+                .expect_err("非数字波特率应报错");
+        assert!(error.contains("波特率无效"), "got {error}");
+        let error = resolve_serial_form(selected, manual, "0", SerialParamSelection::default(), 3)
+            .expect_err("0 波特率应报错");
+        assert!(error.contains("大于 0"), "got {error}");
+        // 非标值放行（§6.1 不做白名单硬卡，250000 是真实需求）
+        let options = resolve_serial_form(
+            selected,
+            manual,
+            "250000",
+            SerialParamSelection::default(),
+            3,
+        )
+        .expect("非标波特率应放行");
+        assert_eq!(options.baud_rate, 250_000);
+        // 前后空白 trim 后可解析
+        let options = resolve_serial_form(
+            selected,
+            manual,
+            " 9600 ",
+            SerialParamSelection::default(),
+            3,
+        )
+        .expect("带空白的波特率应 trim 后解析");
+        assert_eq!(options.baud_rate, 9_600);
+    }
+
+    #[test]
+    fn form_maps_params_and_carries_open_timeout() {
+        let (_, _, baud) = form_args();
+        let options = resolve_serial_form(
+            "",
+            Some("/dev/ttyUSB0"),
+            baud,
+            SerialParamSelection {
+                data_bits: SerialDataBits::Seven,
+                parity: SerialParity::Even,
+                stop_bits: SerialStopBits::Two,
+                flow_control: SerialFlowControl::Hardware,
+            },
+            7,
+        )
+        .expect("合法表单应解析成功");
+        assert_eq!(options.device, "/dev/ttyUSB0");
+        assert_eq!(options.baud_rate, 115_200);
+        assert!(matches!(
+            options.data_bits,
+            laterterm_serial::DataBits::Seven
+        ));
+        assert!(matches!(options.parity, laterterm_serial::Parity::Even));
+        assert!(matches!(options.stop_bits, laterterm_serial::StopBits::Two));
+        assert!(matches!(
+            options.flow_control,
+            laterterm_serial::FlowControl::Hardware
+        ));
+        assert_eq!(options.open_timeout_secs, 7);
+        // config 的 Unknown 兜底变体不得外泄给 serial crate：映射回默认
+        let options = resolve_serial_form(
+            "",
+            Some("/dev/ttyUSB0"),
+            baud,
+            SerialParamSelection {
+                data_bits: SerialDataBits::Unknown,
+                parity: SerialParity::Unknown,
+                stop_bits: SerialStopBits::Unknown,
+                flow_control: SerialFlowControl::Unknown,
+            },
+            3,
+        )
+        .expect("Unknown 变体应归位默认");
+        assert!(matches!(
+            options.data_bits,
+            laterterm_serial::DataBits::Eight
+        ));
+        assert!(matches!(options.parity, laterterm_serial::Parity::None));
+        assert!(matches!(options.stop_bits, laterterm_serial::StopBits::One));
+        assert!(matches!(
+            options.flow_control,
+            laterterm_serial::FlowControl::None
+        ));
+    }
+
+    // ---- 保存归一化（upsert 覆盖 + 落盘往返）----
+
+    fn connection(name: &str, device: &str, baud: u32) -> SerialConnection {
+        SerialConnection {
+            name: name.into(),
+            device: device.into(),
+            baud_rate: baud,
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn save_normalizes_and_upserts_same_name(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("upsert");
+        workspace.update(cx, |view, _cx| {
+            view.test_set_settings_save_path(dir.join("settings.toml"));
+        });
+        workspace.update(cx, |view, _cx| {
+            // 名称/设备路径 trim 归一化（config upsert_serial_connection 收敛）
+            view.save_serial_connection(connection("  开发板  ", "  /dev/ttyUSB0 ", 115_200))
+                .expect("首次保存应成功");
+            assert_eq!(view.test_settings().serial.connections.len(), 1);
+            assert_eq!(view.test_settings().serial.connections[0].name, "开发板");
+            assert_eq!(
+                view.test_settings().serial.connections[0].device,
+                "/dev/ttyUSB0"
+            );
+        });
+        cx.run_until_parked();
+        // 同名再存 = 原位覆盖（§6.1 upsert），条目数不增
+        workspace.update(cx, |view, _cx| {
+            view.save_serial_connection(connection("开发板", "/dev/ttyUSB0", 9_600))
+                .expect("同名覆盖应成功");
+            let connections = &view.test_settings().serial.connections;
+            assert_eq!(connections.len(), 1, "同名 upsert 不得追加条目");
+            assert_eq!(connections[0].baud_rate, 9_600, "同名覆盖应更新参数");
+        });
+        // 异名追加
+        workspace.update(cx, |view, _cx| {
+            view.save_serial_connection(connection("备用", "/dev/ttyACM0", 115_200))
+                .expect("异名保存应成功");
+            assert_eq!(view.test_settings().serial.connections.len(), 2);
+        });
+        cx.run_until_parked();
+        // 落盘往返：文件恰有两个 [[serial.connections]] 且参数为覆盖后的值
+        let saved = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert_eq!(
+            saved.matches("[[serial.connections]]").count(),
+            2,
+            "同名覆盖后落盘不得残留旧条目: {saved}"
+        );
+        assert!(saved.contains("name = \"开发板\""), "{saved}");
+        assert!(saved.contains("baud_rate = 9600"), "{saved}");
+    }
+
+    #[gpui::test]
+    fn save_rejects_empty_name_without_mutating_settings(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("empty-name");
+        workspace.update(cx, |view, _cx| {
+            view.test_set_settings_save_path(dir.join("settings.toml"));
+            view.save_serial_connection(connection("开发板", "/dev/ttyUSB0", 115_200))
+                .expect("首存应成功");
+        });
+        workspace.update(cx, |view, _cx| {
+            // 纯空白名 trim 后为空 → 拒绝（name 是唯一键，无键不可寻址）
+            let error = view
+                .save_serial_connection(connection("   ", "/dev/ttyUSB0", 9_600))
+                .expect_err("空名应拒绝");
+            assert!(error.contains("名称不能为空"), "got {error}");
+            let error = view
+                .save_serial_connection(connection("x", "   ", 9_600))
+                .expect_err("空设备路径应拒绝");
+            assert!(error.contains("设备路径不能为空"), "got {error}");
+            // 拒绝路径不得改动既有条目
+            let connections = &view.test_settings().serial.connections;
+            assert_eq!(connections.len(), 1);
+            assert_eq!(connections[0].baud_rate, 115_200);
+        });
+    }
+
+    // ---- 常用删除两段式确认（delete_command 口径）----
+
+    #[gpui::test]
+    fn delete_favorite_requires_two_stage_confirm(cx: &mut TestAppContext) {
+        inject_default_startup_settings(cx);
+        let (workspace, cx) = cx.add_window_view(WorkspaceView::new);
+        let dir = temp_dir("delete");
+        workspace.update(cx, |view, _cx| {
+            view.test_set_settings_save_path(dir.join("settings.toml"));
+            view.save_serial_connection(connection("开发板", "/dev/ttyUSB0", 115_200))
+                .expect("首存应成功");
+            view.save_serial_connection(connection("备用", "/dev/ttyACM0", 9_600))
+                .expect("次存应成功");
+        });
+        // 打开弹窗（删除确认态挂在弹窗上；枚举结果不参与断言）
+        workspace.update_in(cx, |view, window, cx| {
+            view.open_serial_dialog(window, cx);
+            assert!(view.test_serial_dialog_open());
+        });
+        // 首击：只置确认名，不删除
+        workspace.update(cx, |view, cx| {
+            view.delete_serial_connection("开发板", cx);
+        });
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(
+                view.test_serial_delete_confirm().as_deref(),
+                Some("开发板"),
+                "首击应置二次确认名"
+            );
+            assert_eq!(
+                view.test_settings().serial.connections.len(),
+                2,
+                "首击不得删除"
+            );
+        });
+        // 再击同名：执行删除并清确认态
+        workspace.update(cx, |view, cx| {
+            view.delete_serial_connection("开发板", cx);
+        });
+        workspace.read_with(cx, |view, _| {
+            assert!(view.test_serial_delete_confirm().is_none());
+            assert!(
+                view.test_serial_dialog_error().is_none(),
+                "删除成功不得残留行内报错"
+            );
+            let names: Vec<_> = view
+                .test_settings()
+                .serial
+                .connections
+                .iter()
+                .map(|connection| connection.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["备用"], "再击应删除目标条目");
+        });
+        cx.run_until_parked();
+        // 落盘同步：文件只剩一条
+        let saved = std::fs::read_to_string(dir.join("settings.toml")).unwrap();
+        assert_eq!(
+            saved.matches("[[serial.connections]]").count(),
+            1,
+            "删除后落盘不得残留: {saved}"
+        );
+        // 首击他名：确认态转移（delete_command 同款重臂语义），原条目不动
+        workspace.update(cx, |view, cx| {
+            view.delete_serial_connection("不存在", cx);
+        });
+        workspace.read_with(cx, |view, _| {
+            assert_eq!(view.test_serial_delete_confirm().as_deref(), Some("不存在"));
+            assert_eq!(view.test_settings().serial.connections.len(), 1);
+        });
+    }
+}

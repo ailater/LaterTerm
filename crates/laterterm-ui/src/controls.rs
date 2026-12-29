@@ -22,8 +22,9 @@ use gpui::{
 use crate::palette::{UiPalette, tint_hsla};
 use crate::tokens::{H_CTRL, H_MENU, TEXT_BODY_SM, icon_size_for};
 
-/// 按钮语义（全应用统一）：主操作 / 次操作。
-/// 主操作 = accent 实心 + 反色文字；次操作 = 中性描边 + 主文字。
+/// 按钮语义（全应用统一）：主操作 / 次操作 / 选择器选中。
+/// 主操作 = accent 实心 + 反色文字；次操作 = 中性描边 + 主文字；
+/// 选择器选中 = accent 淡底描边（状态，不是号召，不与主钮抢权重）。
 /// 图标类按钮一律走 [`icon_button`]（SVG 线性图标），勿用本枚举拼文字钮。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ButtonKind {
@@ -31,6 +32,10 @@ pub enum ButtonKind {
     Primary,
     /// 次操作（取消/普通项）：中性描边 + 主文字。
     Secondary,
+    /// 选择器选中档（分段切换/单选组/开关钮的选中态）：accent 淡底 +
+    /// accent 边/字。语义是「当前在哪」而非「点我去哪」，实心 accent
+    /// 留给真正的主操作（如 footer 的保存/连接）。
+    Tinted,
 }
 
 /// 图标钮参数束（[`icon_button`] 的样式开关；id/图标/回调走函数参数）。
@@ -87,6 +92,15 @@ pub fn ui_button(
         // 次操作：卡片底 + 提亮档边（约定④；主程序旧实现用 border 暗档，
         // 迁移时统一到本口径），hover 换行 hover 底、文字不变。
         ButtonKind::Secondary => (ui.card_bg, ui.border_strong, ui.text, ui.hover_bg, ui.text),
+        // 选择器选中：accent 淡底（≈19%）+ accent 边/字，hover 只加深淡底；
+        // 实心 accent 属于 Primary，这里刻意不占用。
+        ButtonKind::Tinted => (
+            tint_hsla(ui.accent, 0x30),
+            ui.accent,
+            ui.accent,
+            tint_hsla(ui.accent, 0x45),
+            ui.accent,
+        ),
     };
     if disabled {
         // 禁用：底色退到卡片底（主/次同底，只留文字与边的退隐差异）。
@@ -238,17 +252,19 @@ pub fn menu_item(
 /// 阴影是中性黑、与主题无关，故无参；用法 `.shadow(overlay_shadow())`
 /// （`Styled::shadow` 收 `Vec<BoxShadow>`）。行级控件不加阴影。
 pub fn overlay_shadow() -> Vec<BoxShadow> {
+    // 深色主题下 0.1 档几乎不可见（弹窗浮起感不足），提到大半径低透明
+    // 双层：远层定「悬浮高度」，近层压住与底面的贴合边。
     vec![
         BoxShadow {
-            color: hsla(0., 0., 0., 0.1),
-            offset: point(px(0.), px(20.)),
-            blur_radius: px(25.),
-            spread_radius: px(-5.),
+            color: hsla(0., 0., 0., 0.40),
+            offset: point(px(0.), px(24.)),
+            blur_radius: px(48.),
+            spread_radius: px(-8.),
         },
         BoxShadow {
-            color: hsla(0., 0., 0., 0.1),
+            color: hsla(0., 0., 0., 0.22),
             offset: point(px(0.), px(8.)),
-            blur_radius: px(10.),
+            blur_radius: px(16.),
             spread_radius: px(-6.),
         },
     ]

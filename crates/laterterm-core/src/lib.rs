@@ -1,6 +1,6 @@
 //! LaterTerm 会话抽象层。
 //!
-//! [`TerminalSession`] 是本地 PTY 与 SSH 远程会话的共同契约：终端视图
+//! [`TerminalSession`] 是本地 PTY、SSH 远程与串口设备的共同契约：终端视图
 //! （laterterm-termview）只面向本 trait 编程，「远程」不是另一个功能，
 //! 只是换了 backend 的同一个终端（见 docs/architecture.md）。
 //!
@@ -10,12 +10,33 @@
 use std::io::{self, Read, Write};
 
 /// 会话后端类型。
+///
+/// **加变体核对纪律**（docs/serial-design.md §5.3，切片 1 实测复核）：全仓
+/// 对本枚举**不存在穷尽 match**——唯一比较点是 view.rs:2922 的 `!= Local`，
+/// 其余皆为实现方返回构造，因此加变体后编译器不会逼出任何错误，语义核对
+/// 义务在人。`Serial` 变体的逐点核对结论（均已实读源码确认，零改动即正确）：
+/// - **cwd 门控**（view.rs:2919-2926）：`!= Local` 一律返回 None——串口
+///   无 cwd 语义，自动不参与本地 cwd 继承；
+/// - **装饰器转发**：TransferWrappedSession（workspace.rs:20796）、
+///   FlowSession（workspace.rs:21080）、AuditSession（audit.rs:188）的
+///   `backend()` 都是 `self.inner.backend()` 透传——SerialSession 装配
+///   wrap_session 双层包装后返回值自动正确（设计文档把 workspace.rs:21080
+///   记作 AuditSession，实为 FlowSession 工作流装饰器，AuditSession 在
+///   audit.rs:188；两处转发语义相同，不影响结论）；
+/// - **SSH 徽标**：标签/选择会话按 `pane.ssh_link.is_some()` 判别
+///   （workspace.rs:15262-15265、8783）——串口窗格不挂 SshLink，显示为
+///   普通终端（v1 接受：标题即设备短名，辨识够用；「TTY」徽标列切片 5）；
+/// - **断线自动重连**：ReconnectState 必持 SshLink（workspace.rs:426-432）
+///   且仅 SSH 连接流构造之——串口窗格天然不进重连流程（§1 非目标：
+///   串口重连 = 重新打开设备，不做自动重连）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
     /// 本地 PTY（laterterm-local）。
     Local,
     /// SSH 远程会话（laterterm-ssh）。
     Ssh,
+    /// 串口设备会话（laterterm-serial，切片 2 落地实现）。
+    Serial,
 }
 
 /// 会话的字节流，由 [`TerminalSession::take_streams`] 一次性移交给视图。

@@ -96,6 +96,11 @@ pub struct Settings {
     /// 设置→外观页「工具面板」卡片）。
     #[serde(default)]
     pub tool_tabs: ToolTabsSettings,
+    /// 串口连接设置（打开超时 + 常用连接模板）。全部为设备参数，无任何
+    /// 密钥类内容：明文节、不涉密钥环、可随 WebDAV 同步（servers 明文节
+    /// 同口径，docs/serial-design.md §6.1）。
+    #[serde(default)]
+    pub serial: SerialSettings,
     /// 启动时恢复上次会话的标签列表（默认关——避免测试环境误触发）。
     #[serde(default)]
     pub restore_session: bool,
@@ -188,6 +193,169 @@ pub struct ToolTabsSettings {
 impl ToolTabsSettings {
     /// 载入期钳制。当前全为布尔字段无可钳制范围，保留入口与外观项对齐。
     pub fn sanitize(&mut self) {}
+}
+
+/// 串口连接设置（settings.toml `[serial]` 节，docs/serial-design.md §6）。
+///
+/// 默认 115200 8N1 无流控 = 业界事实标准（Arduino/树莓派/多数调试口，
+/// picocom/Termius/Tabby 同款）。容器级 `#[serde(default)]`：旧文件缺整节
+/// 全默认，不缺字段报错（ReconnectSettings 同款）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialSettings {
+    /// 打开设备超时（秒）；载入期钳制 1..=30。
+    pub open_timeout_secs: u64,
+    /// 常用连接（`[[serial.connections]]`）；`name` 为唯一键，同名覆盖
+    /// （upsert_command 先例，UI 侧接线在切片 4）。
+    pub connections: Vec<SerialConnection>,
+}
+
+impl Default for SerialSettings {
+    fn default() -> Self {
+        Self {
+            open_timeout_secs: 3,
+            connections: Vec::new(),
+        }
+    }
+}
+
+impl SerialSettings {
+    /// 载入期钳制（Appearance::sanitize 先例）：超时拉回 1..=30 防手改出
+    /// 0（立刻超时）或天文数字（假死）；常用连接逐条 sanitize，空名条目
+    /// 丢弃（name 是唯一键，无键条目 upsert/删除都不可寻址，sanitize_totp
+    /// 丢空名先例）。
+    pub fn sanitize(&mut self) {
+        self.open_timeout_secs = self.open_timeout_secs.clamp(1, 30);
+        self.connections.retain_mut(SerialConnection::sanitize);
+    }
+}
+
+/// 串口连接模板（settings.toml `[[serial.connections]]` 条目）。
+///
+/// 设备参数模板，非活动会话；凭据纪律：无任何密钥内容，明文节（§6.1）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialConnection {
+    /// 展示名（列表唯一键，同名覆盖）。
+    pub name: String,
+    /// 设备路径（Linux `/dev/ttyUSB0`、`/dev/ttyACM0`；macOS `/dev/cu.*`）。
+    pub device: String,
+    /// 波特率。非标值（250000/921600 等）是真实需求，不做白名单硬卡，
+    /// sanitize 仅挡 0（0 = 回退默认 115200；真非标打开失败由设备层如实报错）。
+    pub baud_rate: u32,
+    /// 数据位（TOML 字符串枚举）。
+    pub data_bits: SerialDataBits,
+    /// 校验位（TOML 字符串枚举）。
+    pub parity: SerialParity,
+    /// 停止位（TOML 字符串枚举）。
+    pub stop_bits: SerialStopBits,
+    /// 流控（TOML 字符串枚举）。
+    pub flow_control: SerialFlowControl,
+}
+
+impl Default for SerialConnection {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            device: String::new(),
+            baud_rate: 115_200,
+            data_bits: SerialDataBits::Eight,
+            parity: SerialParity::None,
+            stop_bits: SerialStopBits::One,
+            flow_control: SerialFlowControl::None,
+        }
+    }
+}
+
+impl SerialConnection {
+    /// 载入期归一化：trim 名称/设备路径、波特率 0 回退默认、坏枚举值归位
+    /// 默认——照「被手改坏的文件不至于让渲染层拿到 0 号字」的载入期钳制
+    /// 口径（lib.rs:6），坏值活不到连接期。返回是否存活（空名条目丢弃，
+    /// name 是唯一键、无键即不可寻址；ai::sanitize_config 先例）。
+    pub fn sanitize(&mut self) -> bool {
+        self.name = self.name.trim().to_string();
+        self.device = self.device.trim().to_string();
+        if self.baud_rate == 0 {
+            self.baud_rate = 115_200;
+        }
+        // serde(other) 兜底变体在载入期归位默认：文件下次保存即自愈，
+        // Unknown 不外泄给消费方（laterterm-serial 切片 2 只见合法枚举）。
+        if self.data_bits == SerialDataBits::Unknown {
+            self.data_bits = SerialDataBits::default();
+        }
+        if self.parity == SerialParity::Unknown {
+            self.parity = SerialParity::default();
+        }
+        if self.stop_bits == SerialStopBits::Unknown {
+            self.stop_bits = SerialStopBits::default();
+        }
+        if self.flow_control == SerialFlowControl::Unknown {
+            self.flow_control = SerialFlowControl::default();
+        }
+        !self.name.is_empty()
+    }
+}
+
+/// 串口数据位。TOML 存小写字符串；坏值落 `Unknown` 兜底变体，载入期
+/// sanitize 归位默认 `Eight`（AiProvider 的 `#[serde(other)]` 先例）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerialDataBits {
+    #[serde(rename = "five")]
+    Five,
+    #[serde(rename = "six")]
+    Six,
+    #[serde(rename = "seven")]
+    Seven,
+    #[default]
+    #[serde(rename = "eight")]
+    Eight,
+    /// 手改坏值兜底；不参与序列化输出（sanitize 归位后即消失）。
+    #[serde(other)]
+    Unknown,
+}
+
+/// 串口校验位。默认无校验（8N1）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerialParity {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "odd")]
+    Odd,
+    #[serde(rename = "even")]
+    Even,
+    /// 手改坏值兜底；同 [`SerialDataBits::Unknown`]。
+    #[serde(other)]
+    Unknown,
+}
+
+/// 串口停止位。默认 1 位。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerialStopBits {
+    #[default]
+    #[serde(rename = "one")]
+    One,
+    #[serde(rename = "two")]
+    Two,
+    /// 手改坏值兜底；同 [`SerialDataBits::Unknown`]。
+    #[serde(other)]
+    Unknown,
+}
+
+/// 串口流控。默认无流控；「hardware」需线缆含 RTS/CTS 线，缺线会导致
+/// 发送停摆（UI 侧选硬件时旁注提示，切片 4；写路径已线程化不冻结 UI）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerialFlowControl {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "software")]
+    Software,
+    #[serde(rename = "hardware")]
+    Hardware,
+    /// 手改坏值兜底；同 [`SerialDataBits::Unknown`]。
+    #[serde(other)]
+    Unknown,
 }
 
 /// 内置面板、窗格与终端动作的快捷键覆盖；`None` 表示使用默认绑定，原始文本
@@ -562,6 +730,41 @@ impl Settings {
         before != self.ai.len()
     }
 
+    /// 新增或按名称替换串口常用连接（upsert_command 同款，serial-design
+    /// §6.1：`name` 是 `[[serial.connections]]` 的唯一键，同名原位覆盖）。
+    /// 保存前归一化（sanitize 同口径：trim 名称/设备路径），空名拒绝——
+    /// name 是唯一键，无键条目 upsert/删除都不可寻址。
+    pub fn upsert_serial_connection(&mut self, mut connection: SerialConnection) -> Result<()> {
+        connection.name = connection.name.trim().to_string();
+        connection.device = connection.device.trim().to_string();
+        if connection.name.is_empty() {
+            return Err(anyhow::anyhow!("常用连接名称不能为空"));
+        }
+        if connection.device.is_empty() {
+            return Err(anyhow::anyhow!("设备路径不能为空"));
+        }
+        if let Some(existing) = self
+            .serial
+            .connections
+            .iter_mut()
+            .find(|item| item.name == connection.name)
+        {
+            *existing = connection;
+        } else {
+            self.serial.connections.push(connection);
+        }
+        Ok(())
+    }
+
+    /// 按名称移除串口常用连接（remove_command 同款）。返回是否有条目被移除。
+    pub fn remove_serial_connection(&mut self, name: &str) -> bool {
+        let before = self.serial.connections.len();
+        self.serial
+            .connections
+            .retain(|connection| connection.name != name);
+        before != self.serial.connections.len()
+    }
+
     pub fn command_shortcut_conflicts(&self) -> Vec<String> {
         commands::shortcut_conflicts(self.commands.iter().filter_map(|command| {
             command
@@ -728,6 +931,7 @@ impl Settings {
         settings.quake.sanitize();
         settings.reconnect.sanitize();
         settings.tool_tabs.sanitize();
+        settings.serial.sanitize();
         settings.sanitize_totp();
         settings.sanitize_workflows();
         settings.sanitize_ai();
@@ -1688,5 +1892,137 @@ model = "claude"
         std::fs::write(&path, "not a toml file [[").unwrap();
         assert!(Settings::load(&path).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    // ---- 串口节（docs/serial-design.md 切片 1）----
+
+    /// 旧 settings.toml 缺 `[serial]` 节 → 全默认：超时 3s、零常用连接、
+    /// 连接模板默认 115200 8N1 无流控；默认值 save→load 往返不变。
+    #[test]
+    fn serial_section_defaults_when_missing_and_round_trips() {
+        for raw in ["", "[appearance]\nfont_size = 14.0\n"] {
+            let settings: Settings = toml::from_str(raw).unwrap();
+            assert_eq!(settings.serial, SerialSettings::default());
+            assert_eq!(settings.serial.open_timeout_secs, 3);
+            assert!(settings.serial.connections.is_empty());
+        }
+        assert_eq!(SerialConnection::default().baud_rate, 115_200);
+        assert_eq!(SerialConnection::default().data_bits, SerialDataBits::Eight);
+        assert_eq!(SerialConnection::default().parity, SerialParity::None);
+        assert_eq!(SerialConnection::default().stop_bits, SerialStopBits::One);
+        assert_eq!(
+            SerialConnection::default().flow_control,
+            SerialFlowControl::None
+        );
+
+        let path = temp_settings_path("serial-default-roundtrip");
+        let settings = Settings::default();
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.serial, settings.serial);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 切片 1 验收标准：手写 `[serial]` + `[[serial.connections]]` 的显式
+    /// 参数 save→load 逐字段相等；非标波特率（250000，设计 §6.1 明言合法）
+    /// 原样存活不被白名单卡掉；落盘为字符串枚举形态。
+    #[test]
+    fn serial_section_explicit_values_round_trip() {
+        let mut settings = Settings::default();
+        settings.serial.open_timeout_secs = 10;
+        settings.serial.connections = vec![
+            SerialConnection {
+                name: "开发板".into(),
+                device: "/dev/ttyUSB0".into(),
+                baud_rate: 921_600,
+                data_bits: SerialDataBits::Seven,
+                parity: SerialParity::Even,
+                stop_bits: SerialStopBits::Two,
+                flow_control: SerialFlowControl::Hardware,
+            },
+            SerialConnection {
+                name: "PLC".into(),
+                device: "/dev/ttyACM0".into(),
+                // 非标波特率是真实需求，sanitize 只挡 0 不做白名单
+                baud_rate: 250_000,
+                ..Default::default()
+            },
+        ];
+        let path = temp_settings_path("serial-roundtrip");
+        settings.save_to(&path).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("[serial]"), "{body}");
+        assert!(body.contains("[[serial.connections]]"), "{body}");
+        assert!(body.contains("data_bits = \"seven\""), "{body}");
+        assert!(body.contains("flow_control = \"hardware\""), "{body}");
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.serial, settings.serial);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 手改坏文件：坏枚举值（serde(other) 兜底）载入期归位默认 8N1 无流控、
+    /// 波特率 0 回退 115200、超时 99 钳到 30、名称/设备 trim、空名条目丢弃
+    /// ——坏值不活到连接期（Appearance::sanitize 同口径）。
+    #[test]
+    fn serial_load_falls_back_bad_values_and_drops_unnamed() {
+        let path = temp_settings_path("serial-sanitize");
+        std::fs::write(
+            &path,
+            r#"
+[serial]
+open_timeout_secs = 99
+
+[[serial.connections]]
+name = "  板子  "
+device = "  /dev/ttyUSB0 "
+baud_rate = 0
+data_bits = "nine"
+parity = "weird"
+stop_bits = "three"
+flow_control = "magic"
+
+[[serial.connections]]
+name = "   "
+device = "/dev/ttyUSB1"
+"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.serial.open_timeout_secs, 30);
+        assert_eq!(loaded.serial.connections.len(), 1, "空名条目应被丢弃");
+        let connection = &loaded.serial.connections[0];
+        assert_eq!(connection.name, "板子");
+        assert_eq!(connection.device, "/dev/ttyUSB0");
+        assert_eq!(connection.baud_rate, 115_200);
+        assert_eq!(connection.data_bits, SerialDataBits::Eight);
+        assert_eq!(connection.parity, SerialParity::None);
+        assert_eq!(connection.stop_bits, SerialStopBits::One);
+        assert_eq!(connection.flow_control, SerialFlowControl::None);
+        // 自愈后的文件再读一遍：归位值合法，状态稳定（不反复震荡）
+        loaded.save_to(&path).unwrap();
+        let reloaded = Settings::load(&path).unwrap();
+        assert_eq!(reloaded.serial, loaded.serial);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// open_timeout_secs 钳制边界：0→1、99→30、默认 3 不动（设计 §6.1：
+    /// 0 = 立刻超时、大值 = 假死，两端都要拦）。
+    #[test]
+    fn serial_sanitize_clamps_open_timeout() {
+        let mut high = SerialSettings {
+            open_timeout_secs: 99,
+            ..Default::default()
+        };
+        high.sanitize();
+        assert_eq!(high.open_timeout_secs, 30);
+        let mut low = SerialSettings {
+            open_timeout_secs: 0,
+            ..Default::default()
+        };
+        low.sanitize();
+        assert_eq!(low.open_timeout_secs, 1);
+        let mut default = SerialSettings::default();
+        default.sanitize();
+        assert_eq!(default.open_timeout_secs, 3);
     }
 }

@@ -23,8 +23,9 @@ use gpui::{
     Window, anchored, canvas, deferred, div, img, prelude::FluentBuilder, px, relative, rgb, svg,
 };
 use laterterm_config::{
-    AiConfig, AiProvider, Appearance, CommandTemplate, HistoryLog, HistorySource, ServerAuthKind,
-    ServerEntry, ServersFile, Settings, Theme, ThemeRegistry, TotpAlgorithm, TotpConfig, TotpEntry,
+    AiConfig, AiProvider, Appearance, CommandTemplate, HistoryLog, HistorySource, SerialConnection,
+    SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits, ServerAuthKind, ServerEntry,
+    ServersFile, Settings, Theme, ThemeRegistry, TotpAlgorithm, TotpConfig, TotpEntry,
     TriggerAction, TriggerRule, WorkflowEntry, WorkflowStep, app_config_dir,
     deepin_commands_default_path, deepin_default_path, generate_code, load_deepin_commands,
     load_deepin_servers, load_xshell_sessions, normalize_shortcut, parse_secret_input,
@@ -96,7 +97,7 @@ pub(crate) fn ai_assistant_ui_projection_for_test(activity: &AiToolActivity) -> 
     ai_assistant_ui::tool_result_projection(activity)
 }
 pub(crate) use self::settings_ui::{
-    SCROLL_SPY_EPSILON_PX, SCROLL_SPY_LEAD_PX, SettingsSection, setting_button,
+    SCROLL_SPY_EPSILON_PX, SCROLL_SPY_LEAD_PX, SettingsSection, action_button, setting_button,
     setting_button_keyed, settings_content, settings_navigation, settings_overlay,
     settings_scroll_spy,
 };
@@ -472,6 +473,22 @@ struct PendingReconnect {
     tunnel_session: Option<Arc<laterterm_ssh::SshSession>>,
 }
 
+/// 串口打开失败 → 弹窗行内报错回调（SerialDialog 切片 4 的接线点，本片
+/// 留接口）：连接管线不摸弹窗状态，失败（含注册表冲突命中）时把消息交还
+/// 发起方落行内报错位。`Send` 因回调随连接结果跨 flume 通道回 UI 线程。
+pub(crate) type SerialOpenErrorSink =
+    Box<dyn FnOnce(&mut WorkspaceView, String, &mut Context<WorkspaceView>) + Send>;
+
+/// 串口打开的在途载荷：设备键（成功后登记注册表用）+ 标签标题 + 失败
+/// 回调，与 spawn 结果成对排队，render 头部 [`WorkspaceView::
+/// process_serial_results`] 消费——attach 需要 window，异步上下文拿不到
+/// （pending_ssh_results 同款模式）。
+struct PendingSerialOpen {
+    device_key: String,
+    title: String,
+    on_error: SerialOpenErrorSink,
+}
+
 impl SessionControl {
     fn new(session: Arc<dyn TerminalSession>) -> Self {
         Self {
@@ -666,6 +683,65 @@ struct WorkflowDraft {
 #[derive(Clone, Debug)]
 enum WorkflowDialog {
     Edit { original: Option<String> },
+}
+
+/// 串口连接弹窗（SerialDialog，docs/serial-design.md §8.1，切片 4）。
+/// 窗口级模态，与 ServerDialog 平行不耦合（方案 A 核心取舍：服务器列表是
+/// SSH 语义区）；设备下拉 + 刷新 + 手填路径、波特率/数据位/校验/停止位/
+/// 流控参数、「保存为常用」与顶部「常用」一键预填。
+struct SerialDialog {
+    /// 已枚举设备（弹窗打开时枚举一次，「刷新」钮重枚举，§7.2 兜底 1）。
+    devices: Vec<laterterm_serial::device::SerialDeviceInfo>,
+    /// 设备下拉选中路径（空 = 未选）。手填路径非空时手填优先（枚举里没有
+    /// 的设备兜底，§7.1）。
+    device_path: String,
+    /// 「手动输入路径」折叠项展开态。
+    manual_open: bool,
+    /// 手填路径输入框（板载 ttyS* / 蓝牙串口等枚举外设备）。
+    manual_field: Entity<CommandTextField>,
+    /// 波特率输入框：预设下拉点选回填，手填支持非标值（§6.1 不做白名单）。
+    baud_field: Entity<CommandTextField>,
+    data_bits: SerialDataBits,
+    parity: SerialParity,
+    stop_bits: SerialStopBits,
+    flow_control: SerialFlowControl,
+    /// 「保存为常用」复选（「记住凭据 ✓」同款交互，server_connect_modal）。
+    save_favorite: bool,
+    /// 常用名称输入框（同名 = 覆盖，§6.1 upsert）。
+    name_field: Entity<CommandTextField>,
+    /// 展开中的下拉（同时只开一个，workflow_dropdown_open 模式）：
+    /// 锚定触发点窗口坐标。
+    dropdown_open: Option<(SerialDropdown, Point<Pixels>)>,
+    /// 常用条目删除二次确认（delete_command 口径：首击置名，再击同名列
+    /// 执行删除）。
+    delete_confirm: Option<String>,
+    /// 行内报错（校验失败/连接失败/枚举失败），dialog_error_line 同位。
+    error: Option<String>,
+}
+
+/// SerialDialog 内的展开下拉类别（同一时刻至多一个展开）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SerialDropdown {
+    /// 顶部「常用」预填下拉。
+    Favorites,
+    /// 设备下拉。
+    Device,
+    /// 波特率预设下拉。
+    Baud,
+    /// 参数四小下拉。
+    DataBits,
+    Parity,
+    StopBits,
+    FlowControl,
+}
+
+/// 参数四小下拉的点选值（config 枚举原样持有，写入前按类别匹配）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SerialParamValue {
+    DataBits(SerialDataBits),
+    Parity(SerialParity),
+    StopBits(SerialStopBits),
+    FlowControl(SerialFlowControl),
 }
 
 /// 右面板分区。多个区各成一页，避免面板无限拉长。
@@ -2326,6 +2402,9 @@ pub struct WorkspaceView {
     ai_pane_picker_open: bool,
     right_panel_tab: RightPanelTab,
     server_dialog: Option<ServerDialog>,
+    /// 串口连接弹窗（SerialDialog，切片 4）：服务器面板工具行「串口」钮
+    /// 打开；与 server_dialog 平行不耦合（serial-design §8.1）。
+    serial_dialog: Option<SerialDialog>,
     server_fields: Vec<(String, Entity<CommandTextField>)>,
     server_field_subscriptions: Vec<gpui::Subscription>,
     /// 服务器弹窗「高级选项」折叠态（默认收起；随弹窗重开复位）。
@@ -2405,6 +2484,21 @@ pub struct WorkspaceView {
     /// SSH 断线重连的在途成功结果（重连 job → render 头部消费：
     /// 原位替换的订阅重挂需要 window，异步上下文拿不到）。
     pending_reconnect_results: Vec<PendingReconnect>,
+    /// 串口打开在途结果（后台 spawn → render 头部消费，attach 需要
+    /// window——与 pending_ssh_results 同款模式，docs/serial-design.md §8.1）。
+    /// 载荷与 spawn 结果成对入队。
+    pending_serial_results: Vec<(PendingSerialOpen, std::io::Result<Arc<dyn TerminalSession>>)>,
+    /// 串口活动设备注册表（serial-design §7.3）：设备键 → 打开它的窗格。
+    /// termios 是设备级而非 fd 级配置，同设备双开互踩（第二次 open 的
+    /// tcsetattr 当场改掉第一窗格的波特率/流控）——命中即不发起 open，
+    /// 行内报「设备已在窗格 N 打开」。spawn 成功 attach 时登记，释放挂
+    /// TerminalExited 回收管线（mark_exited / remove_pane_at）。
+    active_serial_devices: HashMap<String, PaneId>,
+    /// 串口连接中去重集合（serial-design §7.3 连点防线 + open_timeout 预算
+    /// 的释放位，评审修复）：设备键发起即登记，结果消费（成功/失败/预算
+    /// 超时）即释放。挂在 open(2) 的工厂线程不可取消，同键在途放行连点只
+    /// 会叠出多个挂死线程——在途命中直接行内报错，不再起新线程。
+    connecting_serial_devices: HashSet<String>,
     /// SFTP 面板后台事件（列表/传输进度）→ UI pump。
     sftp_events_tx: flume::Sender<SftpEvent>,
     sftp_events_rx: flume::Receiver<SftpEvent>,
@@ -2620,6 +2714,7 @@ impl WorkspaceView {
             totp_secrets: TotpSecretCache::default(),
             right_panel_tab: RightPanelTab::Commands,
             server_dialog: None,
+            serial_dialog: None,
             server_tunnel_drafts: Vec::new(),
             server_fields: Vec::new(),
             server_field_subscriptions: Vec::new(),
@@ -2658,6 +2753,9 @@ impl WorkspaceView {
             sftp_events_tx,
             sftp_events_rx,
             pending_reconnect_results: Vec::new(),
+            pending_serial_results: Vec::new(),
+            active_serial_devices: HashMap::new(),
+            connecting_serial_devices: HashSet::new(),
             trigger_rx,
             audit_hub,
             next_sftp_transfer_id: 1,
@@ -4729,6 +4827,10 @@ impl WorkspaceView {
 
     fn remove_pane_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let removed = self.panes.remove(index);
+        // 串口活动设备注册表释放（serial-design §7.3）：窗格实体移除即回收
+        // 设备键。正常路径 mark_exited 已释放，此处兜住不经 TerminalExited
+        // 的移除路径，释放后同设备可重开（幂等）。
+        self.release_serial_device(removed.id);
         // 从所在标签的布局树修剪；若该窗格是标签内最后一个（根叶子无法自删），
         // 整个标签随之关闭
         self.bump_layout_epoch();
@@ -5386,10 +5488,12 @@ impl WorkspaceView {
                 let swatch = *swatch;
                 div()
                     .size(px(14.0))
-                    .rounded_sm()
+                    .rounded_full()
                     .bg(rgb(swatch))
                     .when(current_color == Some(swatch), |color_box| {
-                        color_box.border_1().border_color(ui.text)
+                        // 选中态 accent 外环：与标签色语义（连接标签默认配色）
+                        // 呼应，白色描边在浅色块上反而看不清
+                        color_box.border_1().border_color(ui.accent)
                     })
                     .hover(|style| style.opacity(0.75))
                     .on_mouse_down(
@@ -5927,6 +6031,79 @@ impl WorkspaceView {
         for pane in &self.panes {
             pane.session.close();
         }
+    }
+
+    // —— 串口连接管道测试通道（仅 cfg(test)；切片 3，workspace_tests.rs 用）——
+
+    /// 活动设备注册表快照（设备键 → 窗格号）。
+    #[cfg(test)]
+    pub(crate) fn test_serial_registry(&self) -> Vec<(String, u64)> {
+        self.active_serial_devices
+            .iter()
+            .map(|(key, pane)| (key.clone(), pane.0))
+            .collect()
+    }
+
+    /// 连接中去重集合快照（在途登记/释放断言用，评审修复配套）。
+    #[cfg(test)]
+    pub(crate) fn test_serial_connecting(&self) -> Vec<String> {
+        self.connecting_serial_devices.iter().cloned().collect()
+    }
+
+    /// (窗格数, 标签数) 快照（attach 冒烟断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_pane_tab_counts(&self) -> (usize, usize) {
+        (self.panes.len(), self.tabs.len())
+    }
+
+    /// 直投一个串口打开结果进待处理队列（跳过后台线程与 flume，mock
+    /// session 冒烟 / 失败分支断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_push_serial_result(
+        &mut self,
+        device_key: String,
+        title: String,
+        result: std::io::Result<Arc<dyn TerminalSession>>,
+        on_error: SerialOpenErrorSink,
+    ) {
+        self.pending_serial_results.push((
+            PendingSerialOpen {
+                device_key,
+                title,
+                on_error,
+            },
+            result,
+        ));
+    }
+
+    /// 结果 toast 文本（串口拔线 toast 断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_notice_toast_text(&self) -> Option<String> {
+        self.notice_toast.as_ref().map(|toast| toast.text.clone())
+    }
+
+    // —— SerialDialog 测试通道（仅 cfg(test)；切片 4，workspace_tests.rs 用）——
+
+    /// 弹窗行内报错（参数校验/保存/删除失败断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_serial_dialog_error(&self) -> Option<String> {
+        self.serial_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.error.clone())
+    }
+
+    /// 弹窗删除二次确认名（delete_command 口径：首击置名断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_serial_delete_confirm(&self) -> Option<String> {
+        self.serial_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.delete_confirm.clone())
+    }
+
+    /// 弹窗是否打开（连接成功收弹窗断言用）。
+    #[cfg(test)]
+    pub(crate) fn test_serial_dialog_open(&self) -> bool {
+        self.serial_dialog.is_some()
     }
 
     // —— AI 命令执行闭环测试通道（仅 cfg(test)，其余 test_* 同口径）——
@@ -12562,6 +12739,507 @@ impl WorkspaceView {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 串口连接管道（docs/serial-design.md §3.1/§7.3/§8.1，切片 3）
+    // ------------------------------------------------------------------
+
+    /// 发起串口连接（生产入口，SerialDialog「连接」提交调用）：后台线程
+    /// `SerialSession::spawn`（打开 + termios 配置，显式独占，§7.3），flume
+    /// 回传——骨架照 start_ssh_connect 形态，无请求槽无凭据。成功 →
+    /// `attach_pane(设备短名, session)` 新标签（自动过 wrap_session 装饰器
+    /// 链）；失败 → 弹窗行内报错回调。
+    pub(crate) fn open_serial_connection(
+        &mut self,
+        options: laterterm_serial::SerialOptions,
+        on_error: SerialOpenErrorSink,
+        cx: &mut Context<Self>,
+    ) {
+        let device_key = serial_device_key(&options.device);
+        let title = laterterm_serial::device::device_short_name(&options.device);
+        // 连接中预算（§6.1 字段的真实消费点）：serialport 的 open(2) 无超时
+        // 旋钮（laterterm-serial lib.rs 注记），预算语义 = app 层等待上限——
+        // 超时以行内报错收场而非永远沉默，不是 open(2) 本身的超时。
+        let open_timeout = Duration::from_secs(options.open_timeout_secs);
+        // 工厂闭包先捕获 options（SerialSession::spawn 独占消费，后台线程
+        // 打开）；注册表冲突命中时不发起 open，闭包随早退丢弃。
+        self.open_serial_connection_with(
+            device_key,
+            title,
+            open_timeout,
+            on_error,
+            move || {
+                laterterm_serial::SerialSession::spawn(options)
+                    .map(|session| Arc::new(session) as Arc<dyn TerminalSession>)
+            },
+            cx,
+        );
+    }
+
+    /// 连接发起本体（工厂参数化 = 测试注入口，§9.1 mock session 冒烟）：
+    /// 注册表冲突先行拦截（不发起注定失败的 open，报错也比 crate 的
+    /// NoDevice 文案友好，§7.3）；连接中同键去重（评审修复：挂死在 open(2)
+    /// 的线程不可取消，连点只会叠线程）；后台线程跑工厂，预算监督线程
+    /// `recv_timeout(open_timeout)` 兜底——超时以行内报错收场（评审修复：
+    /// 原实现无预算，macOS 手填 /dev/tty.* 无载波时 open(2) 永久挂起、UI
+    /// 永远沉默）。结果经 flume 回 UI 线程排队，render 头部
+    /// [`Self::process_serial_results`] 消费。
+    pub(crate) fn open_serial_connection_with(
+        &mut self,
+        device_key: String,
+        title: String,
+        open_timeout: Duration,
+        on_error: SerialOpenErrorSink,
+        factory: impl FnOnce() -> std::io::Result<Arc<dyn TerminalSession>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        // 活动设备注册表命中（§7.3）：同一设备已在某窗格打开，二次 open
+        // 即便成功也会互踩 termios，直接行内报错收场。
+        if let Some(pane) = self.active_serial_devices.get(&device_key) {
+            on_error(self, format!("设备已在窗格 {} 打开", pane.0), cx);
+            return;
+        }
+        // 连接中同键去重：在途命中行内报「正在连接」，不起新工厂线程。
+        // insert 返回 false = 已在途。
+        if !self.connecting_serial_devices.insert(device_key.clone()) {
+            on_error(self, format!("「{title}」正在连接中，请稍候"), cx);
+            return;
+        }
+        let (tx, rx) = flume::bounded::<std::io::Result<Arc<dyn TerminalSession>>>(1);
+        std::thread::spawn(move || {
+            let result = factory();
+            // 迟到返回（预算超时已放弃 / 窗口已关）：通道对端已走，游魂
+            // 会话照 SSH 管线口径 kill；挂在 open(2) 的线程无法取消，随
+            // 返回（或进程退出）回收——预算语义注记见 [`Self::open_serial_connection`]。
+            if let Err(error) = tx.send(result)
+                && let Ok(session) = error.into_inner()
+            {
+                session.kill();
+            }
+        });
+        let pending = PendingSerialOpen {
+            device_key,
+            title,
+            on_error,
+        };
+        // 预算监督线程：pending 留在本线程侧（工厂线程可能永远不回，超时
+        // 分支要用它构造合成失败结果）。
+        let (forward_tx, forward_rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let payload = match rx.recv_timeout(open_timeout) {
+                Ok(result) => (pending, result),
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    // 预算耗尽：合成超时失败（TimedOut 类别 → 「连接超时」
+                    // 行内文案，serial_open_error_message 消费）
+                    (pending, Err(serial_open_timeout_error(open_timeout)))
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => (
+                    pending,
+                    Err(std::io::Error::other("串口连接线程异常退出（内部错误）")),
+                ),
+            };
+            // 转发对端已走（异步任务取消等）：结果里的成功会话照迟取消口径 kill
+            if let Err(error) = forward_tx.send(payload)
+                && let Ok(session) = error.into_inner().1
+            {
+                session.kill();
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((pending, result)) = forward_rx.recv_async().await {
+                let mut payload = Some((pending, result));
+                if this
+                    .update(cx, |workspace, cx| {
+                        workspace
+                            .pending_serial_results
+                            .push(payload.take().expect("串口连接结果只消费一次"));
+                        cx.notify();
+                    })
+                    .is_err()
+                    && let Some((_, Ok(session))) = payload
+                {
+                    session.kill();
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 串口打开结果消费（render 头部，process_ssh_results 同位）：成功 →
+    /// 注册表登记（spawn 成功后登记，§7.3）+ attach_pane 新标签；失败 →
+    /// 行内报错回调交还发起方，不弹 toast（SerialDialog 打开中，弹窗内
+    /// 可见即够）。pub(crate) 供 workspace_tests.rs 单测直驱同一 pump。
+    pub(crate) fn process_serial_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (pending, result) in std::mem::take(&mut self.pending_serial_results) {
+            // 在途位释放（成功/失败/预算超时同一出口，先于 match 以避开
+            // Ok 分支对 device_key 的 move）：释放后同键可重试；已成功条目
+            // 的再拦由活动注册表负责，两集合各管各的。
+            self.connecting_serial_devices.remove(&pending.device_key);
+            match result {
+                Ok(session) => {
+                    let pane_id = self.attach_pane(pending.title, session, window, cx);
+                    self.active_serial_devices
+                        .insert(pending.device_key, pane_id);
+                    let tab_id = TabId(self.next_tab_id);
+                    self.next_tab_id += 1;
+                    self.tabs.push(WorkspaceTab {
+                        id: tab_id,
+                        layout: LayoutNode::Leaf(pane_id),
+                        focused_pane: pane_id,
+                        zoomed: false,
+                        custom_title: None,
+                        // 串口无服务器条目，默认无标签色（v1，§5.3 徽标打磨片再议）
+                        color: None,
+                    });
+                    self.bump_layout_epoch();
+                    self.focus_pane(pane_id, window, cx);
+                    // SerialDialog 切片 4 接线：连接成功即收弹窗（当前唯一
+                    // 发起方；失败走 on_error 行内报错，弹窗保持打开）。
+                    if self.serial_dialog.is_some() {
+                        self.close_serial_dialog(cx);
+                    }
+                }
+                Err(error) => {
+                    let message = serial_open_error_message(&error);
+                    (pending.on_error)(self, message, cx);
+                }
+            }
+        }
+    }
+
+    /// 串口活动设备注册表释放（§7.3）：按窗格回收设备键，释放后同设备
+    /// 可重开。TerminalExited 回收管线（mark_exited）与窗格实体移除
+    /// （remove_pane_at）双挂点，均幂等。
+    fn release_serial_device(&mut self, pane_id: PaneId) {
+        self.active_serial_devices
+            .retain(|_, pane| *pane != pane_id);
+    }
+
+    // ------------------------------------------------------------------
+    // SerialDialog（docs/serial-design.md §8.1，切片 4）：弹窗状态装配、
+    // 下拉/折叠交互、常用保存/删除、连接提交。渲染在 serial_dialog_modal，
+    // 下拉浮层在 serial_dropdown_overlay。
+    // ------------------------------------------------------------------
+
+    /// 打开串口连接弹窗（服务器面板工具行「串口」钮）：枚举设备一次
+    /// （§7.2 兜底 1），参数默认 115200 8N1 无流控（§6.1）。pub(crate) 供
+    /// workspace_tests 单测直驱（open_serial_connection 同口径）。
+    pub(crate) fn open_serial_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // 枚举失败不拦弹窗：列表置空 + 行内报错，用户仍可手填路径兜底
+        // （§7.1 手填路径双平台一致）。
+        let (devices, error) = match laterterm_serial::device::list_serial_devices() {
+            Ok(devices) => (devices, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        self.serial_dialog = Some(SerialDialog {
+            devices,
+            device_path: String::new(),
+            manual_open: false,
+            manual_field: cx.new(|cx| CommandTextField::new(String::new(), "如 /dev/ttyUSB0", cx)),
+            baud_field: cx.new(|cx| {
+                CommandTextField::new(
+                    laterterm_serial::DEFAULT_BAUD_RATE.to_string(),
+                    "如 115200",
+                    cx,
+                )
+            }),
+            data_bits: SerialDataBits::default(),
+            parity: SerialParity::default(),
+            stop_bits: SerialStopBits::default(),
+            flow_control: SerialFlowControl::default(),
+            save_favorite: false,
+            name_field: cx.new(|cx| CommandTextField::new(String::new(), "如 开发板", cx)),
+            dropdown_open: None,
+            delete_confirm: None,
+            error,
+        });
+        // 不做首字段自动聚焦：弹窗首控件是设备下拉（非文本框），手填/名称
+        // 框默认折叠/隐藏，抢焦点反而让键盘输入去处不明。
+        cx.notify();
+    }
+
+    /// 关闭弹窗（取消/连接成功收场共用）：下拉浮层态与弹窗体一并丢弃。
+    fn close_serial_dialog(&mut self, cx: &mut Context<Self>) {
+        self.serial_dialog = None;
+        cx.notify();
+    }
+
+    /// 重新枚举设备（「刷新」钮，§7.2 兜底 1）：保持仍在线的当前选中，
+    /// 消失的设备清空选中（防 stale 路径连接必败）。
+    fn refresh_serial_devices(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.serial_dialog.as_mut() else {
+            return;
+        };
+        match laterterm_serial::device::list_serial_devices() {
+            Ok(devices) => {
+                let still_present = devices
+                    .iter()
+                    .any(|device| device.path == dialog.device_path);
+                if !dialog.device_path.is_empty() && !still_present {
+                    dialog.device_path.clear();
+                }
+                dialog.devices = devices;
+                dialog.error = None;
+            }
+            Err(error) => {
+                dialog.error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// 展开/收起弹窗内下拉（同时只开一个；浮层锚定触发点窗口坐标）。
+    fn toggle_serial_dropdown(
+        &mut self,
+        kind: SerialDropdown,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.serial_dialog.as_mut() {
+            dialog.dropdown_open = match dialog.dropdown_open {
+                Some((open, _)) if open == kind => None,
+                _ => Some((kind, position)),
+            };
+        }
+        cx.notify();
+    }
+
+    /// 点选设备：写入选中并清手填框（手填非空时优先级更高，残留旧手填值
+    /// 会让「明明点了下拉设备却连到手填路径」——选择即清空，意图明确）。
+    fn select_serial_device(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.serial_dialog.as_mut() {
+            dialog.device_path = path;
+            dialog.dropdown_open = None;
+            dialog.error = None;
+            dialog
+                .manual_field
+                .update(cx, |field, cx| field.set_value("", cx));
+        }
+        cx.notify();
+    }
+
+    /// 点选波特率预设：回填输入框（手填仍可改，非标值放行，§6.1）。
+    fn select_serial_baud_preset(&mut self, rate: u32, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.serial_dialog.as_mut() {
+            dialog.baud_field.update(cx, |field, cx| {
+                field.set_value(&rate.to_string(), cx);
+            });
+            dialog.dropdown_open = None;
+            dialog.error = None;
+        }
+        cx.notify();
+    }
+
+    /// 点选参数四小下拉（数据位/校验/停止位/流控）。
+    fn select_serial_param(
+        &mut self,
+        kind: SerialDropdown,
+        value: SerialParamValue,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.serial_dialog.as_mut() {
+            match kind {
+                SerialDropdown::DataBits => {
+                    if let SerialParamValue::DataBits(value) = value {
+                        dialog.data_bits = value;
+                    }
+                }
+                SerialDropdown::Parity => {
+                    if let SerialParamValue::Parity(value) = value {
+                        dialog.parity = value;
+                    }
+                }
+                SerialDropdown::StopBits => {
+                    if let SerialParamValue::StopBits(value) = value {
+                        dialog.stop_bits = value;
+                    }
+                }
+                SerialDropdown::FlowControl => {
+                    if let SerialParamValue::FlowControl(value) = value {
+                        dialog.flow_control = value;
+                    }
+                }
+                // 这三类走各自专用处理（Favorites/Device/Baud）
+                SerialDropdown::Favorites | SerialDropdown::Device | SerialDropdown::Baud => {}
+            }
+            dialog.dropdown_open = None;
+            dialog.error = None;
+        }
+        cx.notify();
+    }
+
+    /// 「手动输入路径」折叠项开合。
+    fn toggle_serial_manual(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.serial_dialog.as_mut() {
+            dialog.manual_open = !dialog.manual_open;
+        }
+        cx.notify();
+    }
+
+    /// 「保存为常用」复选开合（「记住凭据 ✓」同款交互）。
+    fn toggle_serial_save_favorite(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.serial_dialog.as_mut() {
+            dialog.save_favorite = !dialog.save_favorite;
+        }
+        cx.notify();
+    }
+
+    /// 「常用」一键预填（§8.1）：已保存连接的参数回填表单，重连即点连接。
+    /// 手填框清空 + 名称回填（再次保存同名 = upsert 覆盖，§6.1）。
+    fn prefill_serial_connection(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(connection) = self
+            .settings
+            .serial
+            .connections
+            .iter()
+            .find(|connection| connection.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(dialog) = self.serial_dialog.as_mut() {
+            dialog.device_path = connection.device.clone();
+            dialog
+                .manual_field
+                .update(cx, |field, cx| field.set_value("", cx));
+            dialog.baud_field.update(cx, |field, cx| {
+                field.set_value(&connection.baud_rate.to_string(), cx)
+            });
+            dialog.data_bits = connection.data_bits;
+            dialog.parity = connection.parity;
+            dialog.stop_bits = connection.stop_bits;
+            dialog.flow_control = connection.flow_control;
+            dialog
+                .name_field
+                .update(cx, |field, cx| field.set_value(&connection.name, cx));
+            dialog.dropdown_open = None;
+            dialog.error = None;
+        }
+        cx.notify();
+    }
+
+    /// 常用条目删除（delete_command 二段式口径，workspace.rs:6814 同构）：
+    /// 首击置确认名不删除，再击同名才执行；persist 失败回滚内存 + 行内
+    /// 报错（样板 delete_command）。pub(crate) 供 workspace_tests 直驱。
+    pub(crate) fn delete_serial_connection(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self
+            .serial_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.delete_confirm.as_deref())
+            != Some(name)
+        {
+            if let Some(dialog) = self.serial_dialog.as_mut() {
+                dialog.delete_confirm = Some(name.to_string());
+            }
+            cx.notify();
+            return;
+        }
+        let previous = self.settings.clone();
+        self.settings.remove_serial_connection(name);
+        if let Err(error) = self.persist_settings() {
+            self.settings = previous;
+            if let Some(dialog) = self.serial_dialog.as_mut() {
+                dialog.error = Some(format!("删除常用连接失败: {error}"));
+            }
+        } else if let Some(dialog) = self.serial_dialog.as_mut() {
+            dialog.delete_confirm = None;
+            dialog.error = None;
+        }
+        cx.notify();
+    }
+
+    /// 「保存为常用」落盘（persist 走统一 persist_settings，失败回滚内存 +
+    /// 行内报错，样板 save_command workspace.rs:6799）。归一化（trim/空名
+    /// 校验）收敛在 config `upsert_serial_connection`。pub(crate) 供
+    /// workspace_tests 直驱。
+    pub(crate) fn save_serial_connection(
+        &mut self,
+        connection: SerialConnection,
+    ) -> Result<(), String> {
+        let previous = self.settings.clone();
+        if let Err(error) = self.settings.upsert_serial_connection(connection) {
+            return Err(error.to_string());
+        }
+        if let Err(error) = self.persist_settings() {
+            self.settings = previous;
+            return Err(format!("保存常用连接失败: {error}"));
+        }
+        Ok(())
+    }
+
+    /// 弹窗「连接」提交：表单解析（纯函数 `resolve_serial_form`，失败行内
+    /// 报错不关弹窗）→ 可选保存常用 → `open_serial_connection` 后台线程。
+    /// 弹窗保持打开：打开失败要行内报错（§7.2），成功由
+    /// `process_serial_results` 收弹窗（attach_pane 落新标签）。
+    fn submit_serial_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.serial_dialog.as_ref() else {
+            return;
+        };
+        // 手填优先（展开且非空），否则下拉选中
+        let manual_value = dialog.manual_field.read(cx).value().trim().to_string();
+        let manual = dialog
+            .manual_open
+            .then_some(manual_value)
+            .filter(|value| !value.is_empty());
+        let baud_text = dialog.baud_field.read(cx).value().to_string();
+        let open_timeout_secs = self.settings.serial.open_timeout_secs;
+        let form = resolve_serial_form(
+            &dialog.device_path,
+            manual.as_deref(),
+            &baud_text,
+            SerialParamSelection {
+                data_bits: dialog.data_bits,
+                parity: dialog.parity,
+                stop_bits: dialog.stop_bits,
+                flow_control: dialog.flow_control,
+            },
+            open_timeout_secs,
+        );
+        let options = match form {
+            Ok(options) => options,
+            Err(message) => {
+                if let Some(dialog) = self.serial_dialog.as_mut() {
+                    dialog.error = Some(message);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        // 「保存为常用」：名称必填（trim 后非空），失败行内报错不发起连接
+        if dialog.save_favorite {
+            let name = dialog.name_field.read(cx).value().trim().to_string();
+            let connection = SerialConnection {
+                name,
+                device: options.device.clone(),
+                baud_rate: options.baud_rate,
+                data_bits: dialog.data_bits,
+                parity: dialog.parity,
+                stop_bits: dialog.stop_bits,
+                flow_control: dialog.flow_control,
+            };
+            if let Err(message) = self.save_serial_connection(connection) {
+                if let Some(dialog) = self.serial_dialog.as_mut() {
+                    dialog.error = Some(message);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        // 行内报错回调：连接管线不摸弹窗状态，失败把消息交还弹窗落行内
+        // 报错位（SerialOpenErrorSink 切片 4 接线点）；弹窗已关（用户取消
+        // 后迟到失败）回落 danger toast，不让错误无处可去。
+        let on_error: SerialOpenErrorSink = Box::new(|workspace, message, cx| {
+            if let Some(dialog) = workspace.serial_dialog.as_mut() {
+                dialog.error = Some(message);
+            } else {
+                workspace.show_server_error_toast(format!("串口连接失败: {message}"), cx);
+            }
+            cx.notify();
+        });
+        self.open_serial_connection(options, on_error, cx);
+        cx.notify();
+    }
+
     /// 触发器事件泵（render 头部，process_shortcuts 等同款位置）：事件已在
     /// audit 工作线程去抖（Notify 30s 冷却 / Highlight 锁存），这里只落地——
     /// Highlight 置位窗格锁存（标签栏圆点），Notify 弹桌面通知（复用 bell
@@ -14711,6 +15389,11 @@ impl WorkspaceView {
     }
 
     fn mark_exited(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        // 串口活动设备注册表释放（serial-design §7.3）：TerminalExited 即
+        // 会话死亡——无论窗格被立即回收（Closing 分支走 remove_pane_at）还是
+        // 留「（已退出）」待用户手动关，设备键此刻起可复用（拔线重插后重开
+        // 不再误报冲突）。
+        self.release_serial_device(id);
         let closing = self
             .panes
             .iter()
@@ -14766,6 +15449,13 @@ impl WorkspaceView {
                     && let Some(name) = pane.ssh_link.as_ref().map(|link| link.entry.name.clone())
                 {
                     disconnected_toast = Some(format!("「{name}」连接意外断开（已退出）"));
+                } else if unexpected && pane.session.session.backend() == BackendKind::Serial {
+                    // 串口拔线/致命 I/O（serial-design §7.2 兜底 3）：读端
+                    // 致命错置位 exit_unexpected 经 wrap_session 双层装饰器
+                    // 显式转发可达；复用 SSH 退出管线「连接断开」toast 形态，
+                    // 文案带设备名。串口窗格无 SshLink，重连门卫天然不命中，
+                    // v1 不自动重开（§1 非目标，重新打开即重连）。
+                    disconnected_toast = Some(format!("串口「{}」连接断开（已退出）", pane.title));
                 }
                 if !pane.title.ends_with("（已退出）") {
                     pane.title.push_str("（已退出）");
@@ -15180,6 +15870,7 @@ impl Render for WorkspaceView {
         self.process_shortcuts(window, cx);
         self.process_ssh_results(window, cx);
         self.process_sftp_results(window, cx);
+        self.process_serial_results(window, cx);
         self.process_trigger_events(window, cx);
         self.process_transfer_events(window, cx);
         self.process_flow_events(window, cx);
@@ -15226,9 +15917,10 @@ impl Render for WorkspaceView {
         let geometry_rects = pane_rects.clone();
         let focused_pane = self.active_tab().focused_pane;
         // 每个标签 = (id, 标题[自定义 > 焦点窗格], 窗格数, 自定义色, 高亮, 命令失败,
-        // SSH 标记)
+        // 会话类别)
         // 命令失败读 OSC 133 状态（termview TerminalState，tracker 锁，读侧廉价）。
-        // SSH 标记跟焦点窗格口径（与 auto_title 同源）：挂了 ssh_link 即 SSH；
+        // 会话类别跟焦点窗格口径（与 auto_title 同源）：挂了 ssh_link 即 SSH；
+        // 否则会话后端为 Serial 即串口（串口窗格无 ssh_link，§5.3）；其余本地。
         // 连接流程 attach_pane 与链路快照同一事件内完成，layout_epoch 必失效重扫。
         // A8 每帧缓存：树/状态 epoch 不变时直接复用上帧行（避免逐帧
         // leaves 遍历 + 逐窗格终端读）；标题栏/侧栏共用一份。
@@ -15258,11 +15950,22 @@ impl Render for WorkspaceView {
                             pane.id == *id && pane.terminal.read(app).last_command_failed()
                         })
                     });
-                    // SSH 标记：焦点窗格挂了 ssh_link 即 SSH（混排分屏以焦点为准）
-                    let is_ssh = self
+                    // 会话类别：焦点窗格挂了 ssh_link 即 SSH，会话后端为
+                    // Serial 即串口（混排分屏以焦点为准）
+                    let kind = self
                         .panes
                         .iter()
-                        .any(|pane| pane.id == tab.focused_pane && pane.ssh_link.is_some());
+                        .find(|pane| pane.id == tab.focused_pane)
+                        .map(|pane| {
+                            if pane.ssh_link.is_some() {
+                                TabSessionKind::Ssh
+                            } else if pane.session.session.backend() == BackendKind::Serial {
+                                TabSessionKind::Serial
+                            } else {
+                                TabSessionKind::Local
+                            }
+                        })
+                        .unwrap_or(TabSessionKind::Local);
                     (
                         tab.id,
                         title,
@@ -15270,7 +15973,7 @@ impl Render for WorkspaceView {
                         tab.color,
                         highlighted,
                         command_failed,
-                        is_ssh,
+                        kind,
                     )
                 })
                 .collect();
@@ -15924,6 +16627,14 @@ impl Render for WorkspaceView {
                 self.ai_model_dropdown_open
                     .map(|position| self.ai_models_dropdown(position, cx)),
                 |root, dropdown| root.child(dropdown),
+            )
+            // SerialDialog 下拉浮层（常用/设备/波特率/参数四小下拉，切片 4）：
+            // 同一浮层基建，deferred 保证绘制在模态弹窗之上
+            .when_some(
+                self.serial_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.dropdown_open),
+                |root, open| root.child(serial_dropdown_overlay(self, open.0, open.1, cx)),
             )
             // 一次性 toast（复制提示/服务器操作结果/失败告警）：窗口右下角
             // 短暂浮层。不 occlude、不挂鼠标事件，纯展示（挂 workspace 层
@@ -16666,10 +17377,28 @@ fn render_layout(
     }
 }
 
+/// 标签会话类别（侧栏徽标判别，serial-design §5.3 打磨片）：SSH 挂链路
+/// 快照、串口看会话后端（串口窗格无 ssh_link，backend 判别是唯一口径），
+/// 其余本地。同一窗格三态互斥。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabSessionKind {
+    Local,
+    Ssh,
+    Serial,
+}
+
 /// 标签栏行数据：(id, 标题[自定义 > 焦点窗格], 窗格数, 自定义色,
-/// 触发器高亮, 命令失败红点, SSH 标记)。类型别名压住
+/// 触发器高亮, 命令失败红点, 会话类别)。类型别名压住
 /// clippy::type_complexity（字段入列后元组越过阈值）。
-type TabLabelRow = (TabId, String, usize, Option<u32>, bool, bool, bool);
+type TabLabelRow = (
+    TabId,
+    String,
+    usize,
+    Option<u32>,
+    bool,
+    bool,
+    TabSessionKind,
+);
 
 /// 标签拖拽视觉快照：渲染侧只读（被拖行高亮 + 滑动偏移）。
 struct TabDragVisual<'a> {
@@ -16750,12 +17479,12 @@ fn left_sidebar(
                 .px_2()
                 .pb_2()
                 .children(tab_labels.iter().enumerate().map(
-                    |(index, (id, title, count, color, highlighted, command_failed, is_ssh))| {
+                    |(index, (id, title, count, color, highlighted, command_failed, kind))| {
                         let id = *id;
                         let color = *color;
                         let highlighted = *highlighted;
                         let command_failed = *command_failed;
-                        let is_ssh = *is_ssh;
+                        let kind = *kind;
                         let selected = id == active_tab_id;
                         // 截断标题复用标题栏同款缓存（A8）
                         let label = tab_titles[index].clone();
@@ -16834,19 +17563,28 @@ fn left_sidebar(
                                     .rounded_full()
                                     .bg(if selected { ui.accent } else { ui.panel_bg }),
                             })
-                            // 会话类型图标：SSH 换服务器图标，本地保留终端提示符；
-                            // 定宽容器对齐两种字形，标签列不因行而异
-                            .child(if is_ssh {
-                                div().w(px(14.0)).flex().justify_center().child(
-                                    svg()
-                                        .path("icons/server.svg")
-                                        .size(px(ICON_SM))
-                                        .text_color(ui.accent),
-                                )
-                            } else {
-                                div().w(px(14.0)).flex().justify_center().child(
-                                    div().text_size(px(13.0)).text_color(ui.accent).child("›_"),
-                                )
+                            // 会话类型徽标：SSH 换服务器图标，串口显「TTY」
+                            // 文字章（serial-design §5.3 打磨片），本地保留终端
+                            // 提示符；定宽容器对齐三种字形，标签列不因行而异
+                            .child(match kind {
+                                TabSessionKind::Ssh => {
+                                    div().w(px(18.0)).flex().justify_center().child(
+                                        svg()
+                                            .path("icons/server.svg")
+                                            .size(px(ICON_SM))
+                                            .text_color(ui.accent),
+                                    )
+                                }
+                                TabSessionKind::Serial => {
+                                    div().w(px(18.0)).flex().justify_center().child(
+                                        div().text_size(px(9.0)).text_color(ui.accent).child("TTY"),
+                                    )
+                                }
+                                TabSessionKind::Local => {
+                                    div().w(px(18.0)).flex().justify_center().child(
+                                        div().text_size(px(13.0)).text_color(ui.accent).child("›_"),
+                                    )
+                                }
                             })
                             .child(
                                 div()
@@ -17327,20 +18065,22 @@ fn render_active_dialog(
                             .child(format!("{} · {}", entry.tab_title, entry.process))
                     })),
             )
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "关闭",
-                    true,
-                    cx.listener(|this, _, window, cx| this.confirm_close(window, cx)),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    dismiss_listener(cx, WorkspaceView::cancel_close),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "关闭",
+                        cx.listener(|this, _, window, cx| this.confirm_close(window, cx)),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        dismiss_listener(cx, WorkspaceView::cancel_close),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             "确认关闭",
@@ -17356,20 +18096,22 @@ fn render_active_dialog(
             .flex_col()
             .p_4()
             .child(dialog_field_row(ui, "标签名", field))
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "保存",
-                    true,
-                    cx.listener(|this, _, _, cx| this.commit_tab_rename(cx)),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    cx.listener(|this, _, _, cx| this.cancel_tab_rename(cx)),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "保存",
+                        cx.listener(|this, _, _, cx| this.commit_tab_rename(cx)),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        cx.listener(|this, _, _, cx| this.cancel_tab_rename(cx)),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             "重命名标签",
@@ -17396,20 +18138,24 @@ fn render_active_dialog(
                     .into_iter()
                     .map(|(name, field)| dialog_field_row(ui, &name, field)),
             )
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "确定",
-                    true,
-                    cx.listener(|this, _event, _window, cx| this.submit_sftp_prompt(cx)),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    cx.listener(|this, _event, window, cx| this.dismiss_sftp_prompt(window, cx)),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "确定",
+                        cx.listener(|this, _event, _window, cx| this.submit_sftp_prompt(cx)),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        cx.listener(|this, _event, window, cx| {
+                            this.dismiss_sftp_prompt(window, cx)
+                        }),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             format!("SFTP · {}", prompt.kind.title()),
@@ -17433,20 +18179,24 @@ fn render_active_dialog(
                     .text_color(ui.text_muted)
                     .child("绝对路径（/var/log/syslog）或相对主目录（app.log、logs/a.log）"),
             )
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "下载",
-                    true,
-                    cx.listener(|this, _event, _window, cx| this.submit_sftp_download(cx)),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    cx.listener(|this, _event, window, cx| this.dismiss_sftp_download(window, cx)),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "下载",
+                        cx.listener(|this, _event, _window, cx| this.submit_sftp_download(cx)),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        cx.listener(|this, _event, window, cx| {
+                            this.dismiss_sftp_download(window, cx)
+                        }),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             format!("下载文件 · {server}"),
@@ -17474,20 +18224,22 @@ fn render_active_dialog(
                         .child("未设置时使用默认 Ctrl+Shift+Z（清空 = 恢复默认）"),
                 )
             })
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "保存",
-                    true,
-                    cx.listener(|this, _, window, cx| this.save_panel_shortcut(window, cx)),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    dismiss_listener(cx, WorkspaceView::dismiss_panel_shortcut),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "保存",
+                        cx.listener(|this, _, window, cx| this.save_panel_shortcut(window, cx)),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        dismiss_listener(cx, WorkspaceView::dismiss_panel_shortcut),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             owner.describe(),
@@ -17564,27 +18316,29 @@ fn render_active_dialog(
                     .child(format!("将删除{subject}，同时清除关联的密钥与配置。")),
             )
             .child(div().pt_2().text_color(ui.danger).child("此操作无法撤回。"))
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "删除",
-                    true,
-                    cx.listener(move |this, _, _, cx| match kind {
-                        "command" => this.delete_command(&name, cx),
-                        "server" => this.delete_server(&name, cx),
-                        "workflow" => this.delete_workflow_confirmed(&name, cx),
-                        _ => this.delete_totp_confirmed(cx),
-                    }),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    cx.listener(|this, _, window, cx| {
-                        this.dismiss_entry_delete(window, cx);
-                    }),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "删除",
+                        cx.listener(move |this, _, _, cx| match kind {
+                            "command" => this.delete_command(&name, cx),
+                            "server" => this.delete_server(&name, cx),
+                            "workflow" => this.delete_workflow_confirmed(&name, cx),
+                            _ => this.delete_totp_confirmed(cx),
+                        }),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss_entry_delete(window, cx);
+                        }),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             format!("删除确认 · {subject}"),
@@ -17603,20 +18357,22 @@ fn render_active_dialog(
                     .child(format!("将删除选中的 {count} 条历史记录。")),
             )
             .child(div().pt_2().text_color(ui.danger).child("此操作无法撤回。"))
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "删除",
-                    true,
-                    cx.listener(|this, _, _, cx| this.history_delete(cx)),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    cx.listener(|this, _, window, cx| this.dismiss_entry_delete(window, cx)),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "删除",
+                        cx.listener(|this, _, _, cx| this.history_delete(cx)),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        cx.listener(|this, _, window, cx| this.dismiss_entry_delete(window, cx)),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             "删除历史记录",
@@ -17633,20 +18389,22 @@ fn render_active_dialog(
                     .child("将清空全部历史记录（含其它会话写入的部分）。"),
             )
             .child(div().pt_2().text_color(ui.danger).child("此操作无法撤回。"))
-            .child(dialog_footer(vec![
-                setting_button(
-                    ui,
-                    "清空",
-                    true,
-                    cx.listener(|this, _, _, cx| this.history_clear(cx)),
-                ),
-                setting_button(
-                    ui,
-                    "取消",
-                    false,
-                    cx.listener(|this, _, window, cx| this.dismiss_entry_delete(window, cx)),
-                ),
-            ]));
+            .child(dialog_footer(
+                ui,
+                vec![
+                    action_button(
+                        ui,
+                        "清空",
+                        cx.listener(|this, _, _, cx| this.history_clear(cx)),
+                    ),
+                    setting_button(
+                        ui,
+                        "取消",
+                        false,
+                        cx.listener(|this, _, window, cx| this.dismiss_entry_delete(window, cx)),
+                    ),
+                ],
+            ));
         return Some(modal_dialog(
             ui,
             "清空历史记录",
@@ -17665,12 +18423,15 @@ fn render_active_dialog(
                     .text_color(ui.text_muted)
                     .child("可取消后续操作；密钥写入无法撤回，重复保存以新值覆盖。"),
             )
-            .child(dialog_footer(vec![setting_button(
+            .child(dialog_footer(
                 ui,
-                "取消",
-                false,
-                cx.listener(WorkspaceView::cancel_server),
-            )]));
+                vec![setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(WorkspaceView::cancel_server),
+                )],
+            ));
         return Some(modal_dialog(
             ui,
             "保存服务器",
@@ -17692,12 +18453,15 @@ fn render_active_dialog(
             .p_4()
             // 显式正文色：不设会继承到根容器的暗色，与卡片上其他弹窗不一致
             .child(div().text_color(ui.text).child("正在准备连接（可取消）…"))
-            .child(dialog_footer(vec![setting_button(
+            .child(dialog_footer(
                 ui,
-                "取消连接",
-                false,
-                cx.listener(WorkspaceView::cancel_server),
-            )]));
+                vec![setting_button(
+                    ui,
+                    "取消连接",
+                    false,
+                    cx.listener(WorkspaceView::cancel_server),
+                )],
+            ));
         let title = if workspace
             .ssh_request
             .as_ref()
@@ -17716,6 +18480,11 @@ fn render_active_dialog(
     }
     if let Some(ServerDialog::Connect { name, remember, .. }) = workspace.server_dialog.clone() {
         return Some(server_connect_modal(workspace, ui, name, remember, cx));
+    }
+    // 串口连接弹窗（SerialDialog，切片 4）：服务器面板工具行「串口」钮
+    // 打开，与服务器弹窗平行不耦合（serial-design §8.1）
+    if workspace.serial_dialog.is_some() {
+        return Some(serial_dialog_modal(workspace, ui, cx));
     }
     // 粘贴确认弹窗（链尾）：text 是弹窗打开时的剪贴板快照，确认粘快照或
     // 其编辑结果，全程不重读剪贴板。行数 ≤ PASTE_EDITABLE_LINE_CAP 时用
@@ -17784,20 +18553,22 @@ fn render_active_dialog(
                         )),
                 );
         }
-        body = body.child(dialog_footer(vec![
-            setting_button(
-                ui,
-                "粘贴",
-                true,
-                cx.listener(|this, _, window, cx| this.confirm_paste(window, cx)),
-            ),
-            setting_button(
-                ui,
-                "取消",
-                false,
-                dismiss_listener(cx, WorkspaceView::cancel_paste),
-            ),
-        ]));
+        body = body.child(dialog_footer(
+            ui,
+            vec![
+                action_button(
+                    ui,
+                    "粘贴",
+                    cx.listener(|this, _, window, cx| this.confirm_paste(window, cx)),
+                ),
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    dismiss_listener(cx, WorkspaceView::cancel_paste),
+                ),
+            ],
+        ));
         return Some(modal_dialog(
             ui,
             "确认多行粘贴",
@@ -17808,12 +18579,39 @@ fn render_active_dialog(
     None
 }
 
+/// 弹窗标准宽：确认/重命名等短表单弹窗。
+const MODAL_W: f32 = 480.0;
+/// 宽版弹窗宽：表单密度高的编辑类弹窗（服务器编辑/串口连接），减少
+/// 纵向拥挤与滚动。
+const MODAL_W_WIDE: f32 = 560.0;
+
 /// 弹窗骨架：暗色遮罩 + 居中卡片。点遮罩或标题栏 × 都走 cancel。
+/// 标准宽 [`MODAL_W`]；表单重的弹窗走 [`modal_dialog_wide`]。
 fn modal_dialog(
     ui: &UiPalette,
     title: impl Into<gpui::SharedString>,
     body: gpui::Div,
     cancel: impl Fn(&MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+) -> gpui::Div {
+    modal_dialog_with_width(ui, title, body, cancel, MODAL_W)
+}
+
+/// 宽版弹窗骨架：同 [`modal_dialog`]，卡片取 [`MODAL_W_WIDE`]。
+fn modal_dialog_wide(
+    ui: &UiPalette,
+    title: impl Into<gpui::SharedString>,
+    body: gpui::Div,
+    cancel: impl Fn(&MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+) -> gpui::Div {
+    modal_dialog_with_width(ui, title, body, cancel, MODAL_W_WIDE)
+}
+
+fn modal_dialog_with_width(
+    ui: &UiPalette,
+    title: impl Into<gpui::SharedString>,
+    body: gpui::Div,
+    cancel: impl Fn(&MouseDownEvent, &mut Window, &mut App) + Clone + 'static,
+    width: f32,
 ) -> gpui::Div {
     div()
         .absolute()
@@ -17828,7 +18626,7 @@ fn modal_dialog(
         .on_mouse_down(MouseButton::Left, cancel.clone())
         .child(
             div()
-                .w(px(480.0))
+                .w(px(width))
                 .debug_selector(|| "modal-card".into())
                 .max_w(relative(0.95))
                 .max_h(relative(0.90))
@@ -17950,16 +18748,41 @@ fn shortcut_editor_row(ui: &UiPalette, recorder: Entity<ShortcutRecorder>) -> gp
         .child(recorder)
 }
 
-/// 弹窗底部按钮排。
+/// 弹窗底部按钮排：动作统一右对齐（桌面模态惯例），顶部分隔线把动作区
+/// 与表单内容分开。
 /// 元素收 AnyElement 化的泛型入参：按钮元素既有 `Div`（文本钮）也有
 /// `Stateful<Div>`（setting_button 工厂），统一按 IntoElement 接收。
-fn dialog_footer(buttons: impl IntoIterator<Item = impl IntoElement>) -> gpui::Div {
-    div()
-        .debug_selector(|| "modal-footer".into())
-        .pt_4()
+fn dialog_footer(ui: &UiPalette, buttons: impl IntoIterator<Item = impl IntoElement>) -> gpui::Div {
+    footer_shell(ui)
         .flex()
+        .justify_end()
         .gap_2()
         .children(buttons)
+}
+
+/// 同 [`dialog_footer`]，左侧再挂辅助动作区（如「测试连接」+ 行内结果）：
+/// 左辅助、右动作，主次分明。
+fn dialog_footer_with_left(
+    ui: &UiPalette,
+    left: gpui::Div,
+    buttons: impl IntoIterator<Item = impl IntoElement>,
+) -> gpui::Div {
+    footer_shell(ui)
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(left.flex_1().min_w(px(0.0)))
+        .children(buttons)
+}
+
+/// footer 共用壳：分隔线 + 内边距（对齐弹窗主体 p_4 的水平节奏）。
+fn footer_shell(ui: &UiPalette) -> gpui::Div {
+    div()
+        .debug_selector(|| "modal-footer".into())
+        .mt_3()
+        .pt_3()
+        .border_t_1()
+        .border_color(ui.divider)
 }
 
 /// 弹窗内错误提示行（保存/连接失败等需要就地可见的信息）。
@@ -18006,22 +18829,24 @@ fn command_edit_modal(
     if let Some(editor) = &workspace.shortcut_editor {
         body = body.child(shortcut_editor_row(ui, editor.recorder.clone()));
     }
-    let body = body.child(dialog_footer(vec![
-        setting_button(
-            ui,
-            "保存",
-            true,
-            cx.listener(move |this, _event, window, cx| {
-                this.save_edit_command(original_name.clone(), window, cx)
-            }),
-        ),
-        setting_button(
-            ui,
-            "取消",
-            false,
-            cx.listener(WorkspaceView::cancel_command),
-        ),
-    ]));
+    let body = body.child(dialog_footer(
+        ui,
+        vec![
+            action_button(
+                ui,
+                "保存",
+                cx.listener(move |this, _event, window, cx| {
+                    this.save_edit_command(original_name.clone(), window, cx)
+                }),
+            ),
+            setting_button(
+                ui,
+                "取消",
+                false,
+                cx.listener(WorkspaceView::cancel_command),
+            ),
+        ],
+    ));
     modal_dialog(
         ui,
         title,
@@ -18046,8 +18871,9 @@ fn trigger_edit_modal(
     } else {
         "新建触发器"
     };
-    // 动作二选（选中侧高亮，toggle_controls 语义）：随保存一并落盘
-    let action_button = |label: &'static str, value: TriggerAction| -> Stateful<gpui::Div> {
+    // 动作二选（选中侧高亮，toggle_controls 语义）：随保存一并落盘。
+    // 名字用 selector 而非 button——这是选择器，与动作钮（action_button）分家
+    let action_selector = |label: &'static str, value: TriggerAction| -> Stateful<gpui::Div> {
         setting_button(
             ui,
             label,
@@ -18076,8 +18902,8 @@ fn trigger_edit_modal(
                         .flex()
                         .gap_1()
                         .pt_1()
-                        .child(action_button("桌面通知", TriggerAction::Notify))
-                        .child(action_button("标签高亮", TriggerAction::Highlight)),
+                        .child(action_selector("桌面通知", TriggerAction::Notify))
+                        .child(action_selector("标签高亮", TriggerAction::Highlight)),
                 ),
         )
         .child(
@@ -18087,22 +18913,24 @@ fn trigger_edit_modal(
                 .text_color(ui.text_secondary)
                 .child("正则按终端输出字节流匹配（如 ERROR|FATAL，中文可用）；通知按规则 30 秒去抖，高亮在聚焦窗格或重进标签后清除"),
         );
-    body = body.child(dialog_footer(vec![
-        setting_button(
-            ui,
-            "保存",
-            true,
-            cx.listener(move |this, _event, window, cx| {
-                this.save_trigger(original.clone(), action, window, cx);
-            }),
-        ),
-        setting_button(
-            ui,
-            "取消",
-            false,
-            cx.listener(WorkspaceView::cancel_trigger),
-        ),
-    ]));
+    body = body.child(dialog_footer(
+        ui,
+        vec![
+            action_button(
+                ui,
+                "保存",
+                cx.listener(move |this, _event, window, cx| {
+                    this.save_trigger(original.clone(), action, window, cx);
+                }),
+            ),
+            setting_button(
+                ui,
+                "取消",
+                false,
+                cx.listener(WorkspaceView::cancel_trigger),
+            ),
+        ],
+    ));
     modal_dialog(
         ui,
         title,
@@ -18321,25 +19149,27 @@ fn ai_edit_modal(
                 .text_color(ui.text_secondary)
                 .child("Key 只写入本机密钥环，不进 settings.toml、不随 WebDAV 同步；掩码显示时禁复制/剪切"),
         );
-    body = body.child(dialog_footer(vec![
-        setting_button(
-            ui,
-            if testing {
-                "测试中…"
-            } else {
-                "测试连接"
-            },
-            false,
-            cx.listener(|this, _event, _window, cx| this.test_ai_connection(cx)),
-        ),
-        setting_button(
-            ui,
-            "保存",
-            true,
-            cx.listener(move |this, _event, _window, cx| this.save_ai(cx)),
-        ),
-        setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_ai)),
-    ]));
+    body = body.child(dialog_footer(
+        ui,
+        vec![
+            setting_button(
+                ui,
+                if testing {
+                    "测试中…"
+                } else {
+                    "测试连接"
+                },
+                false,
+                cx.listener(|this, _event, _window, cx| this.test_ai_connection(cx)),
+            ),
+            action_button(
+                ui,
+                "保存",
+                cx.listener(move |this, _event, _window, cx| this.save_ai(cx)),
+            ),
+            setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_ai)),
+        ],
+    ));
     modal_dialog(
         ui,
         title,
@@ -18385,22 +19215,24 @@ fn command_preview_modal(
                 .child(display_command),
         );
     if display_confirm {
-        body = body.child(dialog_footer(vec![
-            setting_button(
-                ui,
-                "发送",
-                true,
-                cx.listener(|this, _event, window, cx| {
-                    this.confirm_command(window, cx);
-                }),
-            ),
-            setting_button(
-                ui,
-                "取消",
-                false,
-                cx.listener(WorkspaceView::cancel_command),
-            ),
-        ]));
+        body = body.child(dialog_footer(
+            ui,
+            vec![
+                action_button(
+                    ui,
+                    "发送",
+                    cx.listener(|this, _event, window, cx| {
+                        this.confirm_command(window, cx);
+                    }),
+                ),
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(WorkspaceView::cancel_command),
+                ),
+            ],
+        ));
     }
     modal_dialog(
         ui,
@@ -18517,15 +19349,19 @@ fn totp_edit_modal(
                         .child(format!("周期 {} 秒", meta.period)),
                 ),
         )
-        .child(dialog_footer(vec![
-            setting_button(
-                ui,
-                "保存",
-                true,
-                cx.listener(move |this, _event, _window, cx| this.save_totp(original.clone(), cx)),
-            ),
-            setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_totp)),
-        ]));
+        .child(dialog_footer(
+            ui,
+            vec![
+                action_button(
+                    ui,
+                    "保存",
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.save_totp(original.clone(), cx)
+                    }),
+                ),
+                setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_totp)),
+            ],
+        ));
     modal_dialog(
         ui,
         title,
@@ -18568,9 +19404,10 @@ fn totp_qr_modal(
                 .text_color(ui.text_secondary)
                 .child(format!("用手机验证器扫描即可导入「{}」", dialog.name)),
         )
-        .child(dialog_footer(vec![setting_button(
-            ui, "关闭", false, close,
-        )]));
+        .child(dialog_footer(
+            ui,
+            vec![setting_button(ui, "关闭", false, close)],
+        ));
     modal_dialog(ui, format!("动态码二维码 · {}", dialog.name), body, cancel)
 }
 
@@ -18668,42 +19505,6 @@ fn server_edit_modal(
                     None,
                 ))
         })
-        // 测试连接：用当前主机/端口探测 TCP 连通与 SSH 横幅（直连、不带
-        // 认证）；结果行内显示，两态都可用（SSH 命令解析后字段同样有值）。
-        .child(
-            div()
-                .pt_3()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(setting_button(
-                    ui,
-                    "测试连接",
-                    false,
-                    cx.listener(|this, _, _, cx| this.test_server_connection(cx)),
-                ))
-                .children(match workspace.server_test_state.clone() {
-                    Some(ServerTestState::Running) => Some(
-                        div()
-                            .text_size(px(TEXT_BODY_SM))
-                            .text_color(ui.text_secondary)
-                            .child("测试中…"),
-                    ),
-                    Some(ServerTestState::Ok { detail, ms }) => Some(
-                        div()
-                            .text_size(px(TEXT_BODY_SM))
-                            .text_color(ui.accent)
-                            .child(format!("✓ {detail}（{ms}ms）")),
-                    ),
-                    Some(ServerTestState::Failed { reason, ms }) => Some(
-                        div()
-                            .text_size(px(TEXT_BODY_SM))
-                            .text_color(ui.danger)
-                            .child(format!("✗ {reason}（{ms}ms）")),
-                    ),
-                    None => None,
-                }),
-        )
         // 可选字段折叠：私钥/编码/分组/跳板/备注默认收起，弹窗不再一屏排满
         .child(
             div()
@@ -18777,10 +19578,11 @@ fn server_edit_modal(
                     let selected = meta.tab_color.as_deref() == Some(hex.as_str());
                     div()
                         .size(px(14.0))
-                        .rounded_sm()
+                        .rounded_full()
                         .bg(rgb(swatch))
                         .when(selected, |color_box| {
-                            color_box.border_1().border_color(ui.text)
+                            // 选中态 accent 外环（与标签右键菜单同一口径）
+                            color_box.border_1().border_color(ui.accent)
                         })
                         .hover(|style| style.opacity(0.75))
                         .on_mouse_down(
@@ -18820,23 +19622,59 @@ fn server_edit_modal(
                 ),
         )
         .child(div().pt_2().text_size(px(11.0)).text_color(ui.text_secondary).child("私钥模式凭据为本机私钥的解锁口令，可留空。客户端仍需与服务端公钥配对的私钥；选择 Agent 时使用系统 SSH agent，不读取密码密钥环。"))
-        .child(dialog_footer(vec![
-            setting_button(
-                ui,
-                "保存",
-                true,
-                cx.listener(move |this, _event, _window, cx| {
-                    this.save_server(original.clone(), cx)
+        // footer：左辅助（测试连接 + 行内结果），右动作（取消 + 保存主钮）。
+        // 测试连接用当前主机/端口探测 TCP 连通与 SSH 横幅（直连、不带
+        // 认证）；结果就地显示，两态都可用（SSH 命令解析后字段同样有值）。
+        .child(dialog_footer_with_left(
+            ui,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(setting_button(
+                    ui,
+                    "测试连接",
+                    false,
+                    cx.listener(|this, _, _, cx| this.test_server_connection(cx)),
+                ))
+                .children(match workspace.server_test_state.clone() {
+                    Some(ServerTestState::Running) => Some(
+                        div()
+                            .text_size(px(TEXT_BODY_SM))
+                            .text_color(ui.text_secondary)
+                            .child("测试中…"),
+                    ),
+                    Some(ServerTestState::Ok { detail, ms }) => Some(
+                        div()
+                            .text_size(px(TEXT_BODY_SM))
+                            .text_color(ui.accent)
+                            .child(format!("✓ {detail}（{ms}ms）")),
+                    ),
+                    Some(ServerTestState::Failed { reason, ms }) => Some(
+                        div()
+                            .text_size(px(TEXT_BODY_SM))
+                            .text_color(ui.danger)
+                            .child(format!("✗ {reason}（{ms}ms）")),
+                    ),
+                    None => None,
                 }),
-            ),
-            setting_button(
-                ui,
-                "取消",
-                false,
-                cx.listener(WorkspaceView::cancel_server),
-            ),
-        ]));
-    modal_dialog(
+            vec![
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(WorkspaceView::cancel_server),
+                ),
+                action_button(
+                    ui,
+                    "保存",
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.save_server(original.clone(), cx)
+                    }),
+                ),
+            ],
+        ));
+    modal_dialog_wide(
         ui,
         title,
         body,
@@ -18998,17 +19836,19 @@ fn server_group_rename_modal(
                 .into_iter()
                 .map(|(name, field)| dialog_field_row(ui, &name, field)),
         )
-        .child(dialog_footer(vec![
-            setting_button(
-                ui,
-                "保存",
-                true,
-                cx.listener(move |this, _event, _window, cx| {
-                    this.save_group_rename(original.clone(), cx)
-                }),
-            ),
-            setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_server)),
-        ]));
+        .child(dialog_footer(
+            ui,
+            vec![
+                action_button(
+                    ui,
+                    "保存",
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.save_group_rename(original.clone(), cx)
+                    }),
+                ),
+                setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_server)),
+            ],
+        ));
     modal_dialog(
         ui,
         title,
@@ -19094,15 +19934,18 @@ fn server_connect_modal(
         .when(busy, |body| {
             body.child(div().pt_2().text_color(ui.text).child("正在连接，可取消…"))
         })
-        .child(dialog_footer(vec![
-            setting_button(
-                ui,
-                if busy { "连接中…" } else { "连接" },
-                !busy,
-                cx.listener(|this, _event, _window, cx| this.submit_server_connect(cx)),
-            ),
-            setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_server)),
-        ]));
+        .child(dialog_footer(
+            ui,
+            vec![
+                setting_button(
+                    ui,
+                    if busy { "连接中…" } else { "连接" },
+                    !busy,
+                    cx.listener(|this, _event, _window, cx| this.submit_server_connect(cx)),
+                ),
+                setting_button(ui, "取消", false, cx.listener(WorkspaceView::cancel_server)),
+            ],
+        ));
     // SFTP 面板补输与 shell 连接共用弹窗，标题标注去向
     let title = if workspace
         .ssh_request
@@ -19119,6 +19962,688 @@ fn server_connect_modal(
         body,
         dismiss_listener(cx, WorkspaceView::dismiss_server),
     )
+}
+
+// ---------------------------------------------------------------------------
+// SerialDialog（串口连接弹窗，docs/serial-design.md §8.1，切片 4）。
+// 与 ServerDialog 平行不耦合（方案 A 核心取舍：服务器列表是 SSH 语义区）。
+// ---------------------------------------------------------------------------
+
+/// 串口连接弹窗（窗口级模态，ServerDialog::Connect 同模式骨架）：顶部
+/// 「常用」一键预填下拉（每项带二次确认删除钮）、设备下拉 + 刷新 +
+/// 「手动输入路径」折叠项、波特率（预设+手填）与数据位/校验/停止位/流控
+/// 四小下拉（默认 8N1 无流控）、流控选硬件旁注线缆要求、「保存为常用」
+/// 复选 + 名称输入（同名 upsert 覆盖）。
+fn serial_dialog_modal(
+    workspace: &mut WorkspaceView,
+    ui: &UiPalette,
+    cx: &mut Context<WorkspaceView>,
+) -> gpui::Div {
+    let Some(dialog) = workspace.serial_dialog.as_ref() else {
+        return div();
+    };
+    let devices = dialog.devices.clone();
+    let device_path = dialog.device_path.clone();
+    let manual_open = dialog.manual_open;
+    let manual_field = dialog.manual_field.clone();
+    let manual_value = dialog.manual_field.read(cx).value().trim().to_string();
+    let baud_field = dialog.baud_field.clone();
+    let baud_text = dialog.baud_field.read(cx).value().trim().to_string();
+    let data_bits = dialog.data_bits;
+    let parity = dialog.parity;
+    let stop_bits = dialog.stop_bits;
+    let flow_control = dialog.flow_control;
+    let save_favorite = dialog.save_favorite;
+    let name_field = dialog.name_field.clone();
+    let name_value = dialog.name_field.read(cx).value().trim().to_string();
+    let error = dialog.error.clone();
+    let has_favorite = workspace
+        .settings
+        .serial
+        .connections
+        .iter()
+        .any(|connection| connection.name == name_value);
+
+    // 下拉触发区当前值文案
+    let device_label = serial_device_trigger_label(&devices, &device_path, &manual_value);
+    let baud_display = if baud_text.is_empty() {
+        "预设".to_string()
+    } else {
+        baud_text.clone()
+    };
+    let param_trigger = |ui: &UiPalette,
+                         id: &str,
+                         label: &'static str,
+                         value: &str,
+                         kind: SerialDropdown,
+                         cx: &mut Context<WorkspaceView>| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(ui.text_secondary)
+                    .child(label),
+            )
+            .child(div().flex_1().min_w(px(0.0)).child(serial_dropdown_trigger(
+                ui,
+                id,
+                value.to_string(),
+                false,
+                kind,
+                cx,
+            )))
+    };
+
+    let mut body = div()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .when_some(error, |body, error| {
+            body.child(dialog_error_line(ui, error))
+        });
+    // 顶部「常用」下拉：已保存连接一键预填（§8.1）；label 显示当前预填名
+    body = body.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(ui.text_secondary)
+                    .child("常用"),
+            )
+            .child(div().flex_1().min_w(px(0.0)).child(serial_dropdown_trigger(
+                ui,
+                "serial-favorites-trigger",
+                if has_favorite {
+                    name_value.clone()
+                } else {
+                    "选择常用连接预填…".into()
+                },
+                !has_favorite,
+                SerialDropdown::Favorites,
+                cx,
+            ))),
+    );
+    // 设备下拉 + 刷新
+    body = body.child(
+        div()
+            .flex()
+            .items_end()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(ui.text_secondary)
+                            .child("设备"),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).child(serial_dropdown_trigger(
+                        ui,
+                        "serial-device-trigger",
+                        device_label,
+                        device_path.is_empty() && manual_value.is_empty(),
+                        SerialDropdown::Device,
+                        cx,
+                    ))),
+            )
+            .child(setting_button(
+                ui,
+                "刷新",
+                false,
+                cx.listener(|this, _, _, cx| this.refresh_serial_devices(cx)),
+            )),
+    );
+    // 「手动输入路径」折叠项（枚举外设备兜底，§7.1）
+    body = body
+        .child(
+            div()
+                .id("serial-manual-toggle")
+                .text_size(px(11.0))
+                .text_color(ui.text_secondary)
+                .cursor_pointer()
+                .hover(|style| style.text_color(ui.text))
+                .child(if manual_open {
+                    "▾ 手动输入路径（枚举外设备）"
+                } else {
+                    "▸ 手动输入路径（枚举外设备）"
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.toggle_serial_manual(cx)),
+                ),
+        )
+        .when(manual_open, |body| {
+            body.child(dialog_field_row(ui, "设备路径", manual_field)).child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(ui.text_muted)
+                    .child("填绝对路径（/dev/ttyUSB0、/dev/cu.usbserial-*）；板载 ttyS*、蓝牙串口等枚举外设备走这里"),
+            )
+        });
+    // 参数行 1：波特率（预设下拉 + 手填，§8.1）
+    body = body.child(
+        div()
+            .flex()
+            .items_end()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(150.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(ui.text_secondary)
+                            .child("波特率"),
+                    )
+                    .child(baud_field),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(ui.text_secondary)
+                            .child("预设"),
+                    )
+                    .child(serial_dropdown_trigger(
+                        ui,
+                        "serial-baud-trigger",
+                        baud_display,
+                        baud_text.is_empty(),
+                        SerialDropdown::Baud,
+                        cx,
+                    )),
+            ),
+    );
+    // 参数行 2：数据位/校验/停止位/流控四小下拉（默认 8-N-1-无）
+    body = body.child(
+        div()
+            .flex()
+            .items_end()
+            .gap_2()
+            .child(param_trigger(
+                ui,
+                "serial-databits-trigger",
+                "数据位",
+                serial_data_bits_label(data_bits),
+                SerialDropdown::DataBits,
+                cx,
+            ))
+            .child(param_trigger(
+                ui,
+                "serial-parity-trigger",
+                "校验",
+                serial_parity_label(parity),
+                SerialDropdown::Parity,
+                cx,
+            ))
+            .child(param_trigger(
+                ui,
+                "serial-stopbits-trigger",
+                "停止位",
+                serial_stop_bits_label(stop_bits),
+                SerialDropdown::StopBits,
+                cx,
+            ))
+            .child(param_trigger(
+                ui,
+                "serial-flow-trigger",
+                "流控",
+                serial_flow_control_label(flow_control),
+                SerialDropdown::FlowControl,
+                cx,
+            )),
+    );
+    // 流控选「硬件」旁注（§8.1）：写路径已线程化不冻结 UI，提示防的是
+    // 会话半死不活（缺 CTS 线时发送停摆）
+    if flow_control == SerialFlowControl::Hardware {
+        body = body.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(ui.text_secondary)
+                .child("硬件流控需线缆含 RTS/CTS 线，缺线会导致发送停摆"),
+        );
+    }
+    // 「保存为常用」复选 + 名称输入（同名 = 覆盖，§6.1 upsert）
+    body = body.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(setting_button(
+                ui,
+                if save_favorite {
+                    "保存为常用 ✓"
+                } else {
+                    "保存为常用"
+                },
+                save_favorite,
+                cx.listener(|this, _, _, cx| this.toggle_serial_save_favorite(cx)),
+            ))
+            .when(save_favorite, |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(name_field)
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(ui.text_muted)
+                                .child("同名保存将覆盖既有条目"),
+                        ),
+                )
+            }),
+    );
+    let body = body.child(dialog_footer(
+        ui,
+        vec![
+            setting_button(
+                ui,
+                "取消",
+                false,
+                cx.listener(|this, _, _, cx| this.close_serial_dialog(cx)),
+            ),
+            action_button(
+                ui,
+                "连接",
+                cx.listener(|this, _, _, cx| this.submit_serial_dialog(cx)),
+            ),
+        ],
+    ));
+    modal_dialog_wide(
+        ui,
+        "串口连接",
+        body,
+        dismiss_listener(cx, |this, _window, cx| this.close_serial_dialog(cx)),
+    )
+}
+
+/// 设备下拉触发区文案：选中设备显示其 display（含 USB 元数据，§7.1），
+/// 列表外路径显示短名；手填非空且未选中时提示手填路径。
+fn serial_device_trigger_label(
+    devices: &[laterterm_serial::device::SerialDeviceInfo],
+    device_path: &str,
+    manual_value: &str,
+) -> String {
+    if !device_path.is_empty() {
+        return devices
+            .iter()
+            .find(|device| device.path == device_path)
+            .map(|device| device.display.clone())
+            .unwrap_or_else(|| laterterm_serial::device::device_short_name(device_path));
+    }
+    if !manual_value.is_empty() {
+        return format!("手填：{manual_value}");
+    }
+    "请选择设备".into()
+}
+
+fn serial_data_bits_label(value: SerialDataBits) -> &'static str {
+    SERIAL_DATA_BITS_OPTIONS
+        .iter()
+        .find(|(_, candidate)| *candidate == value)
+        .map(|(label, _)| *label)
+        .unwrap_or("8")
+}
+
+fn serial_parity_label(value: SerialParity) -> &'static str {
+    SERIAL_PARITY_OPTIONS
+        .iter()
+        .find(|(_, candidate)| *candidate == value)
+        .map(|(label, _)| *label)
+        .unwrap_or("无")
+}
+
+fn serial_stop_bits_label(value: SerialStopBits) -> &'static str {
+    SERIAL_STOP_BITS_OPTIONS
+        .iter()
+        .find(|(_, candidate)| *candidate == value)
+        .map(|(label, _)| *label)
+        .unwrap_or("1")
+}
+
+fn serial_flow_control_label(value: SerialFlowControl) -> &'static str {
+    SERIAL_FLOW_CONTROL_OPTIONS
+        .iter()
+        .find(|(_, candidate)| *candidate == value)
+        .map(|(label, _)| *label)
+        .unwrap_or("无")
+}
+
+/// SerialDialog 的下拉触发区（当前值 + ▾；点击展开浮层，workflow
+/// dropdown_control 同款观感）。占位态（muted）灰显文案。
+fn serial_dropdown_trigger(
+    ui: &UiPalette,
+    id: &str,
+    label: String,
+    muted: bool,
+    kind: SerialDropdown,
+    cx: &mut Context<WorkspaceView>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(gpui::SharedString::from(format!("{id}-control")))
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(ui.border_strong)
+        .bg(ui.card_bg)
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.toggle_serial_dropdown(kind, event.position, cx)
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(if muted { ui.text_muted } else { ui.text })
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(ui.text_secondary)
+                .child("▾"),
+        )
+}
+
+/// SerialDialog 下拉浮层（常用/设备/波特率/参数四小下拉共用一套基建：
+/// anchored + snap_to_window + 外点收起 + 菜单内点击防穿透；deferred +
+/// with_priority(1) 保证绘制在模态弹窗之上，workflow_reference_dropdown
+/// 先例）。
+fn serial_dropdown_overlay(
+    workspace: &WorkspaceView,
+    kind: SerialDropdown,
+    position: Point<Pixels>,
+    cx: &mut Context<WorkspaceView>,
+) -> gpui::AnyElement {
+    let ui = workspace.ui_colors();
+    let mut column = div()
+        .id("serial-dropdown")
+        .min_w(px(200.0))
+        .max_h(px(240.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .py_1()
+        .bg(ui.card_bg)
+        .border_1()
+        .border_color(ui.border_strong)
+        .rounded_md()
+        .shadow(overlay_shadow())
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            if let Some(dialog) = this.serial_dialog.as_mut() {
+                dialog.dropdown_open = None;
+            }
+            cx.notify();
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    let Some(dialog) = workspace.serial_dialog.as_ref() else {
+        return div().into_any_element();
+    };
+    match kind {
+        // 「常用」：名称点选 = 预填表单；删除钮两段式（首击置确认，
+        // 再击同名执行，delete_command 口径）
+        SerialDropdown::Favorites => {
+            let connections = workspace.settings.serial.connections.clone();
+            let delete_confirm = dialog.delete_confirm.clone();
+            if connections.is_empty() {
+                column = column.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(12.0))
+                        .text_color(ui.text_muted)
+                        .child("暂无常用连接；连接时勾选「保存为常用」即可保存"),
+                );
+            }
+            for (index, connection) in connections.iter().enumerate() {
+                let name = connection.name.clone();
+                let armed = delete_confirm.as_deref() == Some(name.as_str());
+                let prefill_name = name.clone();
+                let row = div()
+                    .id(gpui::SharedString::from(format!("serial-fav-{index}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .hover(|style| style.bg(ui.hover_bg))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.prefill_serial_connection(&prefill_name, cx)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(ui.text)
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .max_w(px(150.0))
+                            .text_size(px(10.0))
+                            .text_color(ui.text_muted)
+                            .child(format!(
+                                "{} {}",
+                                connection.baud_rate,
+                                laterterm_serial::device::device_short_name(&connection.device)
+                            )),
+                    )
+                    // 删除钮包一层拦截冒泡：GPUI 鼠标事件按子→父冒泡，不拦
+                    // 的话点击会落到整行的预填 handler，把浮层提前关掉、
+                    // 两段式确认走不完。
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(setting_button_keyed(
+                                &ui,
+                                gpui::SharedString::from(format!("serial-fav-del-{index}")),
+                                if armed { "确认删除" } else { "删除" },
+                                armed,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.delete_serial_connection(&name, cx);
+                                }),
+                            )),
+                    );
+                column = column.child(row);
+            }
+        }
+        // 设备：display 文案（含 USB 元数据），选中高亮
+        SerialDropdown::Device => {
+            let selected = dialog.device_path.clone();
+            for device in &dialog.devices {
+                let path = device.path.clone();
+                let is_selected = path == selected;
+                column = column.child(
+                    div()
+                        .id(gpui::SharedString::from(format!(
+                            "serial-device-{}",
+                            serial_device_key(&path)
+                        )))
+                        .px_3()
+                        .py_1()
+                        .text_size(px(12.0))
+                        .text_color(if is_selected { ui.accent } else { ui.text })
+                        .when(is_selected, |item| item.bg(ui.hover_bg))
+                        .hover(|item| item.bg(ui.hover_bg))
+                        .cursor_pointer()
+                        .child(device.display.clone())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_serial_device(path.clone(), cx)
+                            }),
+                        ),
+                );
+            }
+            if dialog.devices.is_empty() {
+                column = column.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(12.0))
+                        .text_color(ui.text_muted)
+                        .child("未发现串口设备；插上设备后点「刷新」，或手动输入路径"),
+                );
+            }
+        }
+        // 波特率预设（§8.1 八档）；非标值直接改输入框
+        SerialDropdown::Baud => {
+            let selected = dialog.baud_field.read(cx).value().trim().to_string();
+            for rate in SERIAL_BAUD_PRESETS {
+                let is_selected = rate.to_string() == selected;
+                column = column.child(
+                    div()
+                        .id(gpui::SharedString::from(format!("serial-baud-{rate}")))
+                        .px_3()
+                        .py_1()
+                        .text_size(px(12.0))
+                        .text_color(if is_selected { ui.accent } else { ui.text })
+                        .when(is_selected, |item| item.bg(ui.hover_bg))
+                        .hover(|item| item.bg(ui.hover_bg))
+                        .cursor_pointer()
+                        .child(rate.to_string())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_serial_baud_preset(rate, cx)
+                            }),
+                        ),
+                );
+            }
+        }
+        // 参数四小下拉：候选表来自模块级常量
+        SerialDropdown::DataBits => {
+            let selected = SerialParamValue::DataBits(dialog.data_bits);
+            for (label, value) in SERIAL_DATA_BITS_OPTIONS {
+                column = column.child(serial_param_option(
+                    &ui,
+                    label,
+                    SerialParamValue::DataBits(value),
+                    selected,
+                    kind,
+                    cx,
+                ));
+            }
+        }
+        SerialDropdown::Parity => {
+            let selected = SerialParamValue::Parity(dialog.parity);
+            for (label, value) in SERIAL_PARITY_OPTIONS {
+                column = column.child(serial_param_option(
+                    &ui,
+                    label,
+                    SerialParamValue::Parity(value),
+                    selected,
+                    kind,
+                    cx,
+                ));
+            }
+        }
+        SerialDropdown::StopBits => {
+            let selected = SerialParamValue::StopBits(dialog.stop_bits);
+            for (label, value) in SERIAL_STOP_BITS_OPTIONS {
+                column = column.child(serial_param_option(
+                    &ui,
+                    label,
+                    SerialParamValue::StopBits(value),
+                    selected,
+                    kind,
+                    cx,
+                ));
+            }
+        }
+        SerialDropdown::FlowControl => {
+            let selected = SerialParamValue::FlowControl(dialog.flow_control);
+            for (label, value) in SERIAL_FLOW_CONTROL_OPTIONS {
+                column = column.child(serial_param_option(
+                    &ui,
+                    label,
+                    SerialParamValue::FlowControl(value),
+                    selected,
+                    kind,
+                    cx,
+                ));
+            }
+        }
+    }
+    deferred(anchored().position(position).snap_to_window().child(column))
+        .with_priority(1)
+        .into_any_element()
+}
+
+/// 参数四小下拉的单个候选项（选中高亮，点选写回并收起）。
+fn serial_param_option(
+    ui: &UiPalette,
+    label: &'static str,
+    value: SerialParamValue,
+    selected: SerialParamValue,
+    kind: SerialDropdown,
+    cx: &mut Context<WorkspaceView>,
+) -> gpui::Stateful<gpui::Div> {
+    let is_selected = value == selected;
+    div()
+        .id(gpui::SharedString::from(format!(
+            "serial-param-{:?}-{label}",
+            kind
+        )))
+        .px_3()
+        .py_1()
+        .text_size(px(12.0))
+        .text_color(if is_selected { ui.accent } else { ui.text })
+        .when(is_selected, |item| item.bg(ui.hover_bg))
+        .hover(|item| item.bg(ui.hover_bg))
+        .cursor_pointer()
+        .child(label)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.select_serial_param(kind, value, cx);
+            }),
+        )
 }
 
 fn server_import_modal(
@@ -19176,20 +20701,22 @@ fn server_import_modal(
                 .text_color(ui.text_secondary)
                 .child("任何来源都不迁移凭据：首次连接补输一次即可（可记住入密钥环）"),
         )
-        .child(dialog_footer(vec![
-            setting_button(
-                ui,
-                "开始导入",
-                true,
-                cx.listener(|this, _event, _window, cx| this.start_server_import(cx)),
-            ),
-            setting_button(
-                ui,
-                "取消",
-                false,
-                cx.listener(WorkspaceView::cancel_server_import),
-            ),
-        ]));
+        .child(dialog_footer(
+            ui,
+            vec![
+                action_button(
+                    ui,
+                    "开始导入",
+                    cx.listener(|this, _event, _window, cx| this.start_server_import(cx)),
+                ),
+                setting_button(
+                    ui,
+                    "取消",
+                    false,
+                    cx.listener(WorkspaceView::cancel_server_import),
+                ),
+            ],
+        ));
     modal_dialog(
         ui,
         "导入服务器",
@@ -19286,10 +20813,9 @@ fn render_totp_section(
     let error = workspace.totp_error.clone();
 
     panel = panel
-        .child(setting_button(
+        .child(action_button(
             ui,
             "新建动态码",
-            true,
             cx.listener(|this, _event, window, cx| this.edit_totp(None, window, cx)),
         ))
         .child(panel_caption("密钥存储于本机文件，免系统授权弹窗", ui))
@@ -19639,10 +21165,9 @@ fn render_workflow_section(
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(div().flex_1().min_w(px(0.0)).child(setting_button(
+                .child(div().flex_1().min_w(px(0.0)).child(action_button(
                     ui,
                     "新建工作流",
-                    true,
                     cx.listener(|this, _event, window, cx| this.edit_workflow(None, window, cx)),
                 ))),
         )
@@ -19681,7 +21206,7 @@ fn workflow_entry_row(
         .collect::<Vec<_>>()
         .join(" → ");
     let name = workflow.name.clone();
-    server_list_item(ui)
+    entry_card_base(ui)
         .debug_selector(move || format!("workflow-card-{name}"))
         .child(
             div()
@@ -20035,20 +21560,22 @@ fn workflow_edit_modal(
                 .child(timeout),
         );
     }
-    let body = body.child(dialog_footer(vec![
-        setting_button(
-            ui,
-            "取消",
-            false,
-            cx.listener(|this, _, _, cx| this.close_workflow_dialog(cx)),
-        ),
-        setting_button(
-            ui,
-            "保存",
-            true,
-            cx.listener(|this, _, _, cx| this.save_edit_workflow(cx)),
-        ),
-    ]));
+    let body = body.child(dialog_footer(
+        ui,
+        vec![
+            setting_button(
+                ui,
+                "取消",
+                false,
+                cx.listener(|this, _, _, cx| this.close_workflow_dialog(cx)),
+            ),
+            action_button(
+                ui,
+                "保存",
+                cx.listener(|this, _, _, cx| this.save_edit_workflow(cx)),
+            ),
+        ],
+    ));
     modal_dialog(
         ui,
         &title,
@@ -20077,10 +21604,9 @@ fn render_server_section(
                         .debug_selector(|| "server-new-button".into())
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(setting_button(
+                        .child(action_button(
                             ui,
                             "新建服务器",
-                            true,
                             cx.listener(|this, _event, window, cx| {
                                 this.edit_server(None, window, cx)
                             }),
@@ -20100,6 +21626,21 @@ fn render_server_section(
                             "导出",
                             false,
                             cx.listener(|this, _event, _window, cx| this.export_servers(cx)),
+                        )),
+                )
+                // 「串口」连接入口（serial-design §8.1 切片 4）：与新建/
+                // 导入/导出同排；不进服务器列表（方案 A：服务器列表是 SSH
+                // 语义区，串口条目会污染密钥环命名空间与 TCP 探测语义）
+                .child(
+                    div()
+                        .debug_selector(|| "server-serial-button".into())
+                        .child(setting_button(
+                            ui,
+                            "串口",
+                            false,
+                            cx.listener(|this, _event, window, cx| {
+                                this.open_serial_dialog(window, cx)
+                            }),
                         )),
                 ),
         )
@@ -20348,7 +21889,8 @@ fn server_entry_row(
         Some(color) => div().w(px(3.0)).rounded_full().bg(rgb(color)),
         None => div().w(px(3.0)).rounded_full(),
     };
-    let card = server_list_item(ui)
+    // 服务器条目卡与工作流/动态码/AI 卡统一容器（行内钮自交互，不整卡可点）
+    let card = entry_card_base(ui)
         .debug_selector(move || format!("server-card-{name}"))
         // 第一行：名称 + 隧道 chip + 连接
         .child(
@@ -20385,7 +21927,11 @@ fn server_entry_row(
                             .rounded_sm()
                             .text_size(px(11.0))
                             .text_color(color)
-                            .bg(ui.card_bg)
+                            // chip 浮在条目卡（card_bg）之上，底色取浮层档
+                            // + 提亮描边，否则与卡片底融成一片
+                            .bg(ui.elevated_bg)
+                            .border_1()
+                            .border_color(ui.border_strong)
                             .child(label),
                     )
                 })
@@ -20641,32 +22187,26 @@ fn sidebar_icon_button(
     }
 }
 
-/// 服务器采用列表而非重卡片，减少视觉噪声和垂直占用。
-fn server_list_item(ui: &UiPalette) -> gpui::Div {
-    div()
-        .pt_3()
-        .pb_3()
-        .px_1()
-        .flex()
-        .flex_col()
-        .border_b_1()
-        .border_color(ui.card_bg)
-        .hover(|style| style.bg(ui.hover_bg))
-}
-
-/// 侧栏列表项使用低对比度背景，强调色留给选中项和主要操作。
-fn entry_card(ui: &UiPalette) -> gpui::Div {
+/// 条目卡底座：低对比度卡片（卡片底 + 同色描边 + 圆角 + hover 提亮），
+/// 强调色留给选中项和主要操作。不含指针与行级点击语义——整卡可点的
+/// 页签（如动态码整卡复制）用 [`entry_card`]，行内钮自交互的页签
+/// （服务器/工作流）直接用本底座。
+fn entry_card_base(ui: &UiPalette) -> gpui::Div {
     div()
         .mt_2()
         .p_3()
         .flex()
         .flex_col()
         .rounded_md()
-        .cursor_pointer()
         .bg(ui.card_bg)
         .border_1()
         .border_color(ui.card_bg)
         .hover(|style| style.bg(ui.hover_bg))
+}
+
+/// 可点条目卡：[`entry_card_base`] + 整卡指针（整卡即主交互的页签用）。
+fn entry_card(ui: &UiPalette) -> gpui::Div {
+    entry_card_base(ui).cursor_pointer()
 }
 
 /// 侧栏的固定标题与条目数量。
@@ -20986,6 +22526,184 @@ fn wrap_session(
         crate::audit::wrap_audit(session, pane, label, settings.session_logging, hub);
     (session, tap, events_rx)
 }
+
+/// 串口活动设备注册表的设备键（serial-design §7.3）。
+///
+/// macOS 同一硬件有 `tty.*`/`cu.*` 双节点（flock 按 vnode，两节点互不
+/// 感知），手填路径可绕过枚举的 cu.* 过滤——键必须归一到 cu.* 才拦得住
+/// 「tty.* 已开、cu.* 再开」的双开。归一按基名前缀 `tty.` → `cu.`，全
+/// 平台统一执行：Linux 设备基名（ttyUSB*/ttyACM*）不含 `tty.` 前缀，
+/// 无条件归一无副作用，且纯函数在任意平台可测（§9.1 cfg 无关口径）。
+pub(crate) fn serial_device_key(device_path: &str) -> String {
+    let path = Path::new(device_path);
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(base)) => {
+            let base = base.to_string_lossy();
+            match base.strip_prefix("tty.") {
+                Some(rest) => parent
+                    .join(format!("cu.{rest}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                None => device_path.to_string(),
+            }
+        }
+        // 无父目录或无文件名成分（空串/纯根）：原样作键
+        _ => device_path.to_string(),
+    }
+}
+
+/// 串口打开失败 → 弹窗行内报错文案（serial-design §7.2 三分支，纯函数
+/// 可单测）。类别判定复用 laterterm_serial 的 `open_error_class`（spawn
+/// 把类别编进 ErrorKind：NotFound→拔出提示、ResourceBusy→占用提示、
+/// PermissionDenied→dialout 提示）。spawn 产物的 Display 已含分支文案与
+/// 原始描述，原样透出；裸 io::Error（mock 注入等无内嵌文案的来源）以
+/// 分支提示为文案、Display 作注记，保证三分支文案恒可达。
+pub(crate) fn serial_open_error_message(error: &std::io::Error) -> String {
+    let hint = laterterm_serial::open_error_class(error).hint();
+    let shown = error.to_string();
+    if shown.contains(hint) {
+        shown
+    } else {
+        format!("{hint}（{shown}）")
+    }
+}
+
+/// 连接中预算耗尽的合成失败（open_serial_connection_with 预算监督线程
+/// 构造，评审修复）：`ErrorKind::TimedOut` 编码「连接超时」类别（
+/// laterterm_serial 的 open_error_class 可还原），Display 自带类别 hint
+/// 与预算秒数——serial_open_error_message 见文案已含 hint 不再重复缀前缀。
+/// 预算语义 = app 层等待上限，非 open(2) 本身的超时（挂死的工厂线程不可
+/// 取消，随其返回或进程退出回收，注记见 open_serial_connection_with）。
+fn serial_open_timeout_error(open_timeout: Duration) -> std::io::Error {
+    // macOS 手填路径的主害源提示（§7.1：/dev/tty.* 无载波卡 open）按平台
+    // #[cfg] 隔离，Linux 用户不见无关句子。
+    #[cfg(target_os = "macos")]
+    const PLATFORM_HINT: &str = "。macOS 手填路径请用 /dev/cu.*（/dev/tty.* 无载波时会永久挂起）";
+    #[cfg(not(target_os = "macos"))]
+    const PLATFORM_HINT: &str = "";
+    let hint = laterterm_serial::SerialOpenErrorClass::TimedOut.hint();
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "{hint}（等待 {} 秒无响应，已放弃本次连接；预算可改设置 [serial] open_timeout_secs）{PLATFORM_HINT}",
+            open_timeout.as_secs()
+        ),
+    )
+}
+
+/// SerialDialog 参数四件套（`resolve_serial_form` 的打包入参：数据位/
+/// 校验/停止位/流控同进同出，弹窗草稿与常用条目都按这份口径传递）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SerialParamSelection {
+    pub data_bits: SerialDataBits,
+    pub parity: SerialParity,
+    pub stop_bits: SerialStopBits,
+    pub flow_control: SerialFlowControl,
+}
+
+/// SerialDialog 表单 → 连接参数解析（纯函数，GPUI 无关，§9.1 参数校验
+/// 单测口径）。设备取手填（非空，优先）或下拉选中；手填走
+/// `validate_manual_device_path` 三条款校验（§7.1）；波特率手填解析，
+/// 0/非数字拒绝，非标值放行（§6.1 不做白名单硬卡）。失败返回行内报错
+/// 文案，成功返回可直接交给 `open_serial_connection` 的参数。
+pub(crate) fn resolve_serial_form(
+    selected_device: &str,
+    manual_path: Option<&str>,
+    baud_text: &str,
+    params: SerialParamSelection,
+    open_timeout_secs: u64,
+) -> Result<laterterm_serial::SerialOptions, String> {
+    // 设备：手填优先（枚举外设备兜底，§7.1），否则下拉选中
+    let device = match manual_path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(raw) => laterterm_serial::device::validate_manual_device_path(raw)
+            .map_err(|error| error.to_string())?,
+        None if !selected_device.trim().is_empty() => selected_device.trim().to_string(),
+        None => return Err("请选择设备，或展开「手动输入路径」填写".into()),
+    };
+    // 波特率：非负整数、>0；config sanitize 的 0 回退默认只兜手改文件，
+    // 弹窗输入直接挡下（用户在场，如实报错优于静默改值）。
+    let baud_trimmed = baud_text.trim();
+    let baud_rate = baud_trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("波特率无效：{baud_trimmed}（请填非负整数，如 115200）"))?;
+    if baud_rate == 0 {
+        return Err("波特率必须大于 0".into());
+    }
+    Ok(laterterm_serial::SerialOptions {
+        device,
+        baud_rate,
+        data_bits: serial_data_bits(params.data_bits),
+        parity: serial_parity(params.parity),
+        stop_bits: serial_stop_bits(params.stop_bits),
+        flow_control: serial_flow_control(params.flow_control),
+        open_timeout_secs,
+    })
+}
+
+/// config 枚举 → serial crate 枚举（纯映射；crate 边界不透出 serialport
+/// 类型，config 与 serial 各持一份枚举，映射是唯一桥）。
+fn serial_data_bits(value: SerialDataBits) -> laterterm_serial::DataBits {
+    match value {
+        SerialDataBits::Five => laterterm_serial::DataBits::Five,
+        SerialDataBits::Six => laterterm_serial::DataBits::Six,
+        SerialDataBits::Seven => laterterm_serial::DataBits::Seven,
+        SerialDataBits::Eight | SerialDataBits::Unknown => laterterm_serial::DataBits::Eight,
+    }
+}
+
+fn serial_parity(value: SerialParity) -> laterterm_serial::Parity {
+    match value {
+        SerialParity::None | SerialParity::Unknown => laterterm_serial::Parity::None,
+        SerialParity::Odd => laterterm_serial::Parity::Odd,
+        SerialParity::Even => laterterm_serial::Parity::Even,
+    }
+}
+
+fn serial_stop_bits(value: SerialStopBits) -> laterterm_serial::StopBits {
+    match value {
+        SerialStopBits::One | SerialStopBits::Unknown => laterterm_serial::StopBits::One,
+        SerialStopBits::Two => laterterm_serial::StopBits::Two,
+    }
+}
+
+fn serial_flow_control(value: SerialFlowControl) -> laterterm_serial::FlowControl {
+    match value {
+        SerialFlowControl::None | SerialFlowControl::Unknown => laterterm_serial::FlowControl::None,
+        SerialFlowControl::Software => laterterm_serial::FlowControl::Software,
+        SerialFlowControl::Hardware => laterterm_serial::FlowControl::Hardware,
+    }
+}
+
+/// 波特率预设（§8.1：9600..921600 八档；非标值走手填，不做白名单硬卡）。
+const SERIAL_BAUD_PRESETS: [u32; 8] = [
+    9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600,
+];
+
+/// 数据位下拉候选（label, value）。
+const SERIAL_DATA_BITS_OPTIONS: [(&str, SerialDataBits); 4] = [
+    ("8", SerialDataBits::Eight),
+    ("7", SerialDataBits::Seven),
+    ("6", SerialDataBits::Six),
+    ("5", SerialDataBits::Five),
+];
+
+/// 校验位下拉候选。
+const SERIAL_PARITY_OPTIONS: [(&str, SerialParity); 3] = [
+    ("无", SerialParity::None),
+    ("奇", SerialParity::Odd),
+    ("偶", SerialParity::Even),
+];
+
+/// 停止位下拉候选。
+const SERIAL_STOP_BITS_OPTIONS: [(&str, SerialStopBits); 2] =
+    [("1", SerialStopBits::One), ("2", SerialStopBits::Two)];
+
+/// 流控下拉候选。
+const SERIAL_FLOW_CONTROL_OPTIONS: [(&str, SerialFlowControl); 3] = [
+    ("无", SerialFlowControl::None),
+    ("软件 XON/XOFF", SerialFlowControl::Software),
+    ("硬件 RTS/CTS", SerialFlowControl::Hardware),
+];
 
 /// 工作流步骤 → 引擎步骤。Connect 一律剔除（连接已由请求管道或焦点窗格
 /// 当前会话完成）：save 期 validate 已拦下中途 Connect，但手改 settings.toml
@@ -21992,6 +23710,14 @@ mod exit_regression_tests {
         assert!(
             new_button.right() <= export.left(),
             "服务器工具栏按钮不可重叠"
+        );
+        // 串口按钮（切片 4）：与导出同排且不重叠（serial-design §8.1 工具行）
+        let serial_button = cx
+            .debug_bounds("server-serial-button")
+            .expect("串口按钮应可见");
+        assert!(
+            export.right() <= serial_button.left(),
+            "串口按钮不得与导出按钮重叠"
         );
         let address = cx.debug_bounds("server-address").expect("服务器地址应可见");
         let shortcut = cx

@@ -20,6 +20,10 @@ pub fn xshell_to_server(session: &XshellSession) -> Option<ServerEntry> {
     if let Some(protocol) = &session.protocol
         && !protocol.eq_ignore_ascii_case("SSH")
     {
+        // TODO(serial-v2): SERIAL 协议会话映射为 settings.toml 的
+        // [[serial.connections]] 常用连接（导入器已原样透传 protocol 字段，
+        // SerialDialog/SerialConnection 均已就绪，只差这一步映射函数，
+        // docs/serial-design.md §1 非目标项）；TELNET 仍无消费方，维持跳过。
         return None;
     }
     let host = session.host.clone()?;
