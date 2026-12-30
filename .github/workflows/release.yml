@@ -342,6 +342,26 @@ jobs:
             echo
             cat release-notes.md
           } > release-notes.tmp && mv release-notes.tmp release-notes.md
+          # 续行回拼：CHANGELOG 按 ~80 列硬换行写作（续行缩进 2 空格），而 GitHub
+          # Release 正文走「评论类」渲染——单个换行即强制换行，硬换行被原样折断、
+          # 右侧大片留白（README/文件视图是软换行所以看不出）。把缩进续行拼回所属
+          # 行：续行以 CJK/全角字符开头直接拼接，ASCII 开头补一个空格；缩进的
+          # 列表标记行（嵌套列表）原样保留。heredoc 体必须与本行同缩进，
+          # block scalar 只剥公共前缀，多缩进会变 python 缩进报错
+          python3 - <<'PY'
+          import re
+          path = "release-notes.md"
+          lines = open(path, encoding="utf-8").read().splitlines()
+          out = []
+          for line in lines:
+              if (out and line.strip() and line[:1] in (" ", "\t")
+                      and not re.match(r"\s*([-*+]|\d+[.)])\s", line)):
+                  joiner = "" if ord(line.lstrip()[0]) > 0x2E7F else " "
+                  out[-1] += joiner + line.lstrip()
+              else:
+                  out.append(line)
+          open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+          PY
 
       # gh release create 对已存在 tag 的 Release 会失败（无 --clobber 语义）：
       # 预演/重跑前先 `gh release delete <tag> --yes`；头部注释有完整预演口径。
